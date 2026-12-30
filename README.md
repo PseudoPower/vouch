@@ -20,12 +20,14 @@ Vouch 是一门面向工程落地的轻量化高保证核心模块语言。它�
 vouch/
 ├── README.md
 └── docs/
-    └── mvp-architecture.md   # Vouch MVP 完整架构设计文档
+    ├── mvp-architecture.md          # Vouch MVP 完整架构设计文档
+    └── mvp-architecture-review.md   # 以清结算为例的 Spec 优先设计评审
 ```
 
 ## 文档
 
 - [MVP 架构设计文档](docs/mvp-architecture.md)
+- [MVP 架构评审 · 让 Spec 成为第一等开发产物](docs/mvp-architecture-review.md)
 
 ## 当前状态
 
