@@ -1,0 +1,9 @@
+[[inputs]]
+before = [{ id = 1, balance = 1 }, { id = 2, balance = 0 }]
+txs = [{ from = 1, to = 2, amount = 1 }]
+
+[outputs]
+variants = ["Reject", "Commit"]
+ledger_keys = [1, 2]
+balance_min = 0
+balance_max = 2

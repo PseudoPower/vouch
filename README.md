@@ -4,7 +4,17 @@
 
 Vouch 面向需要明确行为保证的业务核心。人类审查允许的结果和关键场景，AI 可以生成候选模型、生产实现和证明。工具按性质说明检查了什么、依赖哪些假设、还缺哪些证据。
 
-**Design v5 / Pre-MVP** · 当前仓库提供设计文档。下列语法和命令是原型目标。
+**Design v5 · S0/K0 Prototype** · 当前仓库已包含完整的设计评审文档与可运行的 Rust 工作区原型（`vouch-front`、`vouch-sir`、`vouch-explore`、`vouch-lower`、`vouch-kernel`、`vouch-cli`）。
+
+## 快速运行
+
+```sh
+cargo test --workspace
+cargo run -p vouch-cli -- probe examples/abs/loose.vch --target abs --input 'x=-1' --output '0..=2'
+cargo run -p vouch-cli -- check examples/settlement/v1.vch --target settle_model --decisions examples/settlement/decisions --kernel
+cargo run -p vouch-cli -- diff --semantic examples/settlement/v1.vch examples/settlement/gross.vch --target settle_model --decisions examples/settlement/decisions
+cargo run -p vouch-cli -- audit --show settle_model --decisions examples/settlement/decisions examples/settlement/v1.vch
+```
 
 ## 一份契约，两种写法
 
@@ -27,6 +37,7 @@ spec sum(xs: List<Int>) -> Int {
 ## 文档
 
 - [MVP 架构设计 v5 · Contract-first](docs/mvp-architecture.md) — 对外语义、观察完整性与证据边界
+- [S0/K0 演示说明与 K0 小核规则](docs/s0-k0-walkthrough-and-k0-rules.md) — 从干净检出开始的复现命令、退出码、`vcl-k0-v2` 准入求值规则与未覆盖语义边界
 - [S0/K0 原型实施计划](docs/s0-k0-implementation-plan.md) — 从整数绝对值到三条清结算裁决，含任务依赖、命令与验收矩阵
 - [第五轮评审 · 验证条件也要经得起修改](docs/design-r5-review.md) — 回应 R4，附弱守卫和丢失提前返回的变异实验
 - [第四轮评审 · 打通原型落地的五处接口断层](docs/design-r4-review.md) — `via` 观察桥、K0 一阶脱糖、`SirLaw` 归一化与 `SIR`/`VIR` 双层边界

@@ -1,0 +1,8 @@
+decision DEC_002 for settle@v1 {
+    input: (Ledger { 1: 0, 2: 0 }, [
+        Transfer { from: 1, to: 2, amount: 1 },
+        Transfer { from: 2, to: 1, amount: 1 },
+    ]),
+    expect: Commit(Ledger { 1: 0, 2: 0 }),
+    rationale: "零余额账户间的循环债务可以相抵",
+}

@@ -1,0 +1,8 @@
+decision DEC_003 for settle@v1 {
+    input: (Ledger { 1: 1, 2: 0 }, [
+        Transfer { from: 1, to: 2, amount: 1 },
+        Transfer { from: 1, to: 1, amount: 1 },
+    ]),
+    expect: Reject,
+    rationale: "第二笔自转非法，整批拒绝",
+}

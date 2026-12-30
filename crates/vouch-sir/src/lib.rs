@@ -3,21 +3,25 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use vouch_front::ast::{Determinism, FnFlavor, ValType, Visibility};
+use vouch_front::ast::{Determinism, EnumId, FnFlavor, StructId, ValType, Visibility};
 use vouch_front::check_sources;
 use vouch_front::sema::{
-    CallEventId, CallTarget, ContractId, DecisionId, FnId, FnRole, LawId, LocalId, TypedContract,
-    TypedEnsures, TypedExprKind, TypedFunction, TypedProgram, TypedStmt,
+    CallEventId, CallTarget, ContractId, DecisionId, FnId, FnRole, LawId, LocalId,
+    TypedContainerOp, TypedContract, TypedEnsures, TypedExprKind, TypedFunction, TypedMatchArm,
+    TypedPattern, TypedProgram, TypedStmt,
 };
 use vouch_front::span::{DiagCode, Diagnostic, SourceMap, Span};
 
-pub const SIR_VERSION: &str = "sir-s0-v1";
+pub const SIR_VERSION: &str = "sir-s0-v2";
 
+pub use vouch_front::ast::{EnumId as SirEnumId, StructId as SirStructId};
 pub use vouch_front::sema::{
     CallEventId as SirCallEventId, CallTarget as SirCallTarget, ContractId as SirContractId,
     DecisionId as SirDecisionId, FnId as SirFnId, FnRole as SirFnRole, LawId as SirLawId,
-    LocalId as SirLocalId, TypedExpr as SirExpr, TypedExprKind as SirExprKind,
-    TypedParam as SirParam, TypedStmt as SirStmt,
+    LocalId as SirLocalId, TypedContainerOp as SirContainerOp, TypedEnumDecl as SirEnumDecl,
+    TypedExpr as SirExpr, TypedExprKind as SirExprKind, TypedMatchArm as SirMatchArm,
+    TypedParam as SirParam, TypedPattern as SirPattern, TypedStmt as SirStmt,
+    TypedStructDecl as SirStructDecl,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,35 +80,26 @@ pub struct SirFunction {
 pub struct ContractCallEvent {
     pub event_id: CallEventId,
     pub args: Vec<SirExpr>,
+    pub in_repeated_context: bool,
     pub span: Span,
 }
 
-/// Mechanical classification of a `law ... for C` (Architecture v5 §3.2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NormalizedLawKind {
-    /// Single-point law where every law parameter maps directly to a contract input slot
-    /// and any remaining contract input slots are closed constant expressions.
-    /// Evaluable directly inside S0 `probe` on `(x, y)` without inverse search!
     Pointwise {
-        /// For each contract input slot `i`, either binds a `LocalId` from `law.params`
-        /// or asserts equality against a closed constant `SirExpr`.
         slot_bindings: Vec<SlotPattern>,
         result_binder: LocalId,
         requires: Vec<SirClause>,
-        predicate: SirExpr,
+        predicate: Box<SirExpr>,
     },
-    /// Single call site whose arguments apply a non-invertible transformation (e.g. `abs(x * 2)`),
-    /// omitted from S0 `probe` (reported in `omitted_laws`) and evaluated over `law.params` in `check`.
     SingleCallUninverted,
-    /// Two or more potentially distinct call argument tuples (`H_C(f)` hyperproperty),
-    /// omitted from S0 `probe` (reported in `omitted_laws`) and evaluated over `law.params` in `check`.
     CrossInput,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SlotPattern {
     BindParam(LocalId),
-    ClosedConst(SirExpr),
+    ClosedConst(Box<SirExpr>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -136,6 +131,8 @@ pub struct DecisionCase {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SirModule {
+    pub structs: Vec<SirStructDecl>,
+    pub enums: Vec<SirEnumDecl>,
     pub contracts: Vec<SirContract>,
     pub functions: Vec<SirFunction>,
     pub laws: Vec<SirLaw>,
@@ -143,6 +140,22 @@ pub struct SirModule {
 }
 
 impl SirModule {
+    pub fn find_struct(&self, name: &str) -> Option<&SirStructDecl> {
+        self.structs.iter().find(|s| s.name == name)
+    }
+
+    pub fn struct_decl(&self, id: StructId) -> Option<&SirStructDecl> {
+        self.structs.iter().find(|s| s.id == id)
+    }
+
+    pub fn find_enum(&self, name: &str) -> Option<&SirEnumDecl> {
+        self.enums.iter().find(|e| e.name == name)
+    }
+
+    pub fn enum_decl(&self, id: EnumId) -> Option<&SirEnumDecl> {
+        self.enums.iter().find(|e| e.id == id)
+    }
+
     pub fn find_contract(&self, name: &str) -> Option<&SirContract> {
         self.contracts.iter().find(|c| c.name == name)
     }
@@ -175,7 +188,6 @@ impl SirModule {
     }
 }
 
-/// Compile one or more `.vch` source buffers into a typed, normalized `SirModule`.
 pub fn compile(sources: &[(String, String)]) -> (SourceMap, Result<SirModule, Vec<Diagnostic>>) {
     let (sm, typed_res) = check_sources(sources);
     let typed = match typed_res {
@@ -200,7 +212,6 @@ fn lower_to_sir(sm: &SourceMap, prog: TypedProgram) -> Result<SirModule, Vec<Dia
     let mut diags = Vec::new();
     let mut max_local_id = find_max_local_id(&prog);
 
-    // 1. Compute semantic digests of functions (alpha-normalized; cyclic functions fall back to structural local hash).
     let fn_map: BTreeMap<FnId, &TypedFunction> = prog.functions.iter().map(|f| (f.id, f)).collect();
     let mut fn_digests: BTreeMap<FnId, String> = BTreeMap::new();
     let mut visiting = BTreeSet::new();
@@ -234,15 +245,14 @@ fn lower_to_sir(sm: &SourceMap, prog: TypedProgram) -> Result<SirModule, Vec<Dia
     let contract_meta: BTreeMap<ContractId, &TypedContract> =
         prog.contracts.iter().map(|c| (c.id, c)).collect();
 
-    // 2. Normalize and classify Laws (v5 §3.2).
     let mut laws = Vec::new();
     for l in prog.laws {
         let target_c = contract_meta[&l.target_contract];
         let mut events = Vec::new();
         for req in &l.requires {
-            collect_contract_calls(req, l.target_contract, &mut events);
+            collect_contract_calls(req, l.target_contract, false, &mut events);
         }
-        collect_contract_calls(&l.body, l.target_contract, &mut events);
+        collect_contract_calls(&l.body, l.target_contract, false, &mut events);
 
         if events.is_empty() {
             diags.push(Diagnostic::new(
@@ -256,26 +266,40 @@ fn lower_to_sir(sm: &SourceMap, prog: TypedProgram) -> Result<SirModule, Vec<Dia
             continue;
         }
 
-        if target_c.determinism == Determinism::Nondet && events.len() > 1 {
-            diags.push(Diagnostic::new(
-                DiagCode::E0209UnsupportedNondetCalls,
-                format!(
-                    "law '{}' invokes `@nondet` contract '{}' {} times; S0 laws on `@nondet` targets allow at most one call event",
-                    l.name,
-                    target_c.name,
-                    events.len()
-                ),
-                Some(events[1].span),
-            ));
-            continue;
+        if target_c.determinism == Determinism::Nondet {
+            if events.len() > 1 {
+                diags.push(Diagnostic::new(
+                    DiagCode::E0209UnsupportedNondetCalls,
+                    format!(
+                        "law '{}' invokes `@nondet` contract '{}' {} times; S0 laws on `@nondet` targets allow at most one call event",
+                        l.name,
+                        target_c.name,
+                        events.len()
+                    ),
+                    Some(events[1].span),
+                ));
+                continue;
+            }
+            if events[0].in_repeated_context {
+                diags.push(Diagnostic::new(
+                    DiagCode::E0209UnsupportedNondetCalls,
+                    format!(
+                        "law '{}' invokes `@nondet` contract '{}' inside an iteration or quantifier",
+                        l.name, target_c.name
+                    ),
+                    Some(events[0].span),
+                ));
+                continue;
+            }
         }
 
-        // Group call events by structural argument equivalence (for @deterministic targets).
+        let any_repeated = events.iter().any(|ev| ev.in_repeated_context);
         let first_args = &events[0].args;
-        let all_same_args = events
-            .iter()
-            .skip(1)
-            .all(|ev| args_structurally_equal(first_args, &ev.args));
+        let all_same_args = !any_repeated
+            && events
+                .iter()
+                .skip(1)
+                .all(|ev| args_structurally_equal(first_args, &ev.args));
 
         let req_clauses: Vec<SirClause> = l
             .requires
@@ -310,7 +334,7 @@ fn lower_to_sir(sm: &SourceMap, prog: TypedProgram) -> Result<SirModule, Vec<Dia
                     slot_bindings,
                     result_binder,
                     requires: replaced_reqs,
-                    predicate,
+                    predicate: Box::new(predicate),
                 }
             } else {
                 NormalizedLawKind::SingleCallUninverted
@@ -344,7 +368,6 @@ fn lower_to_sir(sm: &SourceMap, prog: TypedProgram) -> Result<SirModule, Vec<Dia
         return Err(diags);
     }
 
-    // 3. Lower Decisions.
     let decisions: Vec<DecisionCase> = prog
         .decisions
         .into_iter()
@@ -360,8 +383,6 @@ fn lower_to_sir(sm: &SourceMap, prog: TypedProgram) -> Result<SirModule, Vec<Dia
         })
         .collect();
 
-    // 4. Assemble SirContracts and compute alpha-normalized contract digests
-    //    (strictly independent of ordinary `implements` candidates!).
     let mut contracts = Vec::new();
     for c in prog.contracts {
         let mut pointwise_laws = Vec::new();
@@ -417,6 +438,8 @@ fn lower_to_sir(sm: &SourceMap, prog: TypedProgram) -> Result<SirModule, Vec<Dia
     }
 
     Ok(SirModule {
+        structs: prog.structs,
+        enums: prog.enums,
         contracts,
         functions,
         laws,
@@ -449,28 +472,65 @@ fn make_ensures(sm: &SourceMap, ens: TypedEnsures) -> SirEnsures {
     }
 }
 
-fn collect_contract_calls(expr: &SirExpr, target: ContractId, out: &mut Vec<ContractCallEvent>) {
+fn collect_contract_calls(
+    expr: &SirExpr,
+    target: ContractId,
+    repeated: bool,
+    out: &mut Vec<ContractCallEvent>,
+) {
     match &expr.kind {
         TypedExprKind::IntLit(_)
         | TypedExprKind::U64Lit(_)
         | TypedExprKind::BoolLit(_)
-        | TypedExprKind::Local { .. } => {}
-        TypedExprKind::Unary { expr: inner, .. } | TypedExprKind::Return { value: inner } => {
-            collect_contract_calls(inner, target, out)
+        | TypedExprKind::Local { .. }
+        | TypedExprKind::OptionNone { .. } => {}
+        TypedExprKind::TupleLit(items)
+        | TypedExprKind::ListLit { items, .. }
+        | TypedExprKind::StructLit { fields: items, .. } => {
+            for i in items {
+                collect_contract_calls(i, target, repeated, out);
+            }
+        }
+        TypedExprKind::MapLit { entries, .. } => {
+            for (k, v) in entries {
+                collect_contract_calls(k, target, repeated, out);
+                collect_contract_calls(v, target, repeated, out);
+            }
+        }
+        TypedExprKind::TupleProj { tuple: inner, .. }
+        | TypedExprKind::OptionSome { value: inner, .. }
+        | TypedExprKind::FieldProj { base: inner, .. }
+        | TypedExprKind::Unary { expr: inner, .. }
+        | TypedExprKind::Return { value: inner } => {
+            collect_contract_calls(inner, target, repeated, out);
+        }
+        TypedExprKind::EnumLit { payload, .. } => {
+            if let Some(p) = payload {
+                collect_contract_calls(p, target, repeated, out);
+            }
         }
         TypedExprKind::Binary { lhs, rhs, .. } => {
-            collect_contract_calls(lhs, target, out);
-            collect_contract_calls(rhs, target, out);
+            collect_contract_calls(lhs, target, repeated, out);
+            collect_contract_calls(rhs, target, repeated, out);
         }
         TypedExprKind::If {
             cond,
             then_branch,
             else_branch,
         } => {
-            collect_contract_calls(cond, target, out);
-            collect_contract_calls(then_branch, target, out);
+            collect_contract_calls(cond, target, repeated, out);
+            collect_contract_calls(then_branch, target, repeated, out);
             if let Some(eb) = else_branch {
-                collect_contract_calls(eb, target, out);
+                collect_contract_calls(eb, target, repeated, out);
+            }
+        }
+        TypedExprKind::Match { scrutinee, arms } => {
+            collect_contract_calls(scrutinee, target, repeated, out);
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    collect_contract_calls(g, target, repeated, out);
+                }
+                collect_contract_calls(&arm.body, target, repeated, out);
             }
         }
         TypedExprKind::Call {
@@ -480,28 +540,82 @@ fn collect_contract_calls(expr: &SirExpr, target: ContractId, out: &mut Vec<Cont
             ..
         } => {
             for a in args {
-                collect_contract_calls(a, target, out);
+                collect_contract_calls(a, target, repeated, out);
             }
             if *call_t == CallTarget::Contract(target) {
                 out.push(ContractCallEvent {
                     event_id: *event_id,
                     args: args.clone(),
+                    in_repeated_context: repeated,
                     span: expr.span,
                 });
             }
         }
+        TypedExprKind::ContainerOp(cop) => match cop {
+            TypedContainerOp::ListLen(a)
+            | TypedContainerOp::ListIsEmpty(a)
+            | TypedContainerOp::ListSumInt(a)
+            | TypedContainerOp::MapLen(a)
+            | TypedContainerOp::MapKeys(a)
+            | TypedContainerOp::MapValues(a) => collect_contract_calls(a, target, repeated, out),
+            TypedContainerOp::ListGet { list: a, index: b }
+            | TypedContainerOp::ListContains { list: a, elem: b }
+            | TypedContainerOp::MapContains { map: a, key: b }
+            | TypedContainerOp::MapGet { map: a, key: b } => {
+                collect_contract_calls(a, target, repeated, out);
+                collect_contract_calls(b, target, repeated, out);
+            }
+            TypedContainerOp::MapInsert { map, key, val } => {
+                collect_contract_calls(map, target, repeated, out);
+                collect_contract_calls(key, target, repeated, out);
+                collect_contract_calls(val, target, repeated, out);
+            }
+            TypedContainerOp::ListMap { list, body, .. }
+            | TypedContainerOp::ListFilter { list, body, .. } => {
+                collect_contract_calls(list, target, repeated, out);
+                collect_contract_calls(body, target, true, out);
+            }
+            TypedContainerOp::ListFold {
+                list, init, body, ..
+            } => {
+                collect_contract_calls(list, target, repeated, out);
+                collect_contract_calls(init, target, repeated, out);
+                collect_contract_calls(body, target, true, out);
+            }
+            TypedContainerOp::MapMapValues { map, body, .. } => {
+                collect_contract_calls(map, target, repeated, out);
+                collect_contract_calls(body, target, true, out);
+            }
+        },
+        TypedExprKind::Quantifier { coll, body, .. } => {
+            collect_contract_calls(coll, target, repeated, out);
+            collect_contract_calls(body, target, true, out);
+        }
         TypedExprKind::Block { stmts, tail } => {
-            for s in stmts {
-                match s {
-                    TypedStmt::Let { value, .. } | TypedStmt::Assign { value, .. } => {
-                        collect_contract_calls(value, target, out)
-                    }
-                    TypedStmt::Expr { expr: e, .. } => collect_contract_calls(e, target, out),
-                }
-            }
+            collect_contract_calls_stmts(stmts, target, repeated, out);
             if let Some(t) = tail {
-                collect_contract_calls(t, target, out);
+                collect_contract_calls(t, target, repeated, out);
             }
+        }
+    }
+}
+
+fn collect_contract_calls_stmts(
+    stmts: &[TypedStmt],
+    target: ContractId,
+    repeated: bool,
+    out: &mut Vec<ContractCallEvent>,
+) {
+    for s in stmts {
+        match s {
+            TypedStmt::Let { value, .. } | TypedStmt::Assign { value, .. } => {
+                collect_contract_calls(value, target, repeated, out);
+            }
+            TypedStmt::For { iter, body, .. } => {
+                collect_contract_calls(iter, target, repeated, out);
+                collect_contract_calls_stmts(body, target, true, out);
+            }
+            TypedStmt::Expr { expr: e, .. } => collect_contract_calls(e, target, repeated, out),
         }
     }
 }
@@ -516,6 +630,71 @@ fn expr_structurally_equal(a: &SirExpr, b: &SirExpr) -> bool {
         (TypedExprKind::U64Lit(x), TypedExprKind::U64Lit(y)) => x == y,
         (TypedExprKind::BoolLit(x), TypedExprKind::BoolLit(y)) => x == y,
         (TypedExprKind::Local { id: x, .. }, TypedExprKind::Local { id: y, .. }) => x == y,
+        (TypedExprKind::OptionNone { elem_ty: x }, TypedExprKind::OptionNone { elem_ty: y }) => {
+            x == y
+        }
+        (
+            TypedExprKind::OptionSome { value: x, .. },
+            TypedExprKind::OptionSome { value: y, .. },
+        ) => expr_structurally_equal(x, y),
+        (TypedExprKind::TupleLit(xs), TypedExprKind::TupleLit(ys))
+        | (TypedExprKind::ListLit { items: xs, .. }, TypedExprKind::ListLit { items: ys, .. }) => {
+            args_structurally_equal(xs, ys)
+        }
+        (
+            TypedExprKind::StructLit { id: ix, fields: fx },
+            TypedExprKind::StructLit { id: iy, fields: fy },
+        ) => ix == iy && args_structurally_equal(fx, fy),
+        (TypedExprKind::MapLit { entries: ex, .. }, TypedExprKind::MapLit { entries: ey, .. }) => {
+            ex.len() == ey.len()
+                && ex.iter().zip(ey).all(|((kx, vx), (ky, vy))| {
+                    expr_structurally_equal(kx, ky) && expr_structurally_equal(vx, vy)
+                })
+        }
+        (
+            TypedExprKind::FieldProj {
+                base: bx,
+                struct_id: sx,
+                field_idx: fx,
+                ..
+            },
+            TypedExprKind::FieldProj {
+                base: by,
+                struct_id: sy,
+                field_idx: fy,
+                ..
+            },
+        ) => sx == sy && fx == fy && expr_structurally_equal(bx, by),
+        (
+            TypedExprKind::TupleProj {
+                tuple: tx,
+                index: ix,
+            },
+            TypedExprKind::TupleProj {
+                tuple: ty,
+                index: iy,
+            },
+        ) => ix == iy && expr_structurally_equal(tx, ty),
+        (
+            TypedExprKind::EnumLit {
+                id: ex,
+                variant_idx: vx,
+                payload: px,
+            },
+            TypedExprKind::EnumLit {
+                id: ey,
+                variant_idx: vy,
+                payload: py,
+            },
+        ) => {
+            ex == ey
+                && vx == vy
+                && match (px, py) {
+                    (Some(a), Some(b)) => expr_structurally_equal(a, b),
+                    (None, None) => true,
+                    _ => false,
+                }
+        }
         (TypedExprKind::Unary { op: ox, expr: ex }, TypedExprKind::Unary { op: oy, expr: ey }) => {
             ox == oy && expr_structurally_equal(ex, ey)
         }
@@ -531,26 +710,6 @@ fn expr_structurally_equal(a: &SirExpr, b: &SirExpr) -> bool {
                 rhs: ry,
             },
         ) => ox == oy && expr_structurally_equal(lx, ly) && expr_structurally_equal(rx, ry),
-        (
-            TypedExprKind::If {
-                cond: cx,
-                then_branch: tx,
-                else_branch: ex,
-            },
-            TypedExprKind::If {
-                cond: cy,
-                then_branch: ty,
-                else_branch: ey,
-            },
-        ) => {
-            expr_structurally_equal(cx, cy)
-                && expr_structurally_equal(tx, ty)
-                && match (ex, ey) {
-                    (Some(ex), Some(ey)) => expr_structurally_equal(ex, ey),
-                    (None, None) => true,
-                    _ => false,
-                }
-        }
         (
             TypedExprKind::Call {
                 target: tx,
@@ -569,11 +728,27 @@ fn expr_structurally_equal(a: &SirExpr, b: &SirExpr) -> bool {
 
 fn expr_mentions_any_local(expr: &SirExpr, locals: &BTreeSet<LocalId>) -> bool {
     match &expr.kind {
-        TypedExprKind::IntLit(_) | TypedExprKind::U64Lit(_) | TypedExprKind::BoolLit(_) => false,
+        TypedExprKind::IntLit(_)
+        | TypedExprKind::U64Lit(_)
+        | TypedExprKind::BoolLit(_)
+        | TypedExprKind::OptionNone { .. } => false,
         TypedExprKind::Local { id, .. } => locals.contains(id),
-        TypedExprKind::Unary { expr: inner, .. } | TypedExprKind::Return { value: inner } => {
-            expr_mentions_any_local(inner, locals)
+        TypedExprKind::TupleLit(xs)
+        | TypedExprKind::ListLit { items: xs, .. }
+        | TypedExprKind::StructLit { fields: xs, .. } => {
+            xs.iter().any(|x| expr_mentions_any_local(x, locals))
         }
+        TypedExprKind::MapLit { entries, .. } => entries
+            .iter()
+            .any(|(k, v)| expr_mentions_any_local(k, locals) || expr_mentions_any_local(v, locals)),
+        TypedExprKind::TupleProj { tuple: inner, .. }
+        | TypedExprKind::OptionSome { value: inner, .. }
+        | TypedExprKind::FieldProj { base: inner, .. }
+        | TypedExprKind::Unary { expr: inner, .. }
+        | TypedExprKind::Return { value: inner } => expr_mentions_any_local(inner, locals),
+        TypedExprKind::EnumLit { payload, .. } => payload
+            .as_ref()
+            .is_some_and(|p| expr_mentions_any_local(p, locals)),
         TypedExprKind::Binary { lhs, rhs, .. } => {
             expr_mentions_any_local(lhs, locals) || expr_mentions_any_local(rhs, locals)
         }
@@ -588,18 +763,71 @@ fn expr_mentions_any_local(expr: &SirExpr, locals: &BTreeSet<LocalId>) -> bool {
                     .as_ref()
                     .is_some_and(|e| expr_mentions_any_local(e, locals))
         }
+        TypedExprKind::Match { scrutinee, arms } => {
+            expr_mentions_any_local(scrutinee, locals)
+                || arms.iter().any(|a| {
+                    a.guard
+                        .as_ref()
+                        .is_some_and(|g| expr_mentions_any_local(g, locals))
+                        || expr_mentions_any_local(&a.body, locals)
+                })
+        }
         TypedExprKind::Call { args, .. } => args.iter().any(|a| expr_mentions_any_local(a, locals)),
+        TypedExprKind::ContainerOp(cop) => match cop {
+            TypedContainerOp::ListLen(a)
+            | TypedContainerOp::ListIsEmpty(a)
+            | TypedContainerOp::ListSumInt(a)
+            | TypedContainerOp::MapLen(a)
+            | TypedContainerOp::MapKeys(a)
+            | TypedContainerOp::MapValues(a) => expr_mentions_any_local(a, locals),
+            TypedContainerOp::ListGet { list: a, index: b }
+            | TypedContainerOp::ListContains { list: a, elem: b }
+            | TypedContainerOp::MapContains { map: a, key: b }
+            | TypedContainerOp::MapGet { map: a, key: b } => {
+                expr_mentions_any_local(a, locals) || expr_mentions_any_local(b, locals)
+            }
+            TypedContainerOp::MapInsert { map, key, val } => {
+                expr_mentions_any_local(map, locals)
+                    || expr_mentions_any_local(key, locals)
+                    || expr_mentions_any_local(val, locals)
+            }
+            TypedContainerOp::ListMap { list, body, .. }
+            | TypedContainerOp::ListFilter { list, body, .. } => {
+                expr_mentions_any_local(list, locals) || expr_mentions_any_local(body, locals)
+            }
+            TypedContainerOp::ListFold {
+                list, init, body, ..
+            } => {
+                expr_mentions_any_local(list, locals)
+                    || expr_mentions_any_local(init, locals)
+                    || expr_mentions_any_local(body, locals)
+            }
+            TypedContainerOp::MapMapValues { map, body, .. } => {
+                expr_mentions_any_local(map, locals) || expr_mentions_any_local(body, locals)
+            }
+        },
+        TypedExprKind::Quantifier { coll, body, .. } => {
+            expr_mentions_any_local(coll, locals) || expr_mentions_any_local(body, locals)
+        }
         TypedExprKind::Block { stmts, tail } => {
-            stmts.iter().any(|s| match s {
-                TypedStmt::Let { value, .. } | TypedStmt::Assign { value, .. } => {
-                    expr_mentions_any_local(value, locals)
-                }
-                TypedStmt::Expr { expr: e, .. } => expr_mentions_any_local(e, locals),
-            }) || tail
-                .as_ref()
-                .is_some_and(|t| expr_mentions_any_local(t, locals))
+            stmts_mention_any_local(stmts, locals)
+                || tail
+                    .as_ref()
+                    .is_some_and(|t| expr_mentions_any_local(t, locals))
         }
     }
+}
+
+fn stmts_mention_any_local(stmts: &[TypedStmt], locals: &BTreeSet<LocalId>) -> bool {
+    stmts.iter().any(|s| match s {
+        TypedStmt::Let { value, .. } | TypedStmt::Assign { value, .. } => {
+            expr_mentions_any_local(value, locals)
+        }
+        TypedStmt::For { iter, body, .. } => {
+            expr_mentions_any_local(iter, locals) || stmts_mention_any_local(body, locals)
+        }
+        TypedStmt::Expr { expr: e, .. } => expr_mentions_any_local(e, locals),
+    })
 }
 
 fn try_build_slot_patterns(
@@ -615,21 +843,18 @@ fn try_build_slot_patterns(
             && param_ids.contains(id)
         {
             if !bound_params.insert(*id) {
-                // Same law param used twice, e.g. `f(u, u)` -> still a valid diagonal guard if desired,
-                // but keep injective in S0.1/S0.2 for simplicity.
                 return None;
             }
             slots.push(SlotPattern::BindParam(*id));
             continue;
         }
         if !expr_mentions_any_local(arg, &param_ids) {
-            slots.push(SlotPattern::ClosedConst(arg.clone()));
+            slots.push(SlotPattern::ClosedConst(Box::new(arg.clone())));
         } else {
             return None;
         }
     }
 
-    // Every law parameter must be bound by an input slot so there are no free unquantified law vars.
     if bound_params.len() == param_ids.len() {
         Some(slots)
     } else {
@@ -643,60 +868,88 @@ fn replace_contract_calls(
     replacement_local: LocalId,
     ret_ty: &ValType,
 ) -> SirExpr {
+    let rec = |e: &SirExpr| replace_contract_calls(e, target, replacement_local, ret_ty);
     let kind = match &expr.kind {
         TypedExprKind::IntLit(_)
         | TypedExprKind::U64Lit(_)
         | TypedExprKind::BoolLit(_)
-        | TypedExprKind::Local { .. } => return expr.clone(),
+        | TypedExprKind::Local { .. }
+        | TypedExprKind::OptionNone { .. } => return expr.clone(),
+        TypedExprKind::TupleLit(items) => TypedExprKind::TupleLit(items.iter().map(rec).collect()),
+        TypedExprKind::TupleProj { tuple, index } => TypedExprKind::TupleProj {
+            tuple: Box::new(rec(tuple)),
+            index: *index,
+        },
+        TypedExprKind::OptionSome { elem_ty, value } => TypedExprKind::OptionSome {
+            elem_ty: elem_ty.clone(),
+            value: Box::new(rec(value)),
+        },
+        TypedExprKind::ListLit { elem_ty, items } => TypedExprKind::ListLit {
+            elem_ty: elem_ty.clone(),
+            items: items.iter().map(rec).collect(),
+        },
+        TypedExprKind::MapLit {
+            key_ty,
+            val_ty,
+            entries,
+        } => TypedExprKind::MapLit {
+            key_ty: key_ty.clone(),
+            val_ty: val_ty.clone(),
+            entries: entries.iter().map(|(k, v)| (rec(k), rec(v))).collect(),
+        },
+        TypedExprKind::StructLit { id, fields } => TypedExprKind::StructLit {
+            id: *id,
+            fields: fields.iter().map(rec).collect(),
+        },
+        TypedExprKind::FieldProj {
+            base,
+            struct_id,
+            field_idx,
+            field_name,
+        } => TypedExprKind::FieldProj {
+            base: Box::new(rec(base)),
+            struct_id: *struct_id,
+            field_idx: *field_idx,
+            field_name: field_name.clone(),
+        },
+        TypedExprKind::EnumLit {
+            id,
+            variant_idx,
+            payload,
+        } => TypedExprKind::EnumLit {
+            id: *id,
+            variant_idx: *variant_idx,
+            payload: payload.as_ref().map(|p| Box::new(rec(p))),
+        },
         TypedExprKind::Unary { op, expr: inner } => TypedExprKind::Unary {
             op: *op,
-            expr: Box::new(replace_contract_calls(
-                inner,
-                target,
-                replacement_local,
-                ret_ty,
-            )),
+            expr: Box::new(rec(inner)),
         },
         TypedExprKind::Binary { op, lhs, rhs } => TypedExprKind::Binary {
             op: *op,
-            lhs: Box::new(replace_contract_calls(
-                lhs,
-                target,
-                replacement_local,
-                ret_ty,
-            )),
-            rhs: Box::new(replace_contract_calls(
-                rhs,
-                target,
-                replacement_local,
-                ret_ty,
-            )),
+            lhs: Box::new(rec(lhs)),
+            rhs: Box::new(rec(rhs)),
         },
         TypedExprKind::If {
             cond,
             then_branch,
             else_branch,
         } => TypedExprKind::If {
-            cond: Box::new(replace_contract_calls(
-                cond,
-                target,
-                replacement_local,
-                ret_ty,
-            )),
-            then_branch: Box::new(replace_contract_calls(
-                then_branch,
-                target,
-                replacement_local,
-                ret_ty,
-            )),
-            else_branch: else_branch.as_ref().map(|eb| {
-                Box::new(replace_contract_calls(
-                    eb,
-                    target,
-                    replacement_local,
-                    ret_ty,
-                ))
-            }),
+            cond: Box::new(rec(cond)),
+            then_branch: Box::new(rec(then_branch)),
+            else_branch: else_branch.as_ref().map(|eb| Box::new(rec(eb))),
+        },
+        TypedExprKind::Match { scrutinee, arms } => TypedExprKind::Match {
+            scrutinee: Box::new(rec(scrutinee)),
+            arms: arms
+                .iter()
+                .map(|a| TypedMatchArm {
+                    pattern: a.pattern.clone(),
+                    guard: a.guard.as_ref().map(rec),
+                    body: rec(&a.body),
+                    span: a.span,
+                })
+                .collect(),
         },
         TypedExprKind::Call {
             event_id,
@@ -719,59 +972,96 @@ fn replace_contract_calls(
                 event_id: *event_id,
                 target: *call_t,
                 callee_name: callee_name.clone(),
-                args: args
-                    .iter()
-                    .map(|a| replace_contract_calls(a, target, replacement_local, ret_ty))
-                    .collect(),
+                args: args.iter().map(rec).collect(),
             }
         }
+        TypedExprKind::ContainerOp(cop) => {
+            let ncop = match cop {
+                TypedContainerOp::ListLen(a) => TypedContainerOp::ListLen(Box::new(rec(a))),
+                TypedContainerOp::ListIsEmpty(a) => TypedContainerOp::ListIsEmpty(Box::new(rec(a))),
+                TypedContainerOp::ListGet { list, index } => TypedContainerOp::ListGet {
+                    list: Box::new(rec(list)),
+                    index: Box::new(rec(index)),
+                },
+                TypedContainerOp::ListContains { list, elem } => TypedContainerOp::ListContains {
+                    list: Box::new(rec(list)),
+                    elem: Box::new(rec(elem)),
+                },
+                TypedContainerOp::ListSumInt(a) => TypedContainerOp::ListSumInt(Box::new(rec(a))),
+                TypedContainerOp::ListMap { list, param, body } => TypedContainerOp::ListMap {
+                    list: Box::new(rec(list)),
+                    param: param.clone(),
+                    body: Box::new(rec(body)),
+                },
+                TypedContainerOp::ListFilter { list, param, body } => {
+                    TypedContainerOp::ListFilter {
+                        list: Box::new(rec(list)),
+                        param: param.clone(),
+                        body: Box::new(rec(body)),
+                    }
+                }
+                TypedContainerOp::ListFold {
+                    list,
+                    init,
+                    acc_param,
+                    elem_param,
+                    body,
+                } => TypedContainerOp::ListFold {
+                    list: Box::new(rec(list)),
+                    init: Box::new(rec(init)),
+                    acc_param: acc_param.clone(),
+                    elem_param: elem_param.clone(),
+                    body: Box::new(rec(body)),
+                },
+                TypedContainerOp::MapLen(a) => TypedContainerOp::MapLen(Box::new(rec(a))),
+                TypedContainerOp::MapContains { map, key } => TypedContainerOp::MapContains {
+                    map: Box::new(rec(map)),
+                    key: Box::new(rec(key)),
+                },
+                TypedContainerOp::MapGet { map, key } => TypedContainerOp::MapGet {
+                    map: Box::new(rec(map)),
+                    key: Box::new(rec(key)),
+                },
+                TypedContainerOp::MapInsert { map, key, val } => TypedContainerOp::MapInsert {
+                    map: Box::new(rec(map)),
+                    key: Box::new(rec(key)),
+                    val: Box::new(rec(val)),
+                },
+                TypedContainerOp::MapKeys(a) => TypedContainerOp::MapKeys(Box::new(rec(a))),
+                TypedContainerOp::MapValues(a) => TypedContainerOp::MapValues(Box::new(rec(a))),
+                TypedContainerOp::MapMapValues {
+                    map,
+                    key_param,
+                    val_param,
+                    body,
+                } => TypedContainerOp::MapMapValues {
+                    map: Box::new(rec(map)),
+                    key_param: key_param.clone(),
+                    val_param: val_param.clone(),
+                    body: Box::new(rec(body)),
+                },
+            };
+            TypedExprKind::ContainerOp(ncop)
+        }
+        TypedExprKind::Quantifier {
+            kind,
+            pattern,
+            elem_ty,
+            coll,
+            body,
+        } => TypedExprKind::Quantifier {
+            kind: *kind,
+            pattern: pattern.clone(),
+            elem_ty: elem_ty.clone(),
+            coll: Box::new(rec(coll)),
+            body: Box::new(rec(body)),
+        },
         TypedExprKind::Return { value } => TypedExprKind::Return {
-            value: Box::new(replace_contract_calls(
-                value,
-                target,
-                replacement_local,
-                ret_ty,
-            )),
+            value: Box::new(rec(value)),
         },
         TypedExprKind::Block { stmts, tail } => TypedExprKind::Block {
-            stmts: stmts
-                .iter()
-                .map(|s| match s {
-                    TypedStmt::Let {
-                        id,
-                        name,
-                        mutable,
-                        ty,
-                        value,
-                        span,
-                    } => TypedStmt::Let {
-                        id: *id,
-                        name: name.clone(),
-                        mutable: *mutable,
-                        ty: ty.clone(),
-                        value: replace_contract_calls(value, target, replacement_local, ret_ty),
-                        span: *span,
-                    },
-                    TypedStmt::Assign {
-                        id,
-                        name,
-                        value,
-                        span,
-                    } => TypedStmt::Assign {
-                        id: *id,
-                        name: name.clone(),
-                        value: replace_contract_calls(value, target, replacement_local, ret_ty),
-                        span: *span,
-                    },
-                    TypedStmt::Expr { expr: e, span } => TypedStmt::Expr {
-                        expr: replace_contract_calls(e, target, replacement_local, ret_ty),
-                        span: *span,
-                    },
-                })
-                .collect(),
-            tail: tail
-                .as_ref()
-                .map(|t| Box::new(replace_contract_calls(t, target, replacement_local, ret_ty))),
+            stmts: replace_contract_calls_stmts(stmts, target, replacement_local, ret_ty),
+            tail: tail.as_ref().map(|t| Box::new(rec(t))),
         },
     };
     SirExpr {
@@ -780,6 +1070,63 @@ fn replace_contract_calls(
         diverges: expr.diverges,
         span: expr.span,
     }
+}
+
+fn replace_contract_calls_stmts(
+    stmts: &[TypedStmt],
+    target: ContractId,
+    replacement_local: LocalId,
+    ret_ty: &ValType,
+) -> Vec<TypedStmt> {
+    let rec = |e: &SirExpr| replace_contract_calls(e, target, replacement_local, ret_ty);
+    stmts
+        .iter()
+        .map(|s| match s {
+            TypedStmt::Let {
+                id,
+                name,
+                mutable,
+                ty,
+                value,
+                span,
+            } => TypedStmt::Let {
+                id: *id,
+                name: name.clone(),
+                mutable: *mutable,
+                ty: ty.clone(),
+                value: rec(value),
+                span: *span,
+            },
+            TypedStmt::Assign {
+                id,
+                name,
+                value,
+                span,
+            } => TypedStmt::Assign {
+                id: *id,
+                name: name.clone(),
+                value: rec(value),
+                span: *span,
+            },
+            TypedStmt::For {
+                pattern,
+                elem_ty,
+                iter,
+                body,
+                span,
+            } => TypedStmt::For {
+                pattern: pattern.clone(),
+                elem_ty: elem_ty.clone(),
+                iter: rec(iter),
+                body: replace_contract_calls_stmts(body, target, replacement_local, ret_ty),
+                span: *span,
+            },
+            TypedStmt::Expr { expr: e, span } => TypedStmt::Expr {
+                expr: rec(e),
+                span: *span,
+            },
+        })
+        .collect()
 }
 
 fn find_max_local_id(prog: &TypedProgram) -> u32 {
@@ -802,7 +1149,7 @@ fn find_max_local_id(prog: &TypedProgram) -> u32 {
             m = m.max(p.id.0);
         }
     }
-    m + 1000
+    m + 5000
 }
 
 fn compute_fn_digest(
@@ -981,6 +1328,54 @@ fn compute_contract_digest(
     hex_encode(&hasher.finalize())
 }
 
+fn hash_pattern(
+    pat: &TypedPattern,
+    locals: &mut BTreeMap<LocalId, u32>,
+    next_idx: &mut u32,
+    hasher: &mut Sha256,
+) {
+    match pat {
+        TypedPattern::Wildcard(_) => hasher.update(b"PW"),
+        TypedPattern::Bind { id, .. } => {
+            let idx = *next_idx;
+            *next_idx += 1;
+            locals.insert(*id, idx);
+            hasher.update(b"PB(");
+            hasher.update(idx.to_le_bytes());
+            hasher.update(b")");
+        }
+        TypedPattern::BoolLit(b, _) => hasher.update(if *b { b"PB1" } else { b"PB0" }),
+        TypedPattern::IntLit(n, _) => hasher.update(format!("PI({n})").as_bytes()),
+        TypedPattern::U64Lit(u, _) => hasher.update(format!("PU({u})").as_bytes()),
+        TypedPattern::Tuple(ps, _) => {
+            hasher.update(b"PT(");
+            for p in ps {
+                hash_pattern(p, locals, next_idx, hasher);
+                hasher.update(b",");
+            }
+            hasher.update(b")");
+        }
+        TypedPattern::OptionSome(p, _) => {
+            hasher.update(b"PSome(");
+            hash_pattern(p, locals, next_idx, hasher);
+            hasher.update(b")");
+        }
+        TypedPattern::OptionNone(_) => hasher.update(b"PNone"),
+        TypedPattern::EnumVariant {
+            enum_id,
+            variant_idx,
+            payload,
+            ..
+        } => {
+            hasher.update(format!("PE({}:{variant_idx},", enum_id.0).as_bytes());
+            if let Some(p) = payload {
+                hash_pattern(p, locals, next_idx, hasher);
+            }
+            hasher.update(b")");
+        }
+    }
+}
+
 fn hash_sir_expr(
     expr: &SirExpr,
     locals: &mut BTreeMap<LocalId, u32>,
@@ -991,23 +1386,85 @@ fn hash_sir_expr(
     hasher: &mut Sha256,
 ) {
     match &expr.kind {
-        TypedExprKind::IntLit(n) => {
-            hasher.update(b"I(");
-            hasher.update(n.to_string().as_bytes());
-            hasher.update(b")");
-        }
-        TypedExprKind::U64Lit(u) => {
-            hasher.update(b"U64(");
-            hasher.update(u.to_le_bytes());
-            hasher.update(b")");
-        }
-        TypedExprKind::BoolLit(b) => {
-            hasher.update(if *b { b"B(1)" } else { b"B(0)" });
-        }
+        TypedExprKind::IntLit(n) => hasher.update(format!("I({n})").as_bytes()),
+        TypedExprKind::U64Lit(u) => hasher.update(format!("U64({u})").as_bytes()),
+        TypedExprKind::BoolLit(b) => hasher.update(if *b { b"B(1)" } else { b"B(0)" }),
         TypedExprKind::Local { id, .. } => {
             hasher.update(b"L(");
             let idx = locals.get(id).copied().unwrap_or(u32::MAX);
             hasher.update(idx.to_le_bytes());
+            hasher.update(b")");
+        }
+        TypedExprKind::TupleLit(items) => {
+            hasher.update(b"Tup(");
+            for i in items {
+                hash_sir_expr(i, locals, next_idx, fn_map, memo, visiting, hasher);
+                hasher.update(b",");
+            }
+            hasher.update(b")");
+        }
+        TypedExprKind::TupleProj { tuple, index } => {
+            hasher.update(format!("TProj({index},").as_bytes());
+            hash_sir_expr(tuple, locals, next_idx, fn_map, memo, visiting, hasher);
+            hasher.update(b")");
+        }
+        TypedExprKind::OptionSome { elem_ty, value } => {
+            hasher.update(format!("Some({elem_ty},").as_bytes());
+            hash_sir_expr(value, locals, next_idx, fn_map, memo, visiting, hasher);
+            hasher.update(b")");
+        }
+        TypedExprKind::OptionNone { elem_ty } => {
+            hasher.update(format!("None({elem_ty})").as_bytes());
+        }
+        TypedExprKind::ListLit { elem_ty, items } => {
+            hasher.update(format!("List({elem_ty},").as_bytes());
+            for i in items {
+                hash_sir_expr(i, locals, next_idx, fn_map, memo, visiting, hasher);
+                hasher.update(b",");
+            }
+            hasher.update(b")");
+        }
+        TypedExprKind::MapLit {
+            key_ty,
+            val_ty,
+            entries,
+        } => {
+            hasher.update(format!("Map({key_ty},{val_ty},").as_bytes());
+            for (k, v) in entries {
+                hash_sir_expr(k, locals, next_idx, fn_map, memo, visiting, hasher);
+                hasher.update(b":");
+                hash_sir_expr(v, locals, next_idx, fn_map, memo, visiting, hasher);
+                hasher.update(b",");
+            }
+            hasher.update(b")");
+        }
+        TypedExprKind::StructLit { id, fields } => {
+            hasher.update(format!("SLit({},", id.0).as_bytes());
+            for f in fields {
+                hash_sir_expr(f, locals, next_idx, fn_map, memo, visiting, hasher);
+                hasher.update(b",");
+            }
+            hasher.update(b")");
+        }
+        TypedExprKind::FieldProj {
+            base,
+            struct_id,
+            field_idx,
+            ..
+        } => {
+            hasher.update(format!("FProj({}:{field_idx},", struct_id.0).as_bytes());
+            hash_sir_expr(base, locals, next_idx, fn_map, memo, visiting, hasher);
+            hasher.update(b")");
+        }
+        TypedExprKind::EnumLit {
+            id,
+            variant_idx,
+            payload,
+        } => {
+            hasher.update(format!("ELit({}:{variant_idx},", id.0).as_bytes());
+            if let Some(p) = payload {
+                hash_sir_expr(p, locals, next_idx, fn_map, memo, visiting, hasher);
+            }
             hasher.update(b")");
         }
         TypedExprKind::Unary { op, expr: inner } => {
@@ -1047,6 +1504,24 @@ fn hash_sir_expr(
             }
             hasher.update(b")");
         }
+        TypedExprKind::Match { scrutinee, arms } => {
+            hasher.update(b"Match(");
+            hash_sir_expr(scrutinee, locals, next_idx, fn_map, memo, visiting, hasher);
+            for a in arms {
+                let mut inner = locals.clone();
+                hasher.update(b"|");
+                hash_pattern(&a.pattern, &mut inner, next_idx, hasher);
+                if let Some(g) = &a.guard {
+                    hasher.update(b"?");
+                    hash_sir_expr(g, &mut inner, next_idx, fn_map, memo, visiting, hasher);
+                }
+                hasher.update(b"=>");
+                hash_sir_expr(
+                    &a.body, &mut inner, next_idx, fn_map, memo, visiting, hasher,
+                );
+            }
+            hasher.update(b")");
+        }
         TypedExprKind::Call { target, args, .. } => {
             hasher.update(b"Call(");
             match target {
@@ -1061,7 +1536,6 @@ fn hash_sir_expr(
                     hasher.update(d.as_bytes());
                 }
                 CallTarget::Contract(_) => {
-                    // Self-contract reference in Law (alpha-invariant to contract rename!)
                     hasher.update(b"$self_contract");
                 }
             }
@@ -1071,13 +1545,152 @@ fn hash_sir_expr(
             }
             hasher.update(b")");
         }
+        TypedExprKind::ContainerOp(cop) => match cop {
+            TypedContainerOp::ListLen(a) => {
+                hasher.update(b"LLen(");
+                hash_sir_expr(a, locals, next_idx, fn_map, memo, visiting, hasher);
+                hasher.update(b")");
+            }
+            TypedContainerOp::ListIsEmpty(a) => {
+                hasher.update(b"LEmpty(");
+                hash_sir_expr(a, locals, next_idx, fn_map, memo, visiting, hasher);
+                hasher.update(b")");
+            }
+            TypedContainerOp::ListGet { list, index } => {
+                hasher.update(b"LGet(");
+                hash_sir_expr(list, locals, next_idx, fn_map, memo, visiting, hasher);
+                hasher.update(b",");
+                hash_sir_expr(index, locals, next_idx, fn_map, memo, visiting, hasher);
+                hasher.update(b")");
+            }
+            TypedContainerOp::ListContains { list, elem } => {
+                hasher.update(b"LHas(");
+                hash_sir_expr(list, locals, next_idx, fn_map, memo, visiting, hasher);
+                hasher.update(b",");
+                hash_sir_expr(elem, locals, next_idx, fn_map, memo, visiting, hasher);
+                hasher.update(b")");
+            }
+            TypedContainerOp::ListSumInt(a) => {
+                hasher.update(b"LSum(");
+                hash_sir_expr(a, locals, next_idx, fn_map, memo, visiting, hasher);
+                hasher.update(b")");
+            }
+            TypedContainerOp::ListMap { list, param, body } => {
+                hasher.update(b"LMap(");
+                hash_sir_expr(list, locals, next_idx, fn_map, memo, visiting, hasher);
+                let mut inner = locals.clone();
+                let idx = *next_idx;
+                *next_idx += 1;
+                inner.insert(param.id, idx);
+                hash_sir_expr(body, &mut inner, next_idx, fn_map, memo, visiting, hasher);
+                hasher.update(b")");
+            }
+            TypedContainerOp::ListFilter { list, param, body } => {
+                hasher.update(b"LFilter(");
+                hash_sir_expr(list, locals, next_idx, fn_map, memo, visiting, hasher);
+                let mut inner = locals.clone();
+                let idx = *next_idx;
+                *next_idx += 1;
+                inner.insert(param.id, idx);
+                hash_sir_expr(body, &mut inner, next_idx, fn_map, memo, visiting, hasher);
+                hasher.update(b")");
+            }
+            TypedContainerOp::ListFold {
+                list,
+                init,
+                acc_param,
+                elem_param,
+                body,
+            } => {
+                hasher.update(b"LFold(");
+                hash_sir_expr(list, locals, next_idx, fn_map, memo, visiting, hasher);
+                hasher.update(b",");
+                hash_sir_expr(init, locals, next_idx, fn_map, memo, visiting, hasher);
+                let mut inner = locals.clone();
+                let i1 = *next_idx;
+                let i2 = i1 + 1;
+                *next_idx += 2;
+                inner.insert(acc_param.id, i1);
+                inner.insert(elem_param.id, i2);
+                hash_sir_expr(body, &mut inner, next_idx, fn_map, memo, visiting, hasher);
+                hasher.update(b")");
+            }
+            TypedContainerOp::MapLen(a) => {
+                hasher.update(b"MLen(");
+                hash_sir_expr(a, locals, next_idx, fn_map, memo, visiting, hasher);
+                hasher.update(b")");
+            }
+            TypedContainerOp::MapContains { map, key } => {
+                hasher.update(b"MHas(");
+                hash_sir_expr(map, locals, next_idx, fn_map, memo, visiting, hasher);
+                hasher.update(b",");
+                hash_sir_expr(key, locals, next_idx, fn_map, memo, visiting, hasher);
+                hasher.update(b")");
+            }
+            TypedContainerOp::MapGet { map, key } => {
+                hasher.update(b"MGet(");
+                hash_sir_expr(map, locals, next_idx, fn_map, memo, visiting, hasher);
+                hasher.update(b",");
+                hash_sir_expr(key, locals, next_idx, fn_map, memo, visiting, hasher);
+                hasher.update(b")");
+            }
+            TypedContainerOp::MapInsert { map, key, val } => {
+                hasher.update(b"MIns(");
+                hash_sir_expr(map, locals, next_idx, fn_map, memo, visiting, hasher);
+                hasher.update(b",");
+                hash_sir_expr(key, locals, next_idx, fn_map, memo, visiting, hasher);
+                hasher.update(b",");
+                hash_sir_expr(val, locals, next_idx, fn_map, memo, visiting, hasher);
+                hasher.update(b")");
+            }
+            TypedContainerOp::MapKeys(a) => {
+                hasher.update(b"MKeys(");
+                hash_sir_expr(a, locals, next_idx, fn_map, memo, visiting, hasher);
+                hasher.update(b")");
+            }
+            TypedContainerOp::MapValues(a) => {
+                hasher.update(b"MVals(");
+                hash_sir_expr(a, locals, next_idx, fn_map, memo, visiting, hasher);
+                hasher.update(b")");
+            }
+            TypedContainerOp::MapMapValues {
+                map,
+                key_param,
+                val_param,
+                body,
+            } => {
+                hasher.update(b"MMapV(");
+                hash_sir_expr(map, locals, next_idx, fn_map, memo, visiting, hasher);
+                let mut inner = locals.clone();
+                let i1 = *next_idx;
+                let i2 = i1 + 1;
+                *next_idx += 2;
+                inner.insert(key_param.id, i1);
+                inner.insert(val_param.id, i2);
+                hash_sir_expr(body, &mut inner, next_idx, fn_map, memo, visiting, hasher);
+                hasher.update(b")");
+            }
+        },
+        TypedExprKind::Quantifier {
+            kind,
+            pattern,
+            coll,
+            body,
+            ..
+        } => {
+            hasher.update(format!("Q({kind:?},").as_bytes());
+            hash_sir_expr(coll, locals, next_idx, fn_map, memo, visiting, hasher);
+            let mut inner = locals.clone();
+            hash_pattern(pattern, &mut inner, next_idx, hasher);
+            hash_sir_expr(body, &mut inner, next_idx, fn_map, memo, visiting, hasher);
+            hasher.update(b")");
+        }
         TypedExprKind::Return { value } => {
             hasher.update(b"Ret(");
             hash_sir_expr(value, locals, next_idx, fn_map, memo, visiting, hasher);
             hasher.update(b")");
         }
         TypedExprKind::Block { stmts, tail } => {
-            // Unwrap trivial single-tail block `{ expr }` so `{ x }` and `x` normalize identically!
             if stmts.is_empty()
                 && let Some(t) = tail
             {
@@ -1086,65 +1699,15 @@ fn hash_sir_expr(
             }
             let mut block_locals = locals.clone();
             hasher.update(b"Blk(");
-            for s in stmts {
-                match s {
-                    TypedStmt::Let {
-                        id,
-                        mutable,
-                        ty,
-                        value,
-                        ..
-                    } => {
-                        hasher.update(if *mutable {
-                            b"LetM(".as_slice()
-                        } else {
-                            b"Let(".as_slice()
-                        });
-                        hasher.update(ty.to_string().as_bytes());
-                        hash_sir_expr(
-                            value,
-                            &mut block_locals,
-                            next_idx,
-                            fn_map,
-                            memo,
-                            visiting,
-                            hasher,
-                        );
-                        let idx = *next_idx;
-                        *next_idx += 1;
-                        block_locals.insert(*id, idx);
-                        hasher.update(b");");
-                    }
-                    TypedStmt::Assign { id, value, .. } => {
-                        hasher.update(b"Asg(");
-                        let idx = block_locals.get(id).copied().unwrap_or(u32::MAX);
-                        hasher.update(idx.to_le_bytes());
-                        hash_sir_expr(
-                            value,
-                            &mut block_locals,
-                            next_idx,
-                            fn_map,
-                            memo,
-                            visiting,
-                            hasher,
-                        );
-                        hasher.update(b");");
-                    }
-                    TypedStmt::Expr { expr: e, .. } => {
-                        hasher.update(b"Stmt(");
-                        hash_sir_expr(
-                            e,
-                            &mut block_locals,
-                            next_idx,
-                            fn_map,
-                            memo,
-                            visiting,
-                            hasher,
-                        );
-                        hasher.update(b");");
-                    }
-                }
-            }
+            hash_sir_stmts(
+                stmts,
+                &mut block_locals,
+                next_idx,
+                fn_map,
+                memo,
+                visiting,
+                hasher,
+            );
             if let Some(t) = tail {
                 hasher.update(b"Tail(");
                 hash_sir_expr(
@@ -1159,6 +1722,65 @@ fn hash_sir_expr(
                 hasher.update(b")");
             }
             hasher.update(b")");
+        }
+    }
+}
+
+fn hash_sir_stmts(
+    stmts: &[TypedStmt],
+    locals: &mut BTreeMap<LocalId, u32>,
+    next_idx: &mut u32,
+    fn_map: &BTreeMap<FnId, &TypedFunction>,
+    memo: &mut BTreeMap<FnId, String>,
+    visiting: &mut BTreeSet<FnId>,
+    hasher: &mut Sha256,
+) {
+    for s in stmts {
+        match s {
+            TypedStmt::Let {
+                id,
+                mutable,
+                ty,
+                value,
+                ..
+            } => {
+                hasher.update(if *mutable {
+                    b"LetM(".as_slice()
+                } else {
+                    b"Let(".as_slice()
+                });
+                hasher.update(ty.to_string().as_bytes());
+                hash_sir_expr(value, locals, next_idx, fn_map, memo, visiting, hasher);
+                let idx = *next_idx;
+                *next_idx += 1;
+                locals.insert(*id, idx);
+                hasher.update(b");");
+            }
+            TypedStmt::Assign { id, value, .. } => {
+                hasher.update(b"Asg(");
+                let idx = locals.get(id).copied().unwrap_or(u32::MAX);
+                hasher.update(idx.to_le_bytes());
+                hash_sir_expr(value, locals, next_idx, fn_map, memo, visiting, hasher);
+                hasher.update(b");");
+            }
+            TypedStmt::For {
+                pattern,
+                iter,
+                body,
+                ..
+            } => {
+                hasher.update(b"For(");
+                hash_sir_expr(iter, locals, next_idx, fn_map, memo, visiting, hasher);
+                let mut inner = locals.clone();
+                hash_pattern(pattern, &mut inner, next_idx, hasher);
+                hash_sir_stmts(body, &mut inner, next_idx, fn_map, memo, visiting, hasher);
+                hasher.update(b");");
+            }
+            TypedStmt::Expr { expr: e, .. } => {
+                hasher.update(b"Stmt(");
+                hash_sir_expr(e, locals, next_idx, fn_map, memo, visiting, hasher);
+                hasher.update(b");");
+            }
         }
     }
 }

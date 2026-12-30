@@ -1,0 +1,34 @@
+pub type Ledger = Map<u64, Int>
+pub struct Transfer { from: u64, to: u64, amount: Int }
+pub enum Outcome { Commit(Ledger), Reject }
+
+pub total fn nonnegative(l: Ledger) -> bool {
+    forall (_, b) in l: b >= 0
+}
+
+contract settle(before: Ledger, txs: List<Transfer>) -> Outcome
+    requires nonnegative(before)
+
+/// Gross-outgoing candidate (`settle@v2` proposal): prohibits reusing intra-batch incoming funds.
+/// Each account's total outgoing transfers cannot exceed its initial balance at batch start.
+pub total fn settle_model(before: Ledger, txs: List<Transfer>) -> Outcome
+    implements settle
+{
+    for t in txs {
+        if t.amount <= 0 || t.from == t.to
+            || !before.contains(t.from) || !before.contains(t.to) {
+            return Reject;
+        }
+    }
+    let within_initial = forall (id, balance) in before:
+        txs.filter(|t| t.from == id).map(|t| t.amount).sum() <= balance;
+    if !within_initial {
+        return Reject;
+    }
+    let after = before.map_values(|id, balance|
+        balance
+        + txs.filter(|t| t.to == id).map(|t| t.amount).sum()
+        - txs.filter(|t| t.from == id).map(|t| t.amount).sum()
+    );
+    if nonnegative(after) { Commit(after) } else { Reject }
+}

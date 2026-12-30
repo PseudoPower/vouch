@@ -1,0 +1,7 @@
+total fn sum_body(xs: List<Int>) -> Int {
+    xs.fold(0, |acc, x| acc + x)
+}
+
+@deterministic
+contract sum(xs: List<Int>) -> Int
+    ensures |result| result == sum_body(xs)

@@ -3,10 +3,10 @@ use std::collections::BTreeMap;
 use num_bigint::BigInt;
 use serde::Deserialize;
 
-use vouch_explore::{InputDomainSpec, ScalarDomain, SirValue};
+use vouch_explore::{InputDomainSpec, OutputDomainSpec, SamplingProfile, ScalarDomain, SirValue};
 use vouch_front::ast::ValType;
 use vouch_front::span::{DiagCode, Diagnostic};
-use vouch_sir::SirParam;
+use vouch_sir::{SirModule, SirParam};
 
 #[derive(Debug, Deserialize)]
 struct TomlDomainFile {
@@ -15,18 +15,24 @@ struct TomlDomainFile {
     #[serde(default)]
     input_space: Option<BTreeMap<String, String>>,
     #[serde(default)]
-    outputs: Option<TomlOutputSection>,
+    outputs: Option<toml::Value>,
+    #[serde(default)]
+    sampling: Option<TomlSamplingSection>,
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum TomlOutputSection {
-    RangeStr(String),
-    Table {
-        range: Option<String>,
-        min: Option<i64>,
-        max: Option<i64>,
-    },
+struct TomlSamplingSection {
+    ledger_keys: Option<Vec<u64>>,
+    balance_min: Option<i64>,
+    balance_max: Option<i64>,
+    tx_amounts: Option<Vec<i64>>,
+    list_max_len: Option<usize>,
+}
+
+pub struct LoadedDomains {
+    pub input: Option<InputDomainSpec>,
+    pub output: Option<OutputDomainSpec>,
+    pub sampling: Option<SamplingProfile>,
 }
 
 pub fn parse_scalar_domain(raw: &str, expected_ty: &ValType) -> Result<ScalarDomain, Diagnostic> {
@@ -129,6 +135,13 @@ pub fn parse_scalar_domain(raw: &str, expected_ty: &ValType) -> Result<ScalarDom
                     .map_err(|msg| Diagnostic::new(DiagCode::E0002InvalidDomain, msg, None))
             }
         }
+        other => Err(Diagnostic::new(
+            DiagCode::E0002InvalidDomain,
+            format!(
+                "inline scalar range '{s}' is not supported for non-scalar type '{other}'; use `--domain <file.toml>`"
+            ),
+            None,
+        )),
     }
 }
 
@@ -150,6 +163,49 @@ pub fn parse_inline_input_domain(
         ));
     }
 
+    // Special case: single `List<Scalar>` parameter passed inline like `xs=[1, -2, 3]` or `xs=[]`
+    if params.len() == 1
+        && let ValType::List(inner) = &params[0].ty
+    {
+        let rhs = if let Some((k, v)) = trimmed.split_once('=') {
+            if k.trim() != params[0].name {
+                return Err(Diagnostic::new(
+                    DiagCode::E0002InvalidDomain,
+                    format!("unknown parameter '{}' in `--input`", k.trim()),
+                    None,
+                ));
+            }
+            v.trim()
+        } else {
+            trimmed
+        };
+        if let Some(body) = rhs.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            let mut items = Vec::new();
+            if !body.trim().is_empty() {
+                for elem_raw in body.split(',') {
+                    let dom = parse_scalar_domain(elem_raw.trim(), inner)?;
+                    let mut it = dom.iter_values();
+                    if let Some(first) = it.next()
+                        && it.next().is_none()
+                    {
+                        items.push(first);
+                    } else {
+                        return Err(Diagnostic::new(
+                            DiagCode::E0002InvalidDomain,
+                            "list literal elements in `--input` must be concrete values",
+                            None,
+                        ));
+                    }
+                }
+            }
+            return Ok(InputDomainSpec::ExplicitPoints {
+                param_names: vec![params[0].name.clone()],
+                points: vec![vec![SirValue::List(items)]],
+                display: format!("{}={rhs}", params[0].name),
+            });
+        }
+    }
+
     let mut bindings: BTreeMap<String, String> = BTreeMap::new();
     for part in trimmed.split([',', ';']) {
         let p = part.trim();
@@ -157,7 +213,6 @@ pub fn parse_inline_input_domain(
             continue;
         }
         let Some((name, val_spec)) = p.split_once('=') else {
-            // Convenience: if target has 1 parameter and user wrote `--input '-16..=16'`, bind directly!
             if params.len() == 1 && bindings.is_empty() {
                 bindings.insert(params[0].name.clone(), p.to_string());
                 continue;
@@ -211,10 +266,11 @@ pub fn parse_inline_input_domain(
 }
 
 pub fn load_toml_domains(
+    module: &SirModule,
     toml_src: &str,
     params: &[SirParam],
     ret_ty: Option<&ValType>,
-) -> Result<(Option<InputDomainSpec>, Option<ScalarDomain>), Diagnostic> {
+) -> Result<LoadedDomains, Diagnostic> {
     let parsed: TomlDomainFile = toml::from_str(toml_src).map_err(|e| {
         Diagnostic::new(
             DiagCode::E0002InvalidDomain,
@@ -231,7 +287,7 @@ pub fn load_toml_domains(
         ));
     }
 
-    let input_dom = if !parsed.inputs.is_empty() {
+    let input = if !parsed.inputs.is_empty() {
         let mut points = Vec::with_capacity(parsed.inputs.len());
         for row in &parsed.inputs {
             let mut tuple = Vec::with_capacity(params.len());
@@ -243,13 +299,15 @@ pub fn load_toml_domains(
                         None,
                     ));
                 };
-                tuple.push(toml_value_to_sir(val, &p.ty, &p.name)?);
+                tuple.push(toml_value_to_sir(module, val, &p.ty, &p.name)?);
             }
             points.push(tuple);
         }
+        let display = format!("{} explicit point(s)", points.len());
         Some(InputDomainSpec::ExplicitPoints {
             param_names: params.iter().map(|p| p.name.clone()).collect(),
             points,
+            display,
         })
     } else if let Some(space) = &parsed.input_space {
         let mut param_domains = Vec::with_capacity(params.len());
@@ -268,37 +326,244 @@ pub fn load_toml_domains(
         None
     };
 
-    let output_dom = match (parsed.outputs, ret_ty) {
-        (Some(TomlOutputSection::RangeStr(s)), Some(rty)) => Some(parse_scalar_domain(&s, rty)?),
-        (Some(TomlOutputSection::Table { range: Some(s), .. }), Some(rty)) => {
-            Some(parse_scalar_domain(&s, rty)?)
-        }
-        (
-            Some(TomlOutputSection::Table {
-                range: None,
-                min: Some(lo),
-                max: Some(hi),
-            }),
-            Some(rty),
-        ) => {
-            let s = format!("{lo}..={hi}");
-            Some(parse_scalar_domain(&s, rty)?)
-        }
-        (Some(_), None) => None,
-        (None, _) => None,
-        _ => {
-            return Err(Diagnostic::new(
-                DiagCode::E0002InvalidDomain,
-                "invalid `[outputs]` section in domain TOML; specify `range = \"min..=max\"` or `min`/`max`",
-                None,
-            ));
-        }
+    let output = match (parsed.outputs, ret_ty) {
+        (Some(out_val), Some(rty)) => Some(parse_toml_output_domain(module, &out_val, rty)?),
+        _ => None,
     };
 
-    Ok((input_dom, output_dom))
+    let sampling = parsed.sampling.map(|s| {
+        let def = SamplingProfile::default();
+        SamplingProfile {
+            u64_keys: s.ledger_keys.unwrap_or(def.u64_keys),
+            balance_min: s.balance_min.unwrap_or(def.balance_min),
+            balance_max: s.balance_max.unwrap_or(def.balance_max),
+            tx_amounts: s.tx_amounts.unwrap_or(def.tx_amounts),
+            list_max_len: s.list_max_len.unwrap_or(def.list_max_len),
+        }
+    });
+
+    Ok(LoadedDomains {
+        input,
+        output,
+        sampling,
+    })
+}
+
+fn parse_toml_output_domain(
+    module: &SirModule,
+    val: &toml::Value,
+    ret_ty: &ValType,
+) -> Result<OutputDomainSpec, Diagnostic> {
+    if let toml::Value::String(s) = val {
+        return Ok(OutputDomainSpec::Scalar(parse_scalar_domain(s, ret_ty)?));
+    }
+
+    let toml::Value::Table(tbl) = val else {
+        return Err(Diagnostic::new(
+            DiagCode::E0002InvalidDomain,
+            "invalid `[outputs]` section in domain TOML",
+            None,
+        ));
+    };
+
+    if let Some(toml::Value::String(range_s)) = tbl.get("range") {
+        return Ok(OutputDomainSpec::Scalar(parse_scalar_domain(
+            range_s, ret_ty,
+        )?));
+    }
+    if let (Some(toml::Value::Integer(lo)), Some(toml::Value::Integer(hi))) =
+        (tbl.get("min"), tbl.get("max"))
+    {
+        let s = format!("{lo}..={hi}");
+        return Ok(OutputDomainSpec::Scalar(parse_scalar_domain(&s, ret_ty)?));
+    }
+
+    // Structured Enum output domain (e.g. `Outcome` with `variants = ["Reject", "Commit"]`, `ledger_keys`, `balance_min`, `balance_max`)
+    if let ValType::Enum(eid, ename) = ret_ty {
+        let edecl = module.enum_decl(*eid).ok_or_else(|| {
+            Diagnostic::new(
+                DiagCode::E0002InvalidDomain,
+                format!("unknown enum '{ename}'"),
+                None,
+            )
+        })?;
+        let variants_arr = tbl
+            .get("variants")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| {
+                Diagnostic::new(
+                    DiagCode::E0002InvalidDomain,
+                    format!("`[outputs]` for enum '{ename}' requires `variants = [...]`"),
+                    None,
+                )
+            })?;
+
+        let mut values = Vec::new();
+        let mut variant_names = Vec::new();
+
+        for v_item in variants_arr {
+            let vname = v_item.as_str().ok_or_else(|| {
+                Diagnostic::new(
+                    DiagCode::E0002InvalidDomain,
+                    "variant name in `variants` must be a string",
+                    None,
+                )
+            })?;
+            let (vidx, (_, payload_ty)) = edecl
+                .variants
+                .iter()
+                .enumerate()
+                .find(|(_, (n, _))| n == vname)
+                .ok_or_else(|| {
+                    Diagnostic::new(
+                        DiagCode::E0002InvalidDomain,
+                        format!("enum '{ename}' has no variant '{vname}'"),
+                        None,
+                    )
+                })?;
+            variant_names.push(vname.to_string());
+
+            match payload_ty {
+                None => {
+                    values.push(SirValue::Enum {
+                        id: *eid,
+                        enum_name: ename.clone(),
+                        variant_idx: vidx,
+                        variant_name: vname.to_string(),
+                        payload: None,
+                    });
+                }
+                Some(ValType::Map(kty, vty)) if **kty == ValType::U64 && **vty == ValType::Int => {
+                    let keys_arr = tbl
+                        .get("ledger_keys")
+                        .and_then(|v| v.as_array())
+                        .ok_or_else(|| {
+                            Diagnostic::new(
+                                DiagCode::E0002InvalidDomain,
+                                format!(
+                                    "`[outputs]` variant '{vname}' requires `ledger_keys = [...]`"
+                                ),
+                                None,
+                            )
+                        })?;
+                    let mut keys = Vec::with_capacity(keys_arr.len());
+                    for k in keys_arr {
+                        let ki = k.as_integer().filter(|&x| x >= 0).ok_or_else(|| {
+                            Diagnostic::new(
+                                DiagCode::E0002InvalidDomain,
+                                "`ledger_keys` entries must be non-negative u64 integers",
+                                None,
+                            )
+                        })?;
+                        keys.push(ki as u64);
+                    }
+                    keys.sort_unstable();
+                    keys.dedup();
+
+                    let bmin = tbl
+                        .get("balance_min")
+                        .and_then(|v| v.as_integer())
+                        .ok_or_else(|| {
+                            Diagnostic::new(
+                                DiagCode::E0002InvalidDomain,
+                                "`[outputs]` requires `balance_min`",
+                                None,
+                            )
+                        })?;
+                    let bmax = tbl
+                        .get("balance_max")
+                        .and_then(|v| v.as_integer())
+                        .ok_or_else(|| {
+                            Diagnostic::new(
+                                DiagCode::E0002InvalidDomain,
+                                "`[outputs]` requires `balance_max`",
+                                None,
+                            )
+                        })?;
+                    if bmin > bmax {
+                        return Err(Diagnostic::new(
+                            DiagCode::E0002InvalidDomain,
+                            format!(
+                                "empty balance range: balance_min ({bmin}) > balance_max ({bmax})"
+                            ),
+                            None,
+                        ));
+                    }
+
+                    let mut maps: Vec<BTreeMap<SirValue, SirValue>> = vec![BTreeMap::new()];
+                    for &key in &keys {
+                        let mut next_maps =
+                            Vec::with_capacity(maps.len() * (bmax - bmin + 1) as usize);
+                        for prefix in &maps {
+                            for bal in bmin..=bmax {
+                                let mut m = prefix.clone();
+                                m.insert(SirValue::U64(key), SirValue::Int(BigInt::from(bal)));
+                                next_maps.push(m);
+                            }
+                        }
+                        maps = next_maps;
+                    }
+
+                    for m in maps {
+                        values.push(SirValue::Enum {
+                            id: *eid,
+                            enum_name: ename.clone(),
+                            variant_idx: vidx,
+                            variant_name: vname.to_string(),
+                            payload: Some(Box::new(SirValue::Map(m))),
+                        });
+                    }
+                }
+                Some(other) => {
+                    return Err(Diagnostic::new(
+                        DiagCode::E0002InvalidDomain,
+                        format!("unsupported enum payload type '{other}' in `[outputs]` generator"),
+                        None,
+                    ));
+                }
+            }
+        }
+
+        let bmin = tbl
+            .get("balance_min")
+            .and_then(|v| v.as_integer())
+            .unwrap_or(0);
+        let bmax = tbl
+            .get("balance_max")
+            .and_then(|v| v.as_integer())
+            .unwrap_or(0);
+        let keys_disp = tbl
+            .get("ledger_keys")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_integer())
+                    .map(|x| x.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .unwrap_or_default();
+        let display = format!(
+            "{ename}(variants=[{}], keys=[{keys_disp}], balance={bmin}..={bmax})",
+            variant_names.join(",")
+        );
+
+        return Ok(OutputDomainSpec::Explicit {
+            values,
+            exhausts_type: false,
+            display,
+        });
+    }
+
+    Err(Diagnostic::new(
+        DiagCode::E0002InvalidDomain,
+        format!("unsupported `[outputs]` configuration for return type '{ret_ty}'"),
+        None,
+    ))
 }
 
 fn toml_value_to_sir(
+    module: &SirModule,
     val: &toml::Value,
     expected: &ValType,
     name: &str,
@@ -310,13 +575,126 @@ fn toml_value_to_sir(
             let n = s.trim().parse::<BigInt>().map_err(|_| {
                 Diagnostic::new(
                     DiagCode::E0002InvalidDomain,
-                    format!("invalid integer string '{s}' for parameter '{name}'"),
+                    format!("invalid integer string '{s}' for '{name}'"),
                     None,
                 )
             })?;
             Ok(SirValue::Int(n))
         }
         (ValType::U64, toml::Value::Integer(i)) if *i >= 0 => Ok(SirValue::U64(*i as u64)),
+        (ValType::List(elem_ty), toml::Value::Array(arr)) => {
+            let mut items = Vec::with_capacity(arr.len());
+            for (idx, item) in arr.iter().enumerate() {
+                items.push(toml_value_to_sir(
+                    module,
+                    item,
+                    elem_ty,
+                    &format!("{name}[{idx}]"),
+                )?);
+            }
+            Ok(SirValue::List(items))
+        }
+        // `Map<u64, Int>` written either as `[{ id = 1, balance = 1 }, ...]` (plan §4) OR `{ "1" = 1, ... }`!
+        (ValType::Map(kty, vty), toml::Value::Array(arr)) => {
+            let mut entries = BTreeMap::new();
+            for (idx, row) in arr.iter().enumerate() {
+                let toml::Value::Table(tbl) = row else {
+                    return Err(Diagnostic::new(
+                        DiagCode::E0002InvalidDomain,
+                        format!(
+                            "expected `{{ id = ..., balance = ... }}` table in `{name}[{idx}]`"
+                        ),
+                        None,
+                    ));
+                };
+                let k_raw = tbl.get("id").or_else(|| tbl.get("key")).ok_or_else(|| {
+                    Diagnostic::new(
+                        DiagCode::E0002InvalidDomain,
+                        format!("missing `id` (or `key`) in `{name}[{idx}]`"),
+                        None,
+                    )
+                })?;
+                let v_raw = tbl
+                    .get("balance")
+                    .or_else(|| tbl.get("value"))
+                    .ok_or_else(|| {
+                        Diagnostic::new(
+                            DiagCode::E0002InvalidDomain,
+                            format!("missing `balance` (or `value`) in `{name}[{idx}]`"),
+                            None,
+                        )
+                    })?;
+                let kv = toml_value_to_sir(module, k_raw, kty, &format!("{name}[{idx}].id"))?;
+                let vv = toml_value_to_sir(module, v_raw, vty, &format!("{name}[{idx}].balance"))?;
+                entries.insert(kv, vv);
+            }
+            Ok(SirValue::Map(entries))
+        }
+        (ValType::Map(kty, vty), toml::Value::Table(tbl)) => {
+            let mut entries = BTreeMap::new();
+            for (k_str, v_raw) in tbl {
+                let kv = match kty.as_ref() {
+                    ValType::U64 => {
+                        let u = k_str.parse::<u64>().map_err(|_| {
+                            Diagnostic::new(
+                                DiagCode::E0002InvalidDomain,
+                                format!("invalid u64 key '{k_str}' in '{name}'"),
+                                None,
+                            )
+                        })?;
+                        SirValue::U64(u)
+                    }
+                    ValType::Int => {
+                        let n = k_str.parse::<BigInt>().map_err(|_| {
+                            Diagnostic::new(
+                                DiagCode::E0002InvalidDomain,
+                                format!("invalid Int key '{k_str}' in '{name}'"),
+                                None,
+                            )
+                        })?;
+                        SirValue::Int(n)
+                    }
+                    _ => {
+                        return Err(Diagnostic::new(
+                            DiagCode::E0002InvalidDomain,
+                            format!("unsupported TOML table key type '{kty}'"),
+                            None,
+                        ));
+                    }
+                };
+                let vv = toml_value_to_sir(module, v_raw, vty, &format!("{name}.{k_str}"))?;
+                entries.insert(kv, vv);
+            }
+            Ok(SirValue::Map(entries))
+        }
+        (ValType::Struct(sid, sname), toml::Value::Table(tbl)) => {
+            let sdecl = module.struct_decl(*sid).ok_or_else(|| {
+                Diagnostic::new(
+                    DiagCode::E0002InvalidDomain,
+                    format!("unknown struct '{sname}'"),
+                    None,
+                )
+            })?;
+            let mut fields = Vec::with_capacity(sdecl.fields.len());
+            for (fname, fty) in &sdecl.fields {
+                let fraw = tbl.get(fname).ok_or_else(|| {
+                    Diagnostic::new(
+                        DiagCode::E0002InvalidDomain,
+                        format!("missing field '{fname}' in struct '{sname}' for '{name}'"),
+                        None,
+                    )
+                })?;
+                fields.push((
+                    fname.clone(),
+                    toml_value_to_sir(module, fraw, fty, &format!("{name}.{fname}"))?,
+                ));
+            }
+            Ok(SirValue::Struct {
+                id: *sid,
+                name: sname.clone(),
+                fields,
+            })
+        }
         _ => Err(Diagnostic::new(
             DiagCode::E0002InvalidDomain,
             format!("type mismatch in TOML input for '{name}': expected {expected}"),

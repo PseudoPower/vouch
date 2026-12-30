@@ -1,0 +1,17 @@
+pub type Ledger = Map<u64, Int>
+pub struct Transfer { from: u64, to: u64, amount: Int }
+pub enum Outcome { Commit(Ledger), Reject }
+
+pub total fn nonnegative(l: Ledger) -> bool {
+    forall (_, b) in l: b >= 0
+}
+
+contract settle(before: Ledger, txs: List<Transfer>) -> Outcome
+    requires nonnegative(before)
+
+law conservation(before: Ledger, txs: List<Transfer>) for settle {
+    match settle(before, txs) {
+        Commit(after) => after.values().sum() == before.values().sum(),
+        Reject => true,
+    }
+}

@@ -1,0 +1,8 @@
+decision DEC_001 for settle@v1 {
+    input: (Ledger { 1: 1, 2: 0, 3: 0 }, [
+        Transfer { from: 2, to: 3, amount: 1 },
+        Transfer { from: 1, to: 2, amount: 1 },
+    ]),
+    expect: Commit(Ledger { 1: 0, 2: 0, 3: 1 }),
+    rationale: "允许使用批内入账，忽略输入顺序",
+}

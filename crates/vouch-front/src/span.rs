@@ -179,6 +179,7 @@ pub enum DiagCode {
     E0209UnsupportedNondetCalls,
     E0210VersionMismatch,
     E0211ImmutableAssignment,
+    E0212NonExhaustiveMatch,
     E0301KernelAdmission,
 }
 
@@ -201,6 +202,7 @@ impl DiagCode {
             DiagCode::E0209UnsupportedNondetCalls => "E0209",
             DiagCode::E0210VersionMismatch => "E0210",
             DiagCode::E0211ImmutableAssignment => "E0211",
+            DiagCode::E0212NonExhaustiveMatch => "E0212",
             DiagCode::E0301KernelAdmission => "E0301",
         }
     }

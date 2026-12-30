@@ -1,0 +1,40 @@
+pub type Ledger = Map<u64, Int>
+pub struct Transfer { from: u64, to: u64, amount: Int }
+pub enum Outcome { Commit(Ledger), Reject }
+
+pub total fn nonnegative(l: Ledger) -> bool {
+    forall (_, b) in l: b >= 0
+}
+
+pub total fn valid_txs(before: Ledger, txs: List<Transfer>) -> bool {
+    forall t in txs:
+        t.amount > 0 && t.from != t.to && before.contains(t.from) && before.contains(t.to)
+}
+
+pub total fn net_solvent(before: Ledger, txs: List<Transfer>) -> bool {
+    let after = before.map_values(|id, balance|
+        balance
+        + txs.filter(|t| t.to == id).map(|t| t.amount).sum()
+        - txs.filter(|t| t.from == id).map(|t| t.amount).sum()
+    );
+    nonnegative(after)
+}
+
+contract settle(before: Ledger, txs: List<Transfer>) -> Outcome
+    requires nonnegative(before)
+
+law conservation(before: Ledger, txs: List<Transfer>) for settle {
+    match settle(before, txs) {
+        Commit(after) => after.values().sum() == before.values().sum(),
+        Reject => true,
+    }
+}
+
+law must_commit(before: Ledger, txs: List<Transfer>) for settle
+    requires valid_txs(before, txs) && net_solvent(before, txs)
+{
+    match settle(before, txs) {
+        Commit(after) => nonnegative(after),
+        Reject => false,
+    }
+}

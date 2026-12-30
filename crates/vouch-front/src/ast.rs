@@ -6,6 +6,12 @@ use serde::{Deserialize, Serialize};
 use crate::span::Span;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct StructId(pub u32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct EnumId(pub u32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Determinism {
     Deterministic,
     Nondet,
@@ -24,11 +30,23 @@ pub enum FnFlavor {
     Total,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum QuantifierKind {
+    Forall,
+    Exists,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum ValType {
     Bool,
     Int,
     U64,
+    Tuple(Vec<ValType>),
+    Option(Box<ValType>),
+    List(Box<ValType>),
+    Map(Box<ValType>, Box<ValType>),
+    Struct(StructId, String),
+    Enum(EnumId, String),
 }
 
 impl fmt::Display for ValType {
@@ -37,13 +55,79 @@ impl fmt::Display for ValType {
             ValType::Bool => write!(f, "Bool"),
             ValType::Int => write!(f, "Int"),
             ValType::U64 => write!(f, "u64"),
+            ValType::Tuple(ts) => {
+                let s: Vec<String> = ts.iter().map(ToString::to_string).collect();
+                write!(f, "({})", s.join(", "))
+            }
+            ValType::Option(t) => write!(f, "Option<{t}>"),
+            ValType::List(t) => write!(f, "List<{t}>"),
+            ValType::Map(k, v) => write!(f, "Map<{k}, {v}>"),
+            ValType::Struct(_, name) | ValType::Enum(_, name) => write!(f, "{name}"),
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TypeAst {
+pub enum TypeAst {
+    Named {
+        name: String,
+        args: Vec<TypeAst>,
+        span: Span,
+    },
+    Tuple {
+        elems: Vec<TypeAst>,
+        span: Span,
+    },
+}
+
+impl TypeAst {
+    pub fn span(&self) -> Span {
+        match self {
+            TypeAst::Named { span, .. } | TypeAst::Tuple { span, .. } => *span,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeAliasAst {
+    pub vis: Visibility,
     pub name: String,
+    pub name_span: Span,
+    pub target: TypeAst,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldDeclAst {
+    pub name: String,
+    pub name_span: Span,
+    pub ty: TypeAst,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StructDeclAst {
+    pub vis: Visibility,
+    pub name: String,
+    pub name_span: Span,
+    pub fields: Vec<FieldDeclAst>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VariantDeclAst {
+    pub name: String,
+    pub name_span: Span,
+    pub payload: Option<TypeAst>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnumDeclAst {
+    pub vis: Visibility,
+    pub name: String,
+    pub name_span: Span,
+    pub variants: Vec<VariantDeclAst>,
     pub span: Span,
 }
 
@@ -140,6 +224,9 @@ pub struct DecisionAst {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ItemAst {
+    TypeAlias(TypeAliasAst),
+    Struct(StructDeclAst),
+    Enum(EnumDeclAst),
     Contract(ContractAst),
     Spec(SpecAst),
     Function(FnAst),
@@ -165,6 +252,7 @@ pub enum BinOp {
     Mul,
     Div,
     Mod,
+    Concat, // `++`
     Eq,
     Ne,
     Lt,
@@ -173,6 +261,50 @@ pub enum BinOp {
     Ge,
     And,
     Or,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PatternAst {
+    Wildcard(Span),
+    BoolLit(bool, Span),
+    IntLit(BigInt, Span),
+    U64Lit(u64, Span),
+    Tuple(Vec<PatternAst>, Span),
+    /// Matches either a local variable binding `x`, a unit enum variant `Reject` / `None`,
+    /// or a payload variant `Commit(p)` / `Outcome::Commit(p)` / `Some(p)`.
+    Path {
+        qualifier: Option<String>,
+        name: String,
+        payload: Option<Box<PatternAst>>,
+        span: Span,
+    },
+}
+
+impl PatternAst {
+    pub fn span(&self) -> Span {
+        match self {
+            PatternAst::Wildcard(s)
+            | PatternAst::BoolLit(_, s)
+            | PatternAst::IntLit(_, s)
+            | PatternAst::U64Lit(_, s)
+            | PatternAst::Tuple(_, s)
+            | PatternAst::Path { span: s, .. } => *s,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatchArmAst {
+    pub pattern: PatternAst,
+    pub guard: Option<ExprAst>,
+    pub body: ExprAst,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClosureParamAst {
+    pub name: String,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -189,6 +321,12 @@ pub enum StmtAst {
         name: String,
         name_span: Span,
         value: ExprAst,
+        span: Span,
+    },
+    For {
+        pattern: PatternAst,
+        iter: ExprAst,
+        body: Vec<StmtAst>,
         span: Span,
     },
     Expr {
@@ -215,6 +353,63 @@ pub enum ExprAst {
         name: String,
         span: Span,
     },
+    PathCall {
+        qualifier: Option<String>,
+        name: String,
+        name_span: Span,
+        args: Vec<ExprAst>,
+        span: Span,
+    },
+    PathUnit {
+        qualifier: String,
+        name: String,
+        span: Span,
+    },
+    Tuple {
+        items: Vec<ExprAst>,
+        span: Span,
+    },
+    ListLit {
+        items: Vec<ExprAst>,
+        span: Span,
+    },
+    /// Either `StructName { field: expr, ... }` or `MapTypeName { key_expr: val_expr, ... }`.
+    BraceInit {
+        type_name: String,
+        type_span: Span,
+        entries: Vec<(ExprAst, ExprAst)>,
+        span: Span,
+    },
+    Field {
+        base: Box<ExprAst>,
+        field: String,
+        field_span: Span,
+        span: Span,
+    },
+    TupleIndex {
+        base: Box<ExprAst>,
+        index: usize,
+        span: Span,
+    },
+    MethodCall {
+        receiver: Box<ExprAst>,
+        method: String,
+        method_span: Span,
+        args: Vec<ExprAst>,
+        span: Span,
+    },
+    Closure {
+        params: Vec<ClosureParamAst>,
+        body: Box<ExprAst>,
+        span: Span,
+    },
+    Quantifier {
+        kind: QuantifierKind,
+        pattern: PatternAst,
+        coll: Box<ExprAst>,
+        body: Box<ExprAst>,
+        span: Span,
+    },
     Unary {
         op: UnaryOp,
         expr: Box<ExprAst>,
@@ -232,10 +427,9 @@ pub enum ExprAst {
         else_branch: Option<Box<ExprAst>>,
         span: Span,
     },
-    Call {
-        callee: String,
-        callee_span: Span,
-        args: Vec<ExprAst>,
+    Match {
+        scrutinee: Box<ExprAst>,
+        arms: Vec<MatchArmAst>,
         span: Span,
     },
     Return {
@@ -256,10 +450,20 @@ impl ExprAst {
             | ExprAst::U64Lit { span, .. }
             | ExprAst::BoolLit { span, .. }
             | ExprAst::Var { span, .. }
+            | ExprAst::PathCall { span, .. }
+            | ExprAst::PathUnit { span, .. }
+            | ExprAst::Tuple { span, .. }
+            | ExprAst::ListLit { span, .. }
+            | ExprAst::BraceInit { span, .. }
+            | ExprAst::Field { span, .. }
+            | ExprAst::TupleIndex { span, .. }
+            | ExprAst::MethodCall { span, .. }
+            | ExprAst::Closure { span, .. }
+            | ExprAst::Quantifier { span, .. }
             | ExprAst::Unary { span, .. }
             | ExprAst::Binary { span, .. }
             | ExprAst::If { span, .. }
-            | ExprAst::Call { span, .. }
+            | ExprAst::Match { span, .. }
             | ExprAst::Return { span, .. }
             | ExprAst::Block { span, .. } => *span,
         }

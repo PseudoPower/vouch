@@ -6,6 +6,9 @@ use crate::span::{DiagCode, Diagnostic, FileId, Span};
 pub enum TokenKind {
     // Keywords
     Pub,
+    Type,
+    Struct,
+    Enum,
     Contract,
     Spec,
     Fn,
@@ -17,6 +20,12 @@ pub enum TokenKind {
     Law,
     Decision,
     For,
+    In,
+    Forall,
+    Exists,
+    Match,
+    While,
+    Loop,
     Let,
     Mut,
     If,
@@ -32,34 +41,37 @@ pub enum TokenKind {
     StringLit(String),
 
     // Punctuation & operators
-    At,       // @
-    Arrow,    // ->
-    FatArrow, // =>
-    LParen,   // (
-    RParen,   // )
-    LBrace,   // {
-    RBrace,   // }
-    LBracket, // [
-    RBracket, // ]
-    Comma,    // ,
-    Colon,    // :
-    Semi,     // ;
-    Pipe,     // |
-    OrOr,     // ||
-    AndAnd,   // &&
-    Eq,       // =
-    EqEq,     // ==
-    Bang,     // !
-    BangEq,   // !=
-    Lt,       // <
-    Le,       // <=
-    Gt,       // >
-    Ge,       // >=
-    Plus,     // +
-    Minus,    // -
-    Star,     // *
-    Slash,    // /
-    Percent,  // %
+    At,         // @
+    Arrow,      // ->
+    FatArrow,   // =>
+    ColonColon, // ::
+    PlusPlus,   // ++
+    Dot,        // .
+    LParen,     // (
+    RParen,     // )
+    LBrace,     // {
+    RBrace,     // }
+    LBracket,   // [
+    RBracket,   // ]
+    Comma,      // ,
+    Colon,      // :
+    Semi,       // ;
+    Pipe,       // |
+    OrOr,       // ||
+    AndAnd,     // &&
+    Eq,         // =
+    EqEq,       // ==
+    Bang,       // !
+    BangEq,     // !=
+    Lt,         // <
+    Le,         // <=
+    Gt,         // >
+    Ge,         // >=
+    Plus,       // +
+    Minus,      // -
+    Star,       // *
+    Slash,      // /
+    Percent,    // %
 
     Eof,
 }
@@ -234,6 +246,9 @@ pub fn lex(file_id: FileId, src: &str) -> Result<Vec<Token>, Diagnostic> {
             let span = Span::new(file_id, start as u32, i as u32);
             let kind = match ident {
                 "pub" => TokenKind::Pub,
+                "type" => TokenKind::Type,
+                "struct" => TokenKind::Struct,
+                "enum" => TokenKind::Enum,
                 "contract" => TokenKind::Contract,
                 "spec" => TokenKind::Spec,
                 "fn" => TokenKind::Fn,
@@ -245,6 +260,12 @@ pub fn lex(file_id: FileId, src: &str) -> Result<Vec<Token>, Diagnostic> {
                 "law" => TokenKind::Law,
                 "decision" => TokenKind::Decision,
                 "for" => TokenKind::For,
+                "in" => TokenKind::In,
+                "forall" => TokenKind::Forall,
+                "exists" => TokenKind::Exists,
+                "match" => TokenKind::Match,
+                "while" => TokenKind::While,
+                "loop" => TokenKind::Loop,
                 "let" => TokenKind::Let,
                 "mut" => TokenKind::Mut,
                 "if" => TokenKind::If,
@@ -268,6 +289,8 @@ pub fn lex(file_id: FileId, src: &str) -> Result<Vec<Token>, Diagnostic> {
             let kind = match pair {
                 (b'-', b'>') => Some(TokenKind::Arrow),
                 (b'=', b'>') => Some(TokenKind::FatArrow),
+                (b':', b':') => Some(TokenKind::ColonColon),
+                (b'+', b'+') => Some(TokenKind::PlusPlus),
                 (b'|', b'|') => Some(TokenKind::OrOr),
                 (b'&', b'&') => Some(TokenKind::AndAnd),
                 (b'=', b'=') => Some(TokenKind::EqEq),
@@ -289,6 +312,7 @@ pub fn lex(file_id: FileId, src: &str) -> Result<Vec<Token>, Diagnostic> {
         // Single-char punctuation
         let single = match b {
             b'@' => Some(TokenKind::At),
+            b'.' => Some(TokenKind::Dot),
             b'(' => Some(TokenKind::LParen),
             b')' => Some(TokenKind::RParen),
             b'{' => Some(TokenKind::LBrace),

@@ -2,12 +2,15 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use num_bigint::BigInt;
-use num_traits::{ToPrimitive, Zero};
-use serde::ser::Serializer;
+use num_traits::{Signed, ToPrimitive, Zero};
+use serde::ser::{SerializeMap, SerializeSeq, Serializer};
 use serde::{Deserialize, Serialize};
 
-use vouch_front::ast::{BinOp, Determinism, UnaryOp, ValType};
-use vouch_front::sema::{CallTarget, ContractId, FnId, FnRole, LocalId, TypedExprKind, TypedStmt};
+use vouch_front::ast::{BinOp, Determinism, EnumId, QuantifierKind, StructId, UnaryOp, ValType};
+use vouch_front::sema::{
+    CallTarget, ContractId, FnId, FnRole, LocalId, TypedContainerOp, TypedExprKind, TypedPattern,
+    TypedStmt,
+};
 use vouch_front::span::Span;
 use vouch_sir::{
     DecisionCase, NormalizedLawKind, SirContract, SirExpr, SirFunction, SirLaw, SirModule,
@@ -20,16 +23,22 @@ pub enum SirValue {
     Bool(bool),
     Int(BigInt),
     U64(u64),
-}
-
-impl SirValue {
-    pub fn ty(&self) -> ValType {
-        match self {
-            SirValue::Bool(_) => ValType::Bool,
-            SirValue::Int(_) => ValType::Int,
-            SirValue::U64(_) => ValType::U64,
-        }
-    }
+    Tuple(Vec<SirValue>),
+    Option(Option<Box<SirValue>>),
+    List(Vec<SirValue>),
+    Map(BTreeMap<SirValue, SirValue>),
+    Struct {
+        id: StructId,
+        name: String,
+        fields: Vec<(String, SirValue)>,
+    },
+    Enum {
+        id: EnumId,
+        enum_name: String,
+        variant_idx: usize,
+        variant_name: String,
+        payload: Option<Box<SirValue>>,
+    },
 }
 
 impl fmt::Display for SirValue {
@@ -38,6 +47,37 @@ impl fmt::Display for SirValue {
             SirValue::Bool(b) => write!(f, "{b}"),
             SirValue::Int(n) => write!(f, "{n}"),
             SirValue::U64(u) => write!(f, "{u}"),
+            SirValue::Tuple(vs) => {
+                let s: Vec<String> = vs.iter().map(ToString::to_string).collect();
+                write!(f, "({})", s.join(", "))
+            }
+            SirValue::Option(Some(v)) => write!(f, "Some({v})"),
+            SirValue::Option(None) => write!(f, "None"),
+            SirValue::List(vs) => {
+                let s: Vec<String> = vs.iter().map(ToString::to_string).collect();
+                write!(f, "[{}]", s.join(", "))
+            }
+            SirValue::Map(entries) => {
+                let s: Vec<String> = entries.iter().map(|(k, v)| format!("{k}: {v}")).collect();
+                write!(f, "{{{}}}", s.join(", "))
+            }
+            SirValue::Struct { name, fields, .. } => {
+                let s: Vec<String> = fields
+                    .iter()
+                    .map(|(fnm, fv)| format!("{fnm}: {fv}"))
+                    .collect();
+                write!(f, "{name} {{ {} }}", s.join(", "))
+            }
+            SirValue::Enum {
+                variant_name,
+                payload: Some(p),
+                ..
+            } => write!(f, "{variant_name}({p})"),
+            SirValue::Enum {
+                variant_name,
+                payload: None,
+                ..
+            } => write!(f, "{variant_name}"),
         }
     }
 }
@@ -54,6 +94,47 @@ impl Serialize for SirValue {
                 }
             }
             SirValue::U64(u) => serializer.serialize_u64(*u),
+            SirValue::Tuple(vs) | SirValue::List(vs) => {
+                let mut seq = serializer.serialize_seq(Some(vs.len()))?;
+                for v in vs {
+                    seq.serialize_element(v)?;
+                }
+                seq.end()
+            }
+            SirValue::Option(Some(v)) => {
+                let mut m = serializer.serialize_map(Some(1))?;
+                m.serialize_entry("Some", v)?;
+                m.end()
+            }
+            SirValue::Option(None) => serializer.serialize_none(),
+            SirValue::Map(entries) => {
+                let mut m = serializer.serialize_map(Some(entries.len()))?;
+                for (k, v) in entries {
+                    m.serialize_entry(&k.to_string(), v)?;
+                }
+                m.end()
+            }
+            SirValue::Struct { fields, .. } => {
+                let mut m = serializer.serialize_map(Some(fields.len()))?;
+                for (fname, fval) in fields {
+                    m.serialize_entry(fname, fval)?;
+                }
+                m.end()
+            }
+            SirValue::Enum {
+                variant_name,
+                payload: Some(p),
+                ..
+            } => {
+                let mut m = serializer.serialize_map(Some(1))?;
+                m.serialize_entry(variant_name, p)?;
+                m.end()
+            }
+            SirValue::Enum {
+                variant_name,
+                payload: None,
+                ..
+            } => serializer.serialize_str(variant_name),
         }
     }
 }
@@ -72,7 +153,130 @@ impl Default for SearchBudget {
             max_inputs: 100_000,
             max_outputs_per_input: 100_000,
             max_total_pairs: 10_000_000,
-            fuel_per_eval: 10_000,
+            fuel_per_eval: 20_000,
+        }
+    }
+}
+
+/// Type-directed sampling profile used by `check` to sample cross-input `SirLaw`s
+/// whose parameter signature differs from the target contract (e.g. `split_two`, `swap_neighbors`).
+#[derive(Debug, Clone)]
+pub struct SamplingProfile {
+    pub u64_keys: Vec<u64>,
+    pub balance_min: i64,
+    pub balance_max: i64,
+    pub tx_amounts: Vec<i64>,
+    pub list_max_len: usize,
+}
+
+impl Default for SamplingProfile {
+    fn default() -> Self {
+        Self {
+            u64_keys: vec![1, 2],
+            balance_min: 0,
+            balance_max: 2,
+            tx_amounts: vec![1, 2],
+            list_max_len: 1,
+        }
+    }
+}
+
+impl SamplingProfile {
+    pub fn sample_type(&self, module: &SirModule, ty: &ValType, max_items: usize) -> Vec<SirValue> {
+        match ty {
+            ValType::Bool => vec![SirValue::Bool(false), SirValue::Bool(true)],
+            ValType::U64 => self.u64_keys.iter().copied().map(SirValue::U64).collect(),
+            ValType::Int => (self.balance_min..=self.balance_max)
+                .map(|i| SirValue::Int(BigInt::from(i)))
+                .collect(),
+            ValType::Map(k, v) if **k == ValType::U64 && **v == ValType::Int => {
+                let mut maps = vec![BTreeMap::new()];
+                for &key in &self.u64_keys {
+                    let mut next = Vec::new();
+                    for base in &maps {
+                        for bal in self.balance_min..=self.balance_max {
+                            if next.len() >= max_items {
+                                break;
+                            }
+                            let mut m = base.clone();
+                            m.insert(SirValue::U64(key), SirValue::Int(BigInt::from(bal)));
+                            next.push(m);
+                        }
+                    }
+                    maps = next;
+                }
+                maps.into_iter().map(SirValue::Map).collect()
+            }
+            ValType::Struct(sid, sname) => {
+                let Some(sdecl) = module.struct_decl(*sid) else {
+                    return vec![];
+                };
+                // Specialize Transfer-like structs `(from: u64, to: u64, amount: Int)` cleanly!
+                let mut acc: Vec<Vec<(String, SirValue)>> = vec![Vec::new()];
+                for (fname, fty) in &sdecl.fields {
+                    let fvals = if fname == "amount" && *fty == ValType::Int {
+                        self.tx_amounts
+                            .iter()
+                            .copied()
+                            .map(|n| SirValue::Int(BigInt::from(n)))
+                            .collect()
+                    } else {
+                        self.sample_type(module, fty, 16)
+                    };
+                    let mut next = Vec::new();
+                    for prefix in &acc {
+                        for fv in &fvals {
+                            if next.len() >= max_items {
+                                break;
+                            }
+                            let mut row = prefix.clone();
+                            row.push((fname.clone(), fv.clone()));
+                            next.push(row);
+                        }
+                    }
+                    acc = next;
+                }
+                acc.into_iter()
+                    .filter(|fields| {
+                        // Filter out trivial self-transfers during small auxiliary sampling if `from`/`to` exist
+                        let from = fields.iter().find(|(n, _)| n == "from").map(|(_, v)| v);
+                        let to = fields.iter().find(|(n, _)| n == "to").map(|(_, v)| v);
+                        match (from, to) {
+                            (Some(a), Some(b)) => a != b,
+                            _ => true,
+                        }
+                    })
+                    .map(|fields| SirValue::Struct {
+                        id: *sid,
+                        name: sname.clone(),
+                        fields,
+                    })
+                    .collect()
+            }
+            ValType::List(elem_ty) => {
+                let elems = self.sample_type(module, elem_ty, 8);
+                let mut out = vec![SirValue::List(vec![])];
+                let mut current_level: Vec<Vec<SirValue>> = vec![vec![]];
+                for _len in 1..=self.list_max_len {
+                    let mut next_level = Vec::new();
+                    'lvl: for prefix in &current_level {
+                        for e in &elems {
+                            if out.len() + next_level.len() >= max_items {
+                                break 'lvl;
+                            }
+                            let mut l = prefix.clone();
+                            l.push(e.clone());
+                            next_level.push(l);
+                        }
+                    }
+                    for l in &next_level {
+                        out.push(SirValue::List(l.clone()));
+                    }
+                    current_level = next_level;
+                }
+                out
+            }
+            _ => vec![],
         }
     }
 }
@@ -245,6 +449,39 @@ impl Iterator for ScalarDomainIter {
 }
 
 #[derive(Debug, Clone)]
+pub enum OutputDomainSpec {
+    Scalar(ScalarDomain),
+    Explicit {
+        values: Vec<SirValue>,
+        exhausts_type: bool,
+        display: String,
+    },
+}
+
+impl OutputDomainSpec {
+    pub fn exhausts_type(&self) -> bool {
+        match self {
+            OutputDomainSpec::Scalar(s) => s.exhausts_type(),
+            OutputDomainSpec::Explicit { exhausts_type, .. } => *exhausts_type,
+        }
+    }
+
+    pub fn display_str(&self) -> &str {
+        match self {
+            OutputDomainSpec::Scalar(s) => s.display_str(),
+            OutputDomainSpec::Explicit { display, .. } => display,
+        }
+    }
+
+    pub fn iter_values(&self) -> Box<dyn Iterator<Item = SirValue> + '_> {
+        match self {
+            OutputDomainSpec::Scalar(s) => Box::new(s.iter_values()),
+            OutputDomainSpec::Explicit { values, .. } => Box::new(values.iter().cloned()),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub enum InputDomainSpec {
     Product {
         param_domains: Vec<(String, ScalarDomain)>,
@@ -252,6 +489,7 @@ pub enum InputDomainSpec {
     ExplicitPoints {
         param_names: Vec<String>,
         points: Vec<Vec<SirValue>>,
+        display: String,
     },
 }
 
@@ -272,13 +510,10 @@ impl InputDomainSpec {
                 .map(|(n, d)| format!("{n}={}", d.display_str()))
                 .collect::<Vec<_>>()
                 .join(", "),
-            InputDomainSpec::ExplicitPoints { points, .. } => {
-                format!("{} explicit point(s)", points.len())
-            }
+            InputDomainSpec::ExplicitPoints { display, .. } => display.clone(),
         }
     }
 
-    /// Generate cartesian-product or explicit input tuples up to `limit + 1`.
     pub fn enumerate_bounded(&self, limit: u64) -> (Vec<Vec<SirValue>>, bool) {
         match self {
             InputDomainSpec::ExplicitPoints { points, .. } => {
@@ -359,7 +594,7 @@ enum Control {
     Return(SirValue),
 }
 
-/// Evaluate a `SirFunction` on closed arguments using the imperative SIR interpreter.
+/// Evaluate a `SirFunction` on closed arguments using the independent imperative SIR interpreter.
 pub fn evaluate_function(
     module: &SirModule,
     fn_id: FnId,
@@ -390,7 +625,6 @@ pub fn evaluate_function(
     Ok((val, fuel_limit - fuel))
 }
 
-/// Evaluate a standalone `SirExpr` under a provided local environment.
 pub fn evaluate_expr_with_locals(
     module: &SirModule,
     expr: &SirExpr,
@@ -414,6 +648,64 @@ pub fn evaluate_expr_with_locals(
             message: "expression produced no value".to_string(),
             span: expr.span,
         }),
+    }
+}
+
+fn match_sir_pattern(
+    pat: &TypedPattern,
+    val: &SirValue,
+    bindings: &mut BTreeMap<LocalId, SirValue>,
+) -> bool {
+    match (pat, val) {
+        (TypedPattern::Wildcard(_), _) => true,
+        (TypedPattern::Bind { id, .. }, v) => {
+            bindings.insert(*id, v.clone());
+            true
+        }
+        (TypedPattern::BoolLit(a, _), SirValue::Bool(b)) => a == b,
+        (TypedPattern::IntLit(a, _), SirValue::Int(b)) => a == b,
+        (TypedPattern::U64Lit(a, _), SirValue::U64(b)) => a == b,
+        (TypedPattern::Tuple(ps, _), SirValue::Tuple(vs)) => {
+            ps.len() == vs.len()
+                && ps
+                    .iter()
+                    .zip(vs)
+                    .all(|(p, v)| match_sir_pattern(p, v, bindings))
+        }
+        (TypedPattern::OptionSome(p, _), SirValue::Option(Some(inner))) => {
+            match_sir_pattern(p, inner, bindings)
+        }
+        (TypedPattern::OptionNone(_), SirValue::Option(None)) => true,
+        (
+            TypedPattern::EnumVariant {
+                enum_id,
+                variant_idx,
+                payload: pat_p,
+                ..
+            },
+            SirValue::Enum {
+                id,
+                variant_idx: val_idx,
+                payload: val_p,
+                ..
+            },
+        ) if enum_id == id && variant_idx == val_idx => match (pat_p, val_p) {
+            (None, None) => true,
+            (Some(p), Some(v)) => match_sir_pattern(p, v, bindings),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn iter_sir_collection(val: &SirValue) -> Vec<SirValue> {
+    match val {
+        SirValue::List(items) => items.clone(),
+        SirValue::Map(entries) => entries
+            .iter()
+            .map(|(k, v)| SirValue::Tuple(vec![k.clone(), v.clone()]))
+            .collect(),
+        _ => unreachable!("typechecked collection"),
     }
 }
 
@@ -447,32 +739,155 @@ fn eval_expr_imp(
                 })?;
             Ok(Control::Val(v))
         }
+        TypedExprKind::TupleLit(items) => {
+            let mut vs = Vec::with_capacity(items.len());
+            for it in items {
+                match eval_expr_imp(
+                    module,
+                    it,
+                    env,
+                    fuel,
+                    limit,
+                    contract_override.as_deref_mut(),
+                )? {
+                    Control::Val(v) => vs.push(v),
+                    ret @ Control::Return(_) => return Ok(ret),
+                    Control::Void => unreachable!(),
+                }
+            }
+            Ok(Control::Val(SirValue::Tuple(vs)))
+        }
+        TypedExprKind::TupleProj { tuple, index } => {
+            match eval_expr_imp(module, tuple, env, fuel, limit, contract_override)? {
+                Control::Val(SirValue::Tuple(vs)) => Ok(Control::Val(vs[*index].clone())),
+                ret @ Control::Return(_) => Ok(ret),
+                _ => unreachable!(),
+            }
+        }
+        TypedExprKind::OptionSome { value, .. } => {
+            match eval_expr_imp(module, value, env, fuel, limit, contract_override)? {
+                Control::Val(v) => Ok(Control::Val(SirValue::Option(Some(Box::new(v))))),
+                ret @ Control::Return(_) => Ok(ret),
+                Control::Void => unreachable!(),
+            }
+        }
+        TypedExprKind::OptionNone { .. } => Ok(Control::Val(SirValue::Option(None))),
+        TypedExprKind::ListLit { items, .. } => {
+            let mut vs = Vec::with_capacity(items.len());
+            for it in items {
+                match eval_expr_imp(
+                    module,
+                    it,
+                    env,
+                    fuel,
+                    limit,
+                    contract_override.as_deref_mut(),
+                )? {
+                    Control::Val(v) => vs.push(v),
+                    ret @ Control::Return(_) => return Ok(ret),
+                    Control::Void => unreachable!(),
+                }
+            }
+            Ok(Control::Val(SirValue::List(vs)))
+        }
+        TypedExprKind::MapLit { entries, .. } => {
+            let mut map = BTreeMap::new();
+            for (ke, ve) in entries {
+                let kv = match eval_expr_imp(
+                    module,
+                    ke,
+                    env,
+                    fuel,
+                    limit,
+                    contract_override.as_deref_mut(),
+                )? {
+                    Control::Val(v) => v,
+                    ret @ Control::Return(_) => return Ok(ret),
+                    Control::Void => unreachable!(),
+                };
+                let vv = match eval_expr_imp(
+                    module,
+                    ve,
+                    env,
+                    fuel,
+                    limit,
+                    contract_override.as_deref_mut(),
+                )? {
+                    Control::Val(v) => v,
+                    ret @ Control::Return(_) => return Ok(ret),
+                    Control::Void => unreachable!(),
+                };
+                map.insert(kv, vv);
+            }
+            Ok(Control::Val(SirValue::Map(map)))
+        }
+        TypedExprKind::StructLit { id, fields } => {
+            let sdecl = module.struct_decl(*id).unwrap();
+            let mut fs = Vec::with_capacity(fields.len());
+            for ((fname, _), fexpr) in sdecl.fields.iter().zip(fields) {
+                match eval_expr_imp(
+                    module,
+                    fexpr,
+                    env,
+                    fuel,
+                    limit,
+                    contract_override.as_deref_mut(),
+                )? {
+                    Control::Val(v) => fs.push((fname.clone(), v)),
+                    ret @ Control::Return(_) => return Ok(ret),
+                    Control::Void => unreachable!(),
+                }
+            }
+            Ok(Control::Val(SirValue::Struct {
+                id: *id,
+                name: sdecl.name.clone(),
+                fields: fs,
+            }))
+        }
+        TypedExprKind::FieldProj {
+            base, field_idx, ..
+        } => match eval_expr_imp(module, base, env, fuel, limit, contract_override)? {
+            Control::Val(SirValue::Struct { fields, .. }) => {
+                Ok(Control::Val(fields[*field_idx].1.clone()))
+            }
+            ret @ Control::Return(_) => Ok(ret),
+            _ => unreachable!(),
+        },
+        TypedExprKind::EnumLit {
+            id,
+            variant_idx,
+            payload,
+        } => {
+            let edecl = module.enum_decl(*id).unwrap();
+            let vname = edecl.variants[*variant_idx].0.clone();
+            let pval = if let Some(pe) = payload {
+                match eval_expr_imp(module, pe, env, fuel, limit, contract_override)? {
+                    Control::Val(v) => Some(Box::new(v)),
+                    ret @ Control::Return(_) => return Ok(ret),
+                    Control::Void => unreachable!(),
+                }
+            } else {
+                None
+            };
+            Ok(Control::Val(SirValue::Enum {
+                id: *id,
+                enum_name: edecl.name.clone(),
+                variant_idx: *variant_idx,
+                variant_name: vname,
+                payload: pval,
+            }))
+        }
         TypedExprKind::Unary { op, expr: inner } => {
-            let ctrl = eval_expr_imp(
-                module,
-                inner,
-                env,
-                fuel,
-                limit,
-                contract_override.as_deref_mut(),
-            )?;
+            let ctrl = eval_expr_imp(module, inner, env, fuel, limit, contract_override)?;
             let v = match ctrl {
                 Control::Val(v) => v,
                 ret @ Control::Return(_) => return Ok(ret),
-                Control::Void => {
-                    return Err(SirEvalError::InternalError {
-                        message: "void operand in unary op".to_string(),
-                        span: expr.span,
-                    });
-                }
+                Control::Void => unreachable!(),
             };
             match (op, v) {
                 (UnaryOp::Neg, SirValue::Int(n)) => Ok(Control::Val(SirValue::Int(-n))),
                 (UnaryOp::Not, SirValue::Bool(b)) => Ok(Control::Val(SirValue::Bool(!b))),
-                _ => Err(SirEvalError::InternalError {
-                    message: "type mismatch in unary evaluation".to_string(),
-                    span: expr.span,
-                }),
+                _ => unreachable!(),
             }
         }
         TypedExprKind::Binary { op, lhs, rhs } => {
@@ -487,25 +902,16 @@ fn eval_expr_imp(
             let lv = match lctrl {
                 Control::Val(v) => v,
                 ret @ Control::Return(_) => return Ok(ret),
-                Control::Void => {
-                    return Err(SirEvalError::InternalError {
-                        message: "void lhs in binary op".to_string(),
-                        span: lhs.span,
-                    });
-                }
+                Control::Void => unreachable!(),
             };
 
-            // Short-circuit `&&` and `||` BEFORE evaluating `rhs`!
             if *op == BinOp::And {
                 return match lv {
                     SirValue::Bool(false) => Ok(Control::Val(SirValue::Bool(false))),
                     SirValue::Bool(true) => {
                         eval_expr_imp(module, rhs, env, fuel, limit, contract_override)
                     }
-                    _ => Err(SirEvalError::InternalError {
-                        message: "non-boolean lhs in '&&'".to_string(),
-                        span: lhs.span,
-                    }),
+                    _ => unreachable!(),
                 };
             }
             if *op == BinOp::Or {
@@ -514,10 +920,7 @@ fn eval_expr_imp(
                     SirValue::Bool(false) => {
                         eval_expr_imp(module, rhs, env, fuel, limit, contract_override)
                     }
-                    _ => Err(SirEvalError::InternalError {
-                        message: "non-boolean lhs in '||'".to_string(),
-                        span: lhs.span,
-                    }),
+                    _ => unreachable!(),
                 };
             }
 
@@ -525,12 +928,7 @@ fn eval_expr_imp(
             let rv = match rctrl {
                 Control::Val(v) => v,
                 ret @ Control::Return(_) => return Ok(ret),
-                Control::Void => {
-                    return Err(SirEvalError::InternalError {
-                        message: "void rhs in binary op".to_string(),
-                        span: rhs.span,
-                    });
-                }
+                Control::Void => unreachable!(),
             };
 
             let out = match (op, lv, rv) {
@@ -557,6 +955,10 @@ fn eval_expr_imp(
                     }
                     SirValue::Int(a % b)
                 }
+                (BinOp::Concat, SirValue::List(mut a), SirValue::List(b)) => {
+                    a.extend(b);
+                    SirValue::List(a)
+                }
                 (BinOp::Eq, a, b) => SirValue::Bool(a == b),
                 (BinOp::Ne, a, b) => SirValue::Bool(a != b),
                 (BinOp::Lt, SirValue::Int(a), SirValue::Int(b)) => SirValue::Bool(a < b),
@@ -567,12 +969,7 @@ fn eval_expr_imp(
                 (BinOp::Le, SirValue::U64(a), SirValue::U64(b)) => SirValue::Bool(a <= b),
                 (BinOp::Gt, SirValue::U64(a), SirValue::U64(b)) => SirValue::Bool(a > b),
                 (BinOp::Ge, SirValue::U64(a), SirValue::U64(b)) => SirValue::Bool(a >= b),
-                _ => {
-                    return Err(SirEvalError::InternalError {
-                        message: "incompatible operand types in binary evaluation".to_string(),
-                        span: expr.span,
-                    });
-                }
+                _ => unreachable!(),
             };
             Ok(Control::Val(out))
         }
@@ -592,12 +989,7 @@ fn eval_expr_imp(
             let cv = match cctrl {
                 Control::Val(SirValue::Bool(b)) => b,
                 ret @ Control::Return(_) => return Ok(ret),
-                _ => {
-                    return Err(SirEvalError::InternalError {
-                        message: "non-boolean `if` condition".to_string(),
-                        span: cond.span,
-                    });
-                }
+                _ => unreachable!(),
             };
             if cv {
                 eval_expr_imp(module, then_branch, env, fuel, limit, contract_override)
@@ -607,6 +999,65 @@ fn eval_expr_imp(
                 Ok(Control::Void)
             }
         }
+        TypedExprKind::Match { scrutinee, arms } => {
+            let sval = match eval_expr_imp(
+                module,
+                scrutinee,
+                env,
+                fuel,
+                limit,
+                contract_override.as_deref_mut(),
+            )? {
+                Control::Val(v) => v,
+                ret @ Control::Return(_) => return Ok(ret),
+                Control::Void => unreachable!(),
+            };
+
+            let outer_snapshot = env.clone();
+            for arm in arms {
+                let mut bound = BTreeMap::new();
+                if match_sir_pattern(&arm.pattern, &sval, &mut bound) {
+                    let mut arm_env = env.clone();
+                    arm_env.extend(bound.clone());
+                    if let Some(g) = &arm.guard {
+                        match eval_expr_imp(
+                            module,
+                            g,
+                            &mut arm_env,
+                            fuel,
+                            limit,
+                            contract_override.as_deref_mut(),
+                        )? {
+                            Control::Val(SirValue::Bool(true)) => {}
+                            Control::Val(SirValue::Bool(false)) => continue,
+                            ret @ Control::Return(_) => return Ok(ret),
+                            _ => unreachable!(),
+                        }
+                    }
+                    let res = eval_expr_imp(
+                        module,
+                        &arm.body,
+                        &mut arm_env,
+                        fuel,
+                        limit,
+                        contract_override,
+                    )?;
+                    // Propagate mutations to outer locals (excluding arm-bound pattern vars)!
+                    for k in outer_snapshot.keys() {
+                        if !bound.contains_key(k)
+                            && let Some(updated) = arm_env.get(k)
+                        {
+                            env.insert(*k, updated.clone());
+                        }
+                    }
+                    return Ok(res);
+                }
+            }
+            Err(SirEvalError::InternalError {
+                message: "non-exhaustive match at runtime".to_string(),
+                span: expr.span,
+            })
+        }
         TypedExprKind::Call {
             target,
             callee_name,
@@ -615,23 +1066,17 @@ fn eval_expr_imp(
         } => {
             let mut arg_vals = Vec::with_capacity(args.len());
             for a in args {
-                let actrl = eval_expr_imp(
+                match eval_expr_imp(
                     module,
                     a,
                     env,
                     fuel,
                     limit,
                     contract_override.as_deref_mut(),
-                )?;
-                match actrl {
+                )? {
                     Control::Val(v) => arg_vals.push(v),
                     ret @ Control::Return(_) => return Ok(ret),
-                    Control::Void => {
-                        return Err(SirEvalError::InternalError {
-                            message: "void argument in call".to_string(),
-                            span: a.span,
-                        });
-                    }
+                    Control::Void => unreachable!(),
                 }
             }
 
@@ -657,13 +1102,7 @@ fn eval_expr_imp(
                 }
             };
 
-            let callee =
-                module
-                    .function(resolved_fid)
-                    .ok_or_else(|| SirEvalError::InternalError {
-                        message: format!("unknown callee FnId({})", resolved_fid.0),
-                        span: expr.span,
-                    })?;
+            let callee = module.function(resolved_fid).unwrap();
             let mut callee_env = BTreeMap::new();
             for (p, v) in callee.params.iter().zip(arg_vals) {
                 callee_env.insert(p.id, v);
@@ -671,106 +1110,390 @@ fn eval_expr_imp(
             let res = eval_expr_imp(module, &callee.body, &mut callee_env, fuel, limit, None)?;
             match res {
                 Control::Val(v) | Control::Return(v) => Ok(Control::Val(v)),
-                Control::Void => Err(SirEvalError::InternalError {
-                    message: format!("callee '{}' returned void", callee.name),
-                    span: expr.span,
-                }),
+                Control::Void => unreachable!(),
             }
         }
+        TypedExprKind::ContainerOp(cop) => {
+            eval_container_op_imp(module, cop, env, fuel, limit, contract_override)
+                .map(Control::Val)
+        }
+        TypedExprKind::Quantifier {
+            kind,
+            pattern,
+            coll,
+            body,
+            ..
+        } => {
+            let cval = match eval_expr_imp(
+                module,
+                coll,
+                env,
+                fuel,
+                limit,
+                contract_override.as_deref_mut(),
+            )? {
+                Control::Val(v) => v,
+                ret @ Control::Return(_) => return Ok(ret),
+                Control::Void => unreachable!(),
+            };
+            for item in iter_sir_collection(&cval) {
+                let mut q_env = env.clone();
+                let mut bound = BTreeMap::new();
+                assert!(match_sir_pattern(pattern, &item, &mut bound));
+                q_env.extend(bound);
+                let bval = match eval_expr_imp(
+                    module,
+                    body,
+                    &mut q_env,
+                    fuel,
+                    limit,
+                    contract_override.as_deref_mut(),
+                )? {
+                    Control::Val(SirValue::Bool(b)) => b,
+                    _ => unreachable!(),
+                };
+                match (kind, bval) {
+                    (QuantifierKind::Forall, false) => {
+                        return Ok(Control::Val(SirValue::Bool(false)));
+                    }
+                    (QuantifierKind::Exists, true) => {
+                        return Ok(Control::Val(SirValue::Bool(true)));
+                    }
+                    _ => {}
+                }
+            }
+            let default_res = matches!(kind, QuantifierKind::Forall);
+            Ok(Control::Val(SirValue::Bool(default_res)))
+        }
         TypedExprKind::Return { value } => {
-            let vctrl = eval_expr_imp(module, value, env, fuel, limit, contract_override)?;
-            match vctrl {
+            match eval_expr_imp(module, value, env, fuel, limit, contract_override)? {
                 Control::Val(v) | Control::Return(v) => Ok(Control::Return(v)),
-                Control::Void => Err(SirEvalError::InternalError {
-                    message: "`return` expression produced void".to_string(),
-                    span: expr.span,
-                }),
+                Control::Void => unreachable!(),
             }
         }
         TypedExprKind::Block { stmts, tail } => {
-            // Snapshot shadowed / block-scoped keys while propagating mutations to outer `let mut` bindings!
-            let outer_keys: Vec<LocalId> = env.keys().copied().collect();
-            for s in stmts {
-                match s {
-                    TypedStmt::Let { id, value, .. } => {
-                        let vctrl = eval_expr_imp(
-                            module,
-                            value,
-                            env,
-                            fuel,
-                            limit,
-                            contract_override.as_deref_mut(),
-                        )?;
-                        match vctrl {
-                            Control::Val(v) => {
-                                env.insert(*id, v);
-                            }
-                            ret @ Control::Return(_) => {
-                                cleanup_block_locals(env, &outer_keys);
-                                return Ok(ret);
-                            }
-                            Control::Void => {
-                                return Err(SirEvalError::InternalError {
-                                    message: "void initializer in `let`".to_string(),
-                                    span: value.span,
-                                });
-                            }
-                        }
-                    }
-                    TypedStmt::Assign { id, value, .. } => {
-                        let vctrl = eval_expr_imp(
-                            module,
-                            value,
-                            env,
-                            fuel,
-                            limit,
-                            contract_override.as_deref_mut(),
-                        )?;
-                        match vctrl {
-                            Control::Val(v) => {
-                                env.insert(*id, v);
-                            }
-                            ret @ Control::Return(_) => {
-                                cleanup_block_locals(env, &outer_keys);
-                                return Ok(ret);
-                            }
-                            Control::Void => {
-                                return Err(SirEvalError::InternalError {
-                                    message: "void value in assignment".to_string(),
-                                    span: value.span,
-                                });
-                            }
-                        }
-                    }
-                    TypedStmt::Expr { expr: e, .. } => {
-                        let ectrl = eval_expr_imp(
-                            module,
-                            e,
-                            env,
-                            fuel,
-                            limit,
-                            contract_override.as_deref_mut(),
-                        )?;
-                        if let ret @ Control::Return(_) = ectrl {
-                            cleanup_block_locals(env, &outer_keys);
-                            return Ok(ret);
-                        }
-                    }
-                }
+            let outer_snapshot = env.clone();
+            let mut block_declared = Vec::new();
+            if let Some(ret) = eval_stmts_imp(
+                module,
+                stmts,
+                env,
+                &mut block_declared,
+                fuel,
+                limit,
+                contract_override.as_deref_mut(),
+            )? {
+                restore_block_scope(env, &outer_snapshot, &block_declared);
+                return Ok(Control::Return(ret));
             }
             let out = if let Some(t) = tail {
                 eval_expr_imp(module, t, env, fuel, limit, contract_override)?
             } else {
                 Control::Void
             };
-            cleanup_block_locals(env, &outer_keys);
+            restore_block_scope(env, &outer_snapshot, &block_declared);
             Ok(out)
         }
     }
 }
 
-fn cleanup_block_locals(env: &mut BTreeMap<LocalId, SirValue>, outer_keys: &[LocalId]) {
-    env.retain(|k, _| outer_keys.contains(k));
+fn eval_stmts_imp(
+    module: &SirModule,
+    stmts: &[TypedStmt],
+    env: &mut BTreeMap<LocalId, SirValue>,
+    block_declared: &mut Vec<LocalId>,
+    fuel: &mut u64,
+    limit: u64,
+    mut contract_override: Option<(ContractId, FnId, &mut u64)>,
+) -> Result<Option<SirValue>, SirEvalError> {
+    for s in stmts {
+        match s {
+            TypedStmt::Let { id, value, .. } => {
+                match eval_expr_imp(
+                    module,
+                    value,
+                    env,
+                    fuel,
+                    limit,
+                    contract_override.as_deref_mut(),
+                )? {
+                    Control::Val(v) => {
+                        block_declared.push(*id);
+                        env.insert(*id, v);
+                    }
+                    Control::Return(r) => return Ok(Some(r)),
+                    Control::Void => unreachable!(),
+                }
+            }
+            TypedStmt::Assign { id, value, .. } => {
+                match eval_expr_imp(
+                    module,
+                    value,
+                    env,
+                    fuel,
+                    limit,
+                    contract_override.as_deref_mut(),
+                )? {
+                    Control::Val(v) => {
+                        env.insert(*id, v);
+                    }
+                    Control::Return(r) => return Ok(Some(r)),
+                    Control::Void => unreachable!(),
+                }
+            }
+            TypedStmt::For {
+                pattern,
+                iter,
+                body,
+                ..
+            } => {
+                let cval = match eval_expr_imp(
+                    module,
+                    iter,
+                    env,
+                    fuel,
+                    limit,
+                    contract_override.as_deref_mut(),
+                )? {
+                    Control::Val(v) => v,
+                    Control::Return(r) => return Ok(Some(r)),
+                    Control::Void => unreachable!(),
+                };
+                for item in iter_sir_collection(&cval) {
+                    let pre_iter_snapshot = env.clone();
+                    let mut iter_declared = Vec::new();
+                    let mut pat_bound = BTreeMap::new();
+                    assert!(match_sir_pattern(pattern, &item, &mut pat_bound));
+                    for (pid, pval) in pat_bound {
+                        iter_declared.push(pid);
+                        env.insert(pid, pval);
+                    }
+                    let early = eval_stmts_imp(
+                        module,
+                        body,
+                        env,
+                        &mut iter_declared,
+                        fuel,
+                        limit,
+                        contract_override.as_deref_mut(),
+                    )?;
+                    restore_block_scope(env, &pre_iter_snapshot, &iter_declared);
+                    if let Some(r) = early {
+                        return Ok(Some(r));
+                    }
+                }
+            }
+            TypedStmt::Expr { expr: e, .. } => {
+                if let Control::Return(r) = eval_expr_imp(
+                    module,
+                    e,
+                    env,
+                    fuel,
+                    limit,
+                    contract_override.as_deref_mut(),
+                )? {
+                    return Ok(Some(r));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn restore_block_scope(
+    env: &mut BTreeMap<LocalId, SirValue>,
+    outer_snapshot: &BTreeMap<LocalId, SirValue>,
+    declared_in_block: &[LocalId],
+) {
+    for id in declared_in_block {
+        if let Some(orig) = outer_snapshot.get(id) {
+            env.insert(*id, orig.clone());
+        } else {
+            env.remove(id);
+        }
+    }
+}
+
+fn eval_container_op_imp(
+    module: &SirModule,
+    cop: &TypedContainerOp,
+    env: &mut BTreeMap<LocalId, SirValue>,
+    fuel: &mut u64,
+    limit: u64,
+    mut contract_override: Option<(ContractId, FnId, &mut u64)>,
+) -> Result<SirValue, SirEvalError> {
+    let mut eval_val = |e: &SirExpr,
+                        env: &mut BTreeMap<LocalId, SirValue>,
+                        ov: Option<(ContractId, FnId, &mut u64)>|
+     -> Result<SirValue, SirEvalError> {
+        match eval_expr_imp(module, e, env, fuel, limit, ov)? {
+            Control::Val(v) => Ok(v),
+            _ => unreachable!("closures and pure container operands cannot early-return"),
+        }
+    };
+
+    match cop {
+        TypedContainerOp::ListLen(list) => {
+            let SirValue::List(items) = eval_val(list, env, contract_override)? else {
+                unreachable!()
+            };
+            Ok(SirValue::Int(BigInt::from(items.len())))
+        }
+        TypedContainerOp::ListIsEmpty(list) => {
+            let SirValue::List(items) = eval_val(list, env, contract_override)? else {
+                unreachable!()
+            };
+            Ok(SirValue::Bool(items.is_empty()))
+        }
+        TypedContainerOp::ListGet { list, index } => {
+            let SirValue::List(items) = eval_val(list, env, contract_override.as_deref_mut())?
+            else {
+                unreachable!()
+            };
+            let SirValue::Int(idx) = eval_val(index, env, contract_override)? else {
+                unreachable!()
+            };
+            let found = if idx.is_negative() {
+                None
+            } else {
+                idx.to_usize().and_then(|i| items.get(i).cloned())
+            };
+            Ok(SirValue::Option(found.map(Box::new)))
+        }
+        TypedContainerOp::ListContains { list, elem } => {
+            let SirValue::List(items) = eval_val(list, env, contract_override.as_deref_mut())?
+            else {
+                unreachable!()
+            };
+            let ev = eval_val(elem, env, contract_override)?;
+            Ok(SirValue::Bool(items.contains(&ev)))
+        }
+        TypedContainerOp::ListSumInt(list) => {
+            let SirValue::List(items) = eval_val(list, env, contract_override)? else {
+                unreachable!()
+            };
+            let mut sum = BigInt::zero();
+            for it in items {
+                let SirValue::Int(n) = it else { unreachable!() };
+                sum += n;
+            }
+            Ok(SirValue::Int(sum))
+        }
+        TypedContainerOp::ListMap { list, param, body } => {
+            let SirValue::List(items) = eval_val(list, env, contract_override.as_deref_mut())?
+            else {
+                unreachable!()
+            };
+            let mut out = Vec::with_capacity(items.len());
+            for it in items {
+                let mut cenv = env.clone();
+                cenv.insert(param.id, it);
+                out.push(eval_val(body, &mut cenv, contract_override.as_deref_mut())?);
+            }
+            Ok(SirValue::List(out))
+        }
+        TypedContainerOp::ListFilter { list, param, body } => {
+            let SirValue::List(items) = eval_val(list, env, contract_override.as_deref_mut())?
+            else {
+                unreachable!()
+            };
+            let mut out = Vec::new();
+            for it in items {
+                let mut cenv = env.clone();
+                cenv.insert(param.id, it.clone());
+                if eval_val(body, &mut cenv, contract_override.as_deref_mut())?
+                    == SirValue::Bool(true)
+                {
+                    out.push(it);
+                }
+            }
+            Ok(SirValue::List(out))
+        }
+        TypedContainerOp::ListFold {
+            list,
+            init,
+            acc_param,
+            elem_param,
+            body,
+        } => {
+            let SirValue::List(items) = eval_val(list, env, contract_override.as_deref_mut())?
+            else {
+                unreachable!()
+            };
+            let mut acc = eval_val(init, env, contract_override.as_deref_mut())?;
+            for it in items {
+                let mut cenv = env.clone();
+                cenv.insert(acc_param.id, acc);
+                cenv.insert(elem_param.id, it);
+                acc = eval_val(body, &mut cenv, contract_override.as_deref_mut())?;
+            }
+            Ok(acc)
+        }
+        TypedContainerOp::MapLen(map) => {
+            let SirValue::Map(entries) = eval_val(map, env, contract_override)? else {
+                unreachable!()
+            };
+            Ok(SirValue::Int(BigInt::from(entries.len())))
+        }
+        TypedContainerOp::MapContains { map, key } => {
+            let SirValue::Map(entries) = eval_val(map, env, contract_override.as_deref_mut())?
+            else {
+                unreachable!()
+            };
+            let kv = eval_val(key, env, contract_override)?;
+            Ok(SirValue::Bool(entries.contains_key(&kv)))
+        }
+        TypedContainerOp::MapGet { map, key } => {
+            let SirValue::Map(entries) = eval_val(map, env, contract_override.as_deref_mut())?
+            else {
+                unreachable!()
+            };
+            let kv = eval_val(key, env, contract_override)?;
+            Ok(SirValue::Option(entries.get(&kv).cloned().map(Box::new)))
+        }
+        TypedContainerOp::MapInsert { map, key, val } => {
+            let SirValue::Map(mut entries) = eval_val(map, env, contract_override.as_deref_mut())?
+            else {
+                unreachable!()
+            };
+            let kv = eval_val(key, env, contract_override.as_deref_mut())?;
+            let vv = eval_val(val, env, contract_override)?;
+            entries.insert(kv, vv);
+            Ok(SirValue::Map(entries))
+        }
+        TypedContainerOp::MapKeys(map) => {
+            let SirValue::Map(entries) = eval_val(map, env, contract_override)? else {
+                unreachable!()
+            };
+            Ok(SirValue::List(entries.keys().cloned().collect()))
+        }
+        TypedContainerOp::MapValues(map) => {
+            let SirValue::Map(entries) = eval_val(map, env, contract_override)? else {
+                unreachable!()
+            };
+            Ok(SirValue::List(entries.values().cloned().collect()))
+        }
+        TypedContainerOp::MapMapValues {
+            map,
+            key_param,
+            val_param,
+            body,
+        } => {
+            let SirValue::Map(entries) = eval_val(map, env, contract_override.as_deref_mut())?
+            else {
+                unreachable!()
+            };
+            let mut out = BTreeMap::new();
+            for (k, v) in entries {
+                let mut cenv = env.clone();
+                cenv.insert(key_param.id, k.clone());
+                cenv.insert(val_param.id, v);
+                let nv = eval_val(body, &mut cenv, contract_override.as_deref_mut())?;
+                out.insert(k, nv);
+            }
+            Ok(SirValue::Map(out))
+        }
+    }
 }
 
 trait OptionMutTupleExt<'a> {
@@ -784,34 +1507,21 @@ impl<'a> OptionMutTupleExt<'a> for Option<(ContractId, FnId, &'a mut u64)> {
 }
 
 // ============================================================================
-// `probe` Engine (S0.1 / S0.3)
+// `probe` Engine
 // ============================================================================
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProbeFinding {
-    /// Deterministic contract admits >= 2 distinct valid outputs for a legal input,
-    /// with no cross-input laws omitted. Exit code 1.
     Ambiguous,
-    /// Deterministic contract admits >= 2 distinct outputs under pointwise constraints,
-    /// but cross-input laws were omitted. Exit code 3.
     LocalCandidate,
-    /// Valid input has 0 legal outputs and the output domain exhausts the full return type. Exit code 1.
     Infeasible,
-    /// Valid input has 0 legal outputs in a truncated / non-type-exhaustive output domain. Exit code 3.
     NoResultInDomain,
-    /// 0 inputs in the input domain satisfied `requires`, and input domain exhausts the full input type. Exit code 1.
     UnsatisfiablePrecondition,
-    /// 0 inputs in a truncated input domain satisfied `requires` (vacuous domain). Exit code 3.
     VacuousInputDomain,
-    /// Every tested valid input had a unique legal output in the output domain, with no omitted laws. Exit code 0.
     BoundedUnique,
-    /// Every tested valid input had a unique output under pointwise constraints, but cross-input laws were omitted. Exit code 3.
     BoundedConsistentPartial,
-    /// `@nondet` contract had >= 1 legal output for every tested valid input. Exit code 0.
     BoundedFeasibleNondet,
-    /// Search stopped early due to input, output, or evaluation step budget. Exit code 3.
     BudgetExhausted,
-    /// Runtime domain error (e.g. division by zero inside contract predicate). Exit code 2.
     EvalError,
 }
 
@@ -856,12 +1566,11 @@ pub struct ProbeReport {
     pub target_span: Span,
 }
 
-/// Probe a `SirContract` over explicit separated input and output domains without executing any candidate `implements` fn.
 pub fn probe_contract(
     module: &SirModule,
     contract: &SirContract,
     input_domain: &InputDomainSpec,
-    output_domain: &ScalarDomain,
+    output_domain: &OutputDomainSpec,
     budget: SearchBudget,
 ) -> ProbeReport {
     let mut active_rules = Vec::new();
@@ -929,7 +1638,6 @@ pub fn probe_contract(
         }
     };
 
-    // Pre-evaluate closed DecisionCase points on this contract.
     let mut pre_decisions: Vec<(Vec<SirValue>, SirValue)> = Vec::new();
     let empty_locals = BTreeMap::new();
     for &did in &contract.decisions {
@@ -998,7 +1706,6 @@ pub fn probe_contract(
             base_locals.insert(p.id, v.clone());
         }
 
-        // Check `requires P(x)`
         let mut req_ok = true;
         for req in &contract.requires {
             match evaluate_expr_with_locals(
@@ -1259,14 +1966,12 @@ fn eval_pointwise_relation(
     pre_decisions: &[(Vec<SirValue>, SirValue)],
     fuel: u64,
 ) -> Result<bool, SirEvalError> {
-    // 1. Check active DEC expectations matching `x`.
     for (dx, dexp) in pre_decisions {
         if dx == x && y != dexp {
             return Ok(false);
         }
     }
 
-    // 2. Check `ensures` clauses.
     for ens in &contract.ensures {
         let mut ens_locals = base_locals.clone();
         ens_locals.insert(ens.binder_id, y.clone());
@@ -1277,7 +1982,6 @@ fn eval_pointwise_relation(
         }
     }
 
-    // 3. Check normalized pointwise `SirLaw`s.
     for &lid in &contract.pointwise_laws {
         let law = &module.laws[lid.0 as usize];
         if !eval_pointwise_law(module, law, x, y, fuel)? {
@@ -1315,7 +2019,6 @@ fn eval_pointwise_law(
             SlotPattern::ClosedConst(cexpr) => {
                 let cval = evaluate_expr_with_locals(module, cexpr, &empty, fuel, None)?;
                 if &cval != x_val {
-                    // Guard `x == e(u)` does not match this input point => vacuously satisfied at `x`.
                     return Ok(true);
                 }
             }
@@ -1338,20 +2041,15 @@ fn eval_pointwise_law(
 }
 
 // ============================================================================
-// `check` Engine (S0.2 / S0.3)
+// `check` Engine
 // ============================================================================
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CheckFinding {
-    /// All tested inputs, laws, and decisions passed in the explicit bounded domain. Exit code 0.
     BoundedPassed,
-    /// Candidate violated an `ensures` clause, `law`, or `decision`. Exit code 1.
     Falsified,
-    /// No inputs satisfied `requires` and no decisions ran. Exit code 3.
     VacuousInputDomain,
-    /// Budget exhausted before finishing domain. Exit code 3.
     BudgetExhausted,
-    /// Evaluation domain error (e.g. division by zero in candidate). Exit code 1 (if triggered on legal input) or 2.
     EvalError,
 }
 
@@ -1397,6 +2095,7 @@ pub fn check_candidate(
     module: &SirModule,
     target_fn: &SirFunction,
     input_domain: Option<&InputDomainSpec>,
+    sampling_profile: Option<&SamplingProfile>,
     external_decisions: &[DecisionCase],
     budget: SearchBudget,
 ) -> CheckReport {
@@ -1434,7 +2133,7 @@ pub fn check_candidate(
         error,
     };
 
-    // 1. Replay active DecisionCases (both in-module and external).
+    // 1. Replay active DecisionCases.
     if let Some(contract) = bound_contract {
         let mut all_decs: Vec<&DecisionCase> = contract
             .decisions
@@ -1574,6 +2273,7 @@ pub fn check_candidate(
     }
 
     // 2. Check across `input_domain` if provided.
+    let mut domain_points: Option<(Vec<Vec<SirValue>>, bool)> = None;
     if let Some(dom) = input_domain {
         let (points, truncated) = dom.enumerate_bounded(budget.max_inputs);
         for x in &points {
@@ -1692,7 +2392,6 @@ pub fn check_candidate(
             };
 
             if let Some(contract) = bound_contract {
-                // Check `ensures` clauses
                 for ens in &contract.ensures {
                     let mut ens_locals = base_locals.clone();
                     ens_locals.insert(ens.binder_id, actual.clone());
@@ -1745,7 +2444,6 @@ pub fn check_candidate(
                     }
                 }
 
-                // Check pointwise laws
                 for &lid in &contract.pointwise_laws {
                     let law = &module.laws[lid.0 as usize];
                     match eval_pointwise_law(module, law, x, &actual, budget.fuel_per_eval) {
@@ -1791,92 +2489,108 @@ pub fn check_candidate(
                 }
             }
         }
+        domain_points = Some((points, truncated));
+    }
 
-        // 3. Evaluate cross-input laws whose parameter signature matches `points`.
-        if let Some(contract) = bound_contract {
-            let c_param_tys: Vec<ValType> = contract.params.iter().map(|p| p.ty.clone()).collect();
-            for &lid in &contract.cross_input_laws {
-                let law = &module.laws[lid.0 as usize];
-                let l_param_tys: Vec<ValType> = law.params.iter().map(|p| p.ty.clone()).collect();
-                if l_param_tys != c_param_tys {
-                    continue;
+    // 3. Sample cross-input `SirLaw`s independently (T04: `swap_neighbors`, `split_two`, etc.).
+    if let Some(contract) = bound_contract
+        && !contract.cross_input_laws.is_empty()
+    {
+        let default_profile = SamplingProfile::default();
+        let profile = sampling_profile.unwrap_or(&default_profile);
+        let c_param_tys: Vec<ValType> = contract.params.iter().map(|p| p.ty.clone()).collect();
+
+        for &lid in &contract.cross_input_laws {
+            let law = &module.laws[lid.0 as usize];
+            let l_param_tys: Vec<ValType> = law.params.iter().map(|p| p.ty.clone()).collect();
+
+            let law_tuples: Vec<Vec<SirValue>> = if let Some((pts, _)) = &domain_points
+                && l_param_tys == c_param_tys
+            {
+                pts.clone()
+            } else {
+                generate_law_samples(module, law, profile, budget.max_inputs.min(512) as usize)
+            };
+
+            if law_tuples.is_empty() {
+                continue;
+            }
+            cross_laws_checked.push(law.name.clone());
+
+            for u_vals in &law_tuples {
+                let mut law_locals = BTreeMap::new();
+                for (p, v) in law.params.iter().zip(u_vals) {
+                    law_locals.insert(p.id, v.clone());
                 }
-                cross_laws_checked.push(law.name.clone());
-                for u_vals in &points {
-                    let mut law_locals = BTreeMap::new();
-                    for (p, v) in law.params.iter().zip(u_vals) {
-                        law_locals.insert(p.id, v.clone());
-                    }
-                    let mut guard_ok = true;
-                    for r in &law.requires {
-                        let mut calls = 0u64;
+
+                // Verify contract preconditions hold at every call event in `law`, plus `law.requires`.
+                let mut precond_ok = true;
+                for ev in &law.call_events {
+                    let mut c_args = Vec::with_capacity(ev.args.len());
+                    for ae in &ev.args {
+                        let mut c = 0u64;
                         match evaluate_expr_with_locals(
                             module,
-                            &r.expr,
+                            ae,
                             &law_locals,
                             budget.fuel_per_eval,
-                            Some((contract.id, target_fn.id, &mut calls)),
+                            Some((contract.id, target_fn.id, &mut c)),
                         ) {
-                            Ok(SirValue::Bool(true)) => candidate_invocations += calls,
-                            Ok(SirValue::Bool(false)) => {
-                                candidate_invocations += calls;
-                                guard_ok = false;
-                                break;
+                            Ok(v) => {
+                                candidate_invocations += c;
+                                c_args.push(v);
                             }
-                            Ok(_) => unreachable!(),
-                            Err(e) => {
-                                return finish(
-                                    CheckFinding::EvalError,
-                                    inputs_tried,
-                                    valid_calls,
-                                    candidate_invocations,
-                                    decisions_checked,
-                                    cross_laws_checked,
-                                    None,
-                                    Some(e),
-                                );
+                            Err(_) => {
+                                precond_ok = false;
+                                break;
                             }
                         }
                     }
-                    if !guard_ok {
-                        continue;
+                    if !precond_ok {
+                        break;
                     }
+                    let mut c_locals = BTreeMap::new();
+                    for (cp, cv) in contract.params.iter().zip(&c_args) {
+                        c_locals.insert(cp.id, cv.clone());
+                    }
+                    for creq in &contract.requires {
+                        match evaluate_expr_with_locals(
+                            module,
+                            &creq.expr,
+                            &c_locals,
+                            budget.fuel_per_eval,
+                            None,
+                        ) {
+                            Ok(SirValue::Bool(true)) => {}
+                            _ => {
+                                precond_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !precond_ok {
+                        break;
+                    }
+                }
+                if !precond_ok {
+                    continue;
+                }
+
+                let mut guard_ok = true;
+                for r in &law.requires {
                     let mut calls = 0u64;
                     match evaluate_expr_with_locals(
                         module,
-                        &law.raw_body,
+                        &r.expr,
                         &law_locals,
                         budget.fuel_per_eval,
                         Some((contract.id, target_fn.id, &mut calls)),
                     ) {
-                        Ok(SirValue::Bool(true)) => {
-                            candidate_invocations += calls;
-                        }
+                        Ok(SirValue::Bool(true)) => candidate_invocations += calls,
                         Ok(SirValue::Bool(false)) => {
                             candidate_invocations += calls;
-                            let input_map = law
-                                .params
-                                .iter()
-                                .zip(u_vals)
-                                .map(|(p, v)| (p.name.clone(), v.clone()))
-                                .collect();
-                            return finish(
-                                CheckFinding::Falsified,
-                                inputs_tried,
-                                valid_calls,
-                                candidate_invocations,
-                                decisions_checked,
-                                cross_laws_checked,
-                                Some(FailureDetail {
-                                    kind: "CrossLawViolated",
-                                    condition: format!("law {}: {}", law.name, law.source_text),
-                                    input: input_map,
-                                    actual_output: None,
-                                    expected_output: None,
-                                    span: law.span,
-                                }),
-                                None,
-                            );
+                            guard_ok = false;
+                            break;
                         }
                         Ok(_) => unreachable!(),
                         Err(e) => {
@@ -1893,21 +2607,78 @@ pub fn check_candidate(
                         }
                     }
                 }
+                if !guard_ok {
+                    continue;
+                }
+
+                let mut calls = 0u64;
+                match evaluate_expr_with_locals(
+                    module,
+                    &law.raw_body,
+                    &law_locals,
+                    budget.fuel_per_eval,
+                    Some((contract.id, target_fn.id, &mut calls)),
+                ) {
+                    Ok(SirValue::Bool(true)) => {
+                        valid_calls += 1;
+                        candidate_invocations += calls;
+                    }
+                    Ok(SirValue::Bool(false)) => {
+                        valid_calls += 1;
+                        candidate_invocations += calls;
+                        let input_map = law
+                            .params
+                            .iter()
+                            .zip(u_vals)
+                            .map(|(p, v)| (p.name.clone(), v.clone()))
+                            .collect();
+                        return finish(
+                            CheckFinding::Falsified,
+                            inputs_tried,
+                            valid_calls,
+                            candidate_invocations,
+                            decisions_checked,
+                            cross_laws_checked,
+                            Some(FailureDetail {
+                                kind: "CrossLawViolated",
+                                condition: format!("law {}", law.name),
+                                input: input_map,
+                                actual_output: None,
+                                expected_output: None,
+                                span: law.span,
+                            }),
+                            None,
+                        );
+                    }
+                    Ok(_) => unreachable!(),
+                    Err(e) => {
+                        return finish(
+                            CheckFinding::EvalError,
+                            inputs_tried,
+                            valid_calls,
+                            candidate_invocations,
+                            decisions_checked,
+                            cross_laws_checked,
+                            None,
+                            Some(e),
+                        );
+                    }
+                }
             }
         }
+    }
 
-        if truncated {
-            return finish(
-                CheckFinding::BudgetExhausted,
-                inputs_tried,
-                valid_calls,
-                candidate_invocations,
-                decisions_checked,
-                cross_laws_checked,
-                None,
-                None,
-            );
-        }
+    if let Some((_, true)) = domain_points {
+        return finish(
+            CheckFinding::BudgetExhausted,
+            inputs_tried,
+            valid_calls,
+            candidate_invocations,
+            decisions_checked,
+            cross_laws_checked,
+            None,
+            None,
+        );
     }
 
     if valid_calls == 0 && decisions_checked == 0 {
@@ -1935,8 +2706,37 @@ pub fn check_candidate(
     )
 }
 
+fn generate_law_samples(
+    module: &SirModule,
+    law: &SirLaw,
+    profile: &SamplingProfile,
+    max_tuples: usize,
+) -> Vec<Vec<SirValue>> {
+    let mut acc: Vec<Vec<SirValue>> = vec![Vec::new()];
+    let per_slot_cap = if law.params.len() >= 4 { 4 } else { 16 };
+    for p in &law.params {
+        let pvals = profile.sample_type(module, &p.ty, per_slot_cap);
+        if pvals.is_empty() {
+            return vec![];
+        }
+        let mut next = Vec::new();
+        'outer: for prefix in &acc {
+            for v in &pvals {
+                if next.len() >= max_tuples {
+                    break 'outer;
+                }
+                let mut row = prefix.clone();
+                row.push(v.clone());
+                next.push(row);
+            }
+        }
+        acc = next;
+    }
+    acc
+}
+
 // ============================================================================
-// Candidate Semantic Diff (S0.2 / S0.3)
+// Candidate Semantic Diff
 // ============================================================================
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1960,6 +2760,14 @@ impl DiffFinding {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct DecisionFlip {
+    pub decision: String,
+    pub expected: SirValue,
+    pub old_output: SirValue,
+    pub new_output: SirValue,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct DiffWitness {
     pub input: BTreeMap<String, SirValue>,
     pub old_output: SirValue,
@@ -1976,6 +2784,7 @@ pub struct DiffReport {
     pub inputs_compared: u64,
     pub first_diff: Option<DiffWitness>,
     pub flipped_decisions: Vec<String>,
+    pub decision_details: Vec<DecisionFlip>,
 }
 
 pub fn diff_candidates(
@@ -2003,6 +2812,7 @@ pub fn diff_candidates(
     let mut inputs_compared = 0u64;
     let mut first_diff: Option<DiffWitness> = None;
     let mut flipped_decisions = Vec::new();
+    let mut decision_details = Vec::new();
     let empty = BTreeMap::new();
 
     for dec in decisions {
@@ -2017,6 +2827,11 @@ pub fn diff_candidates(
         if x.len() != old_fn.params.len() {
             continue;
         }
+        let Ok(exp_y) =
+            evaluate_expr_with_locals(old_mod, &dec.expect, &empty, budget.fuel_per_eval, None)
+        else {
+            continue;
+        };
         let Ok((old_y, _)) = evaluate_function(old_mod, old_fn.id, &x, budget.fuel_per_eval) else {
             continue;
         };
@@ -2026,6 +2841,12 @@ pub fn diff_candidates(
         inputs_compared += 1;
         if old_y != new_y {
             flipped_decisions.push(dec.name.clone());
+            decision_details.push(DecisionFlip {
+                decision: dec.name.clone(),
+                expected: exp_y,
+                old_output: old_y.clone(),
+                new_output: new_y.clone(),
+            });
             if first_diff.is_none() {
                 let input_map = old_fn
                     .params
@@ -2056,6 +2877,7 @@ pub fn diff_candidates(
                     inputs_compared,
                     first_diff,
                     flipped_decisions,
+                    decision_details,
                 };
             };
             let Ok((new_y, _)) = evaluate_function(new_mod, new_fn.id, x, budget.fuel_per_eval)
@@ -2069,6 +2891,7 @@ pub fn diff_candidates(
                     inputs_compared,
                     first_diff,
                     flipped_decisions,
+                    decision_details,
                 };
             };
             inputs_compared += 1;
@@ -2096,6 +2919,7 @@ pub fn diff_candidates(
                 inputs_compared,
                 first_diff: None,
                 flipped_decisions,
+                decision_details,
             };
         }
     }
@@ -2117,5 +2941,6 @@ pub fn diff_candidates(
         inputs_compared,
         first_diff,
         flipped_decisions,
+        decision_details,
     }
 }

@@ -1,0 +1,99 @@
+pub type Ledger = Map<u64, Int>
+pub struct Transfer { from: u64, to: u64, amount: Int }
+pub enum Outcome { Commit(Ledger), Reject }
+
+pub total fn nonnegative(l: Ledger) -> bool {
+    forall (_, b) in l: b >= 0
+}
+
+contract settle(before: Ledger, txs: List<Transfer>) -> Outcome
+    requires nonnegative(before)
+
+law conservation(before: Ledger, txs: List<Transfer>) for settle {
+    match settle(before, txs) {
+        Commit(after) => after.values().sum() == before.values().sum(),
+        Reject => true,
+    }
+}
+
+law empty_batch(l: Ledger) for settle {
+    settle(l, []) == Commit(l)
+}
+
+law swap_neighbors(
+    l: Ledger, prefix: List<Transfer>, a: Transfer, b: Transfer, suffix: List<Transfer>
+) for settle {
+    settle(l, prefix ++ [a, b] ++ suffix)
+    == settle(l, prefix ++ [b, a] ++ suffix)
+}
+
+law split_two(l: Ledger, a: u64, b: u64) for settle
+    requires a != b && l.contains(a) && l.contains(b)
+{
+    settle(l, [Transfer { from: a, to: b, amount: 2 }])
+    == settle(l, [Transfer { from: a, to: b, amount: 1 },
+                  Transfer { from: a, to: b, amount: 1 }])
+}
+
+pub total fn settle_model(before: Ledger, txs: List<Transfer>) -> Outcome
+    implements settle
+{
+    for t in txs {
+        if t.amount <= 0 || t.from == t.to
+            || !before.contains(t.from) || !before.contains(t.to) {
+            return Reject;
+        }
+    }
+    let after = before.map_values(|id, balance|
+        balance
+        + txs.filter(|t| t.to == id).map(|t| t.amount).sum()
+        - txs.filter(|t| t.from == id).map(|t| t.amount).sum()
+    );
+    if nonnegative(after) { Commit(after) } else { Reject }
+}
+
+/// Sequential in-order debit candidate (used to distinguish DEC-001 and DEC-002).
+pub total fn in_order(before: Ledger, txs: List<Transfer>) -> Outcome
+    implements settle
+{
+    let mut l = before;
+    for t in txs {
+        if t.amount <= 0 || t.from == t.to {
+            return Reject;
+        }
+        match (l.get(t.from), l.get(t.to)) {
+            (Some(avail), Some(recv)) if avail >= t.amount => {
+                l.set(t.from, avail - t.amount);
+                l.set(t.to, recv + t.amount);
+            }
+            _ => return Reject,
+        }
+    }
+    Commit(l)
+}
+
+/// Two-item reorderable sequential candidate (implementation plan §4: tries both orders on 2-tx batches).
+pub total fn reorder_two(before: Ledger, txs: List<Transfer>) -> Outcome
+    implements settle
+{
+    for t in txs {
+        if t.amount <= 0 || t.from == t.to
+            || !before.contains(t.from) || !before.contains(t.to) {
+            return Reject;
+        }
+    }
+    let first_try = in_order(before, txs);
+    match first_try {
+        Commit(after) => Commit(after),
+        Reject => {
+            if txs.len() == 2 {
+                match (txs.get(0), txs.get(1)) {
+                    (Some(t0), Some(t1)) => in_order(before, [t1, t0]),
+                    _ => Reject,
+                }
+            } else {
+                Reject
+            }
+        }
+    }
+}
