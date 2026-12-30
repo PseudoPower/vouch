@@ -1,0 +1,10 @@
+# OS & Editor
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# Build artifacts
+/target/
+*.vsir
+*.vcert
