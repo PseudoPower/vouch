@@ -22,13 +22,15 @@ vouch/
 ├── README.md
 └── docs/
     ├── mvp-architecture.md          # Vouch MVP 架构设计文档（v2，已吸收 Spec-First 评审）
-    └── mvp-architecture-review.md   # 以清结算为例的 Spec 优先设计评审
+    ├── mvp-architecture-review.md   # 以清结算为例的 Spec 优先设计评审
+    └── design-r2-review.md          # 第二轮评审：Spec-First 与可信小核的断点
 ```
 
 ## 文档
 
 - [MVP 架构设计文档（v2）](docs/mvp-architecture.md)
 - [MVP 架构评审 · 让 Spec 成为第一等开发产物](docs/mvp-architecture-review.md)
+- [设计第二轮评审 · 接上 Spec-First 与可信小核的断点](docs/design-r2-review.md)
 
 ## 当前状态
 
