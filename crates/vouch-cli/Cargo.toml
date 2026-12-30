@@ -1,0 +1,25 @@
+[package]
+name = "vouch-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "vouch"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+clap.workspace = true
+num-bigint.workspace = true
+num-traits.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+vouch-front.workspace = true
+vouch-sir.workspace = true
+vouch-explore.workspace = true
+vouch-lower.workspace = true
+vouch-kernel.workspace = true

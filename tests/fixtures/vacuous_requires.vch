@@ -1,0 +1,7 @@
+contract pos_only(x: Int) -> Int
+    requires x > 100
+    ensures |y| y == x
+
+total fn pos_id(x: Int) -> Int implements pos_only {
+    x
+}

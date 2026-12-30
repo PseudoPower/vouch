@@ -1,0 +1,9 @@
+contract abs(x: Int) -> Int
+    ensures |y| y >= 0
+    ensures |y| y == x || y == -x
+
+fn abs_bad(x: Int) -> Int implements abs { x }
+
+total fn abs_ok(x: Int) -> Int implements abs {
+    if x < 0 { -x } else { x }
+}

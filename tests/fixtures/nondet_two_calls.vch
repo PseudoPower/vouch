@@ -1,0 +1,7 @@
+@nondet
+contract choose(x: Int) -> Int
+    ensures |y| y >= x
+
+law bad_refl(x: Int) for choose {
+    choose(x) == choose(x)
+}

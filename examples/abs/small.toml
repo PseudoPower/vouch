@@ -1,0 +1,5 @@
+[input_space]
+x = "-16..=16"
+
+[outputs]
+range = "-16..=16"

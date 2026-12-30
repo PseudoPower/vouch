@@ -1,0 +1,2 @@
+contract impossible_bool(x: Int) -> Bool
+    ensures |b| b && !b

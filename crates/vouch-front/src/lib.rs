@@ -1,0 +1,39 @@
+pub mod ast;
+pub mod lexer;
+pub mod parser;
+pub mod sema;
+pub mod span;
+
+use ast::FileAst;
+use parser::Parser;
+use sema::{TypedProgram, resolve_and_typecheck};
+use span::{Diagnostic, FileId, SourceMap};
+
+pub fn parse_source(file_id: FileId, src: &str) -> Result<FileAst, Diagnostic> {
+    let tokens = lexer::lex(file_id, src)?;
+    let mut parser = Parser::new(tokens);
+    parser.parse_file()
+}
+
+pub fn check_sources(
+    sources: &[(String, String)],
+) -> (SourceMap, Result<TypedProgram, Vec<Diagnostic>>) {
+    let mut sm = SourceMap::new();
+    let mut asts = Vec::new();
+    let mut diags = Vec::new();
+
+    for (name, content) in sources {
+        let fid = sm.add_file(name.clone(), content.clone());
+        match parse_source(fid, content) {
+            Ok(ast) => asts.push(ast),
+            Err(d) => diags.push(d),
+        }
+    }
+
+    if !diags.is_empty() {
+        return (sm, Err(diags));
+    }
+
+    let res = resolve_and_typecheck(&asts);
+    (sm, res)
+}

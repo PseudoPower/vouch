@@ -1,0 +1,8 @@
+@nondet
+contract choose(x: Int) -> Int
+    ensures |y| y >= x
+
+law ok_let(x: Int) for choose {
+    let r = choose(x);
+    r == r
+}

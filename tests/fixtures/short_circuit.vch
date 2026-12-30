@@ -1,0 +1,15 @@
+total fn safe_and(x: Int) -> Bool {
+    x != 0 && 100 / x > 0
+}
+
+total fn safe_or(x: Int) -> Bool {
+    x == 0 || 100 / x > 0
+}
+
+total fn unsafe_and(x: Int) -> Bool {
+    x == 0 && 100 / x > 0
+}
+
+total fn unsafe_or(x: Int) -> Bool {
+    x != 0 || 100 / x > 0
+}

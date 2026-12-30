@@ -1,0 +1,33 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/vouch-kernel",
+    "crates/vouch-front",
+    "crates/vouch-sir",
+    "crates/vouch-lower",
+    "crates/vouch-explore",
+    "crates/vouch-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.dependencies]
+num-bigint = { version = "0.4", features = ["serde"] }
+num-traits = "0.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+toml = "0.8"
+clap = { version = "4.5", features = ["derive"] }
+
+vouch-kernel = { path = "crates/vouch-kernel" }
+vouch-front = { path = "crates/vouch-front" }
+vouch-sir = { path = "crates/vouch-sir" }
+vouch-lower = { path = "crates/vouch-lower" }
+vouch-explore = { path = "crates/vouch-explore" }
