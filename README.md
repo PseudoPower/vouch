@@ -1,37 +1,34 @@
 # Vouch
 
-> **A lightweight, Spec-First verified core language (`.vch`) with Mutable Value Semantics, a Spec-Annotated IR narrow waist, and three synergistic correctness engines.**
+> A lightweight, Contract-first language for verified core modules.
 
-Vouch 是一门面向工程落地的轻量化高保证核心模块语言。它的第一性原则是**先钉死规约，再按性质分级背书（Spec-First & Graded Assurance）**：在 AI 写出第一行生产实现之前，先帮助人类暴露需求歧义并固化业务裁决；在实现落地之后，按具体业务性质组合静态证明、运行时 Witness 校验与有界/随机证伪，生成诚实透明的信任账本。
+Vouch 面向需要明确行为保证的业务核心。人类审查允许的结果和关键场景，AI 可以生成候选模型、生产实现和证明。工具按性质说明检查了什么、依赖哪些假设、还缺哪些证据。
 
-## 核心设计理念
+**Design v3 / Pre-MVP** · 当前仓库提供设计文档。下列语法和命令是原型目标。
 
-- **Spec 作为第一等开发产物（`.vch`）**：源码与 Spec 共用同一门语言（Spec 为其 `pure` 子集），支持渐进维护三类规约资产——**人类业务裁决（`specs/decisions/DEC-*`）**、**独立业务性质（`*_laws.vch`）**与**可执行参考模型（`specs/*.vch`）**。
-- **无实现阶段的规约探索与语义变更审查**：通过确定性原语 `vouch probe`（单规约歧义与无解探针）与 `vouch diff --semantic`（双版本行为差异搜索与翻转裁决追踪），在写代码和改需求前先对齐业务语义。
-- **程序逻辑与证明物理分离**：采用 **可变值语义（Mutable Value Semantics, MVS）** 替代复杂借用检查与分离逻辑；源码在 `src/`、规约在 `specs/`、全分支 Witness Checker 与静态证明答卷（`.vpf`）隔离在 `verify/`。
-- **窄腰 IR 驱动三引擎联动（`.vsir`）**：
-  - **矛（Falsifier）**：基于同一份 SIR 运行裁决重放、有界枚举、覆盖引导 Fuzz、有界符号执行与结构化 Shrinking，并支撑“盾喂矛”局部反例定向诊断。
-  - **护甲（Certifying Witness Runtime）**：用极简且已静态证明的**全分支 Checker**（覆盖成功与拒绝分支）零信任校验复杂实现，严格遵循“未验不提交”与安全 `fallback`。
-  - **盾（Minimal-Kernel Static Prover）**：生产者（SMT / AI Agent）与裁判（独立极小 Kernel）彻底分离，支持 `--no-cache` 全量重验与脱糖命题打印。
-- **按性质组织的诚实信任账本**：按 `(目标, 性质)` 独立报告 `Proved` / `RuntimeChecked` / `BoundedVerified` / `Tested` / `Falsified` / `Unknown` 六种正交证据与边界假设，不把多项性质粗暴压缩为单一评级。
+## 一份契约，两种写法
 
-## 目录结构
+可以用 `contract` 直接约束结果，无需参考实现。例如整数排序只需要求输出非降且各元素重数不变。也可以用一段可执行的 `spec` 指定唯一结果。
 
-```text
-vouch/
-├── README.md
-└── docs/
-    ├── mvp-architecture.md          # Vouch MVP 架构设计文档（v2，已吸收 Spec-First 评审）
-    ├── mvp-architecture-review.md   # 以清结算为例的 Spec 优先设计评审
-    └── design-r2-review.md          # 第二轮评审：Spec-First 与可信小核的断点
+```rust
+spec sum(xs: List<Int>) -> Int {
+    xs.fold(0, |acc, x| acc + x)
+}
 ```
+
+前端把 `spec` 展开为经过准入检查的函数体 `M` 和契约 `result == M(xs)`。另行声明 `implements` 的模型和生产代码都是需要验证的候选。替换候选不会自动改写业务规则。
+
+## 开发流程
+
+1. **审查行为。** 从 Contract、业务性质（Laws）和版本化裁决（DEC）起步。`vouch probe` 在没有生产实现时寻找歧义，`vouch diff --semantic` 比较规则或候选的可见差异。
+2. **验证候选。** 可直接检查实现满足契约，也可经过已验证的参考模型。可变值语义（MVS）把状态变化显式表示为旧值和新值。
+3. **核对证据。** 共享 SIR 驱动反例搜索、运行时 Witness 校验和独立小核。`vouch audit` 分别报告每条性质的目标、范围与可信依赖。
 
 ## 文档
 
-- [MVP 架构设计文档（v2）](docs/mvp-architecture.md)
-- [MVP 架构评审 · 让 Spec 成为第一等开发产物](docs/mvp-architecture-review.md)
-- [设计第二轮评审 · 接上 Spec-First 与可信小核的断点](docs/design-r2-review.md)
+- [MVP 架构设计 v3 · Contract-first](docs/mvp-architecture.md) — 当前设计与原型验收条件
+- [第三轮评审 · 从 Spec-First 到 Contract-first](docs/design-r3-review.md) — 回应 R2，附共享规则变异实验
+- [第二轮评审 · 接上 Spec-First 与可信小核的断点](docs/design-r2-review.md) — 抽象契约、逻辑准入与证据分层
+- [第一轮评审 · 让 Spec 成为第一等开发产物](docs/mvp-architecture-review.md) — 清结算场景、规约探索与语义差异
 
-## 当前状态
-
-**Design v2 / Pre-MVP** — 已完成架构设计 v2 修订，下一步将进入 **Milestone 0（Spec Explorer 垂直打穿）**，优先跑通清结算 5 步端到端规约探索与语义 Diff 演示。
+首轮原型以清结算为例。只有契约时，工具要能找出业务歧义。给定模型后，小核要能独立确认零余额循环债务的裁决。

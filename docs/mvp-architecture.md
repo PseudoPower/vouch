@@ -1,518 +1,498 @@
-# Vouch 语言与多引擎正确性系统 — MVP 架构设计（v2）
+# Vouch MVP 架构设计 v3 · Contract-first
 
-> **版本说明**：本版（v2）在基线 `2db5831` 上全面吸收了 [MVP 架构评审](mvp-architecture-review.md) 的全部 P0/P1 意见，将 **Spec-First（规约先行）工作流**、**按性质组织的诚实信任账本**、**全分支运行时 Witness 校验** 与 **语义变更审查（`vouch diff --semantic`）** 提升为一等架构机制，并将 MVP 路线调整为“先垂直打穿 Spec Explorer 5 步闭环，再横向扩展 MVS 与证明引擎”。
->
-> **定位**：面向工程落地的轻量化“高保证核心模块语言（Verified Core Language）”。
-> 吸收 Anthropic Rattle 的核心解耦哲学（非交互、代码与证明物理分离、不信任生产者的小核验货、可执行参考实现当 Spec），但剥离其重型系统级复杂度，转而采用 **同源可执行 Spec + 可变值语义（MVS）+ 统一窄腰 IR + 三引擎（矛/护甲/盾）联动** 架构。
+> Vouch 是一门面向核心业务模块的高保证语言。人类审查允许的行为与边界案例，AI 可以生成候选模型、实现和证明，工具按性质报告每份证据的适用范围。
 
----
+本版采纳 [R2](design-r2-review.md) 和 [R3](design-r3-review.md) 的主要建议，延续[第一轮评审](mvp-architecture-review.md)提出的 Spec-First 工作流。与 [v2](https://github.com/PseudoPower/vouch/blob/1cc401d55f8f87bf686a09610d9a38578b17de66/docs/mvp-architecture.md) 相比，**Contract 是对外语义的来源，Model 可选，可执行 `spec` 是定义确定性契约的语法糖**。本文描述目标设计。仓库处于 Pre-MVP，命令、语法、示例证据和里程碑均为提案。
 
-## 1. 命名、核心原语与文件规范
+## 1. 一份契约，两种写法
 
-### 1.1 语言命名：**Vouch**
-- **含义**：英文 *vouch* 意为“担保、佐证、出具凭证”（*vouch for correctness*）。
-- **核心隐喻**：不同于 Lean（偏数学推演）或 Rattle（偏底层系统），**Vouch 的第一性原则是“先钉死规约，再按性质分级背书”**：
-  - 在第一行生产代码写出之前，Vouch 先帮人类消除需求歧义、固化业务裁决；
-  - 在生产实现落地之后，静态数学证明只是最高等级的证据之一，最小反例搜索（证伪）、有界验证与运行时 Witness 校验同样是语言的一等公民。
+### 1.1 直接描述允许的结果
 
-### 1.2 CLI 命令设计：确定性内核原语 vs 上层 AI 编排
+```rust
+@deterministic
+contract sort(xs: List<Int>) -> List<Int>
+    ensures |ys| nondecreasing(ys)
+    ensures |ys| same_multiset(xs, ys)
+```
 
-为保持核心工具链纯粹、确定性且不绑定特定大模型，Vouch 严格区分**确定性内核命令**与**上层 Agent 工作流**：
+这里 `nondecreasing` 检查相邻元素非降，`same_multiset` 检查每个值的重数不变。对整数排序，这两条已足以确定结果。可以直接验证 `fn sort_fast(...) implements sort`，无需另写参考算法。也可以增加 `total fn sort_model(...) implements sort` 作为待检验的候选和测试对照。
 
-| 命令 | 层级 | 职责 |
-|---|---|---|
-| `vouch probe` | **确定性内核** | **无实现阶段可用**。对单份 Spec 探测可观察歧义（同输入允许两个不同可见结果）与无解矛盾（合法输入无任何允许输出） |
-| `vouch diff --semantic <v1> <v2>` | **确定性内核** | 搜索两版 Spec 或两个候选模型间的行为差异（成功→拒绝、拒绝→成功、双成功但可见结果不同），自动标出翻转的历史人类裁决（`DEC-*`） |
-| `vouch check` | **确定性内核** | 日常秒级开发闭环：类型/MVS 检查 + 重放人类裁决（`decisions/`）与回归反例（`corpus/`）+ 轻量证伪 |
-| `vouch falsify` | **确定性内核** | 深度运行有界枚举/符号执行、覆盖引导 Fuzz 与结构化 Shrinking |
-| `vouch prove` | **确定性内核** | 针对声明静态证明的性质生成/增量更新 `.vpf` 答卷与 `.vcert` 凭证 |
-| `vouch audit --no-cache` | **确定性内核** | 抛弃一切缓存由独立小核全量重验，打印脱糖命题并输出**按性质组织的信任账本（Trust Ledger）** |
-| `vouch clarify` | **上层 Agent Skill** | 编排层工作流：AI 读取模糊需求 → 起草多个候选模型 → 调用确定性 `vouch probe` 与 `vouch diff --semantic` 找出最小区分输入（如 `DEC-001` / `DEC-002`）请业务负责人裁决 |
+### 1.2 用可执行定义指定唯一结果
 
-> [!TIP]
-> **备选命名参考**：如果偏好更偏向“符契/核对”的意象，备选 **Tally**（`.tly`）或 **Keel**（`.keel`）。本文档统一使用 **Vouch**。
+```rust
+spec sum(xs: List<Int>) -> Int {
+    xs.fold(0, |acc, x| acc + x)
+}
+```
 
-### 1.3 文件后缀与资产职责边界
+这是上一节契约写法的语法糖。前端将它展开为下列两项。`sum$body` 是编译器生成的私有符号。
 
-| 后缀 / 位置 | 资产角色 | 维护者 / 审计者 | 核心约束 |
-|---|---|---|---|
-| `specs/decisions/DEC-*.vch` | **Examples · 人类业务裁决** | 业务负责人批准，纳入版本控制 | 记录稳定编号、输入、预期结果、理由与适用 Spec 版本；**与机器自动搜出的 `corpus/` 严格分开** |
-| `specs/*_laws.vch` | **Laws · 独立业务性质** | 人类工程师 / AI 共写，**人类必审** | 从业务需求独立写出守恒、成功条件、顺序无关、失败回滚等性质 |
-| `specs/*.vch` | **Model · 可执行参考模型** | 人类工程师 / AI 共写，**人类必审** | 宿主语言的 `pure` 子集；定义**包含非法输入在内**的完整对外行为，天生可执行 |
-| `src/*.vch` | **工程实现与契约签名** | 人类 / AI 编写 | 干净业务/高性能代码，共用同一门语言，无证明脚本污染 |
-| `verify/witnesses/*.vch` | **运行时 Witness Checker** | **人类必审**（体积极小，几十行级） | 须覆盖全部可观察分支（含拒绝分支），并由静态证明引擎证明其可靠性 |
-| `verify/proofs/*.vpf` | **静态证明答卷**（Vouch Proof File） | 主要由 **AI Agent / 求解器** 生成 | 人类**无需阅读**；填充编译器生成的证明义务结构，禁止留洞或私加公理 |
-| `verify/corpus/*.vcases.json` | **机器反例回归库** | Falsifier 自动固化，提交进 Git | 记录历史自动发现的最小反例，防止实现回归 |
-| `target/sir/*.vsir` | **窄腰中间表示**（Spec-Annotated IR） | 编译器生成 | 唯一单一事实源，同时驱动代码生成、Spec Explorer 与三大引擎 |
-| `vouch.certs.lock` | **离线证明凭证锁文件** | 静态证明引擎固化 | 加速日常构建；`vouch audit --no-cache` 必须完全绕过它 |
+```rust
+private total fn sum$body(xs: List<Int>) -> Int {
+    xs.fold(0, |acc, x| acc + x)
+}
 
-> [!NOTE]
-> **渐进生长原则**：`decisions` / `laws` / `model` / `src` 全部支持按需渐进引入，不强制第一天写齐四份文件。团队可以从几行 `laws` 起步 → 用 `probe` 逼出首批 `DEC-*` → 语义收敛后沉淀 `model` → 最后接入高速 `src` 实现与按性质分级验证。
+@deterministic
+contract sum(xs: List<Int>) -> Int
+    ensures |result| result == sum$body(xs)
+```
 
----
+若声明了 `requires P`，定义准入和契约都以同一个 `P` 为域。函数体必须先满足第 5 节的准入规则。默认使用结构相等。生成的定义可供解释器对拍，并关联到同一份源码位置。附加 Laws 与 DEC 仍须独立检查，不能由函数体自行宣告成立。
 
-## 2. 总体架构与仓库布局
+**选择声明方式也就选择了变更的含义。** 修改 `spec sum` 的函数体会触发契约语义审查。修改 `sort_model implements sort` 只更换一个候选。除非显式要求与某个模型相等，候选的偶然选择不会约束其他实现。
 
-### 2.1 系统架构总览：Spec Explorer 入口 + 统一窄腰 + 可插拔三引擎
+### 1.3 契约、性质、裁决与候选
 
-遵循 **“轻量语言前端 + 稳定窄腰 SIR + 编排器与三大引擎”** 架构。面向开发者的 **Spec Explorer**（承载 `probe` 与 `diff --semantic`）直接作为编排器之上的查询入口，复用 SIR、Falsifier 的枚举/采样/缩减能力以及 Prover 的 SMT 求解能力，**MVP 阶段不引入第四套独立后端协议**。
+| 资产 | 含义 | 使用边界 |
+| --- | --- | --- |
+| Contract | 公开输入、前置条件、可见结果与允许行为 | 可单独声明，允许在探索中逐步收紧 |
+| Law | 业务规则。可约束一次调用，也可关联多次调用 | 引用抽象契约。定义义务时绑定到具体候选，不能用待证结论作假设 |
+| Decision（DEC） | 人类批准的具体输入、期望、理由、版本与替代关系 | 参与契约探索，同时独立重放每个候选。保留历史版本 |
+| Model | 可执行的候选函数 | 可选，须满足契约、Laws 和 DEC。可有多个候选 |
+| Implementation | 生产实现 | 可直接验证，也可经已验证的模型传递证据 |
+
+`implements C` 声明验证目标，不赋予候选任何已证性质。验证一个模型满足所有规则可为契约提供一个可行解，不能单凭这个模型断定契约只有一个解。一个合法的起点可以只有 `contract` 和几条 Laws。另一种起点是一个 `spec` 函数，前端自动生成对应的 Contract。
+
+### 1.4 关系语义与可观察性
+
+设 `x` 包括参数和所有 `inout` 入参的旧值，`z` 是原始返回值、候选新状态和内部凭证。接口声明公开结果 `y = obs_C(x, z)`。默认包含公开返回值和所有外部可见的新状态。内部 Witness 与诊断只有在调用方确实无法读取时才能隐藏。若调用方可读取错误码、依赖列表顺序或看到未提交状态，契约必须覆盖这些行为，或先修改公开接口。
+
+```text
+P_C(x)        调用方必须保证的输入前提
+R_C(x, y)     ensures、逐输入 Laws 与当前版本 DEC 对可见结果的约束
+S_C(x)        { y | R_C(x, y) }
+H_C(f)        关于候选行为 f 的跨输入 Laws
+Adm_C(f)      (∀x. P_C(x) ⇒ f(x) ∈ S_C(x)) ∧ H_C(f)
+```
+
+这里 `f` 表示从输入到可见结果的全定义行为。对工程代码，分别记录“正常返回时满足关系”和“对所有合法输入都返回”的证据。单个 Law 的条件只保护该条结论，不能收窄整个 Contract 的输入域。
+
+- **可行性**要求前提可满足，并存在符合全部约束的行为。逐输入均有解是必要条件。跨输入约束还可能使这些选择无法同时成立。
+- **默认 `@deterministic`** 表达唯一性要求。先探测是否有两个合规行为在同一输入上结果不同。验证器不能预先假定结果唯一。
+- **显式 `@nondet`** 允许多个可见结果。每次返回都必须在允许集合内。MVP 只对这类接口支持逐输入规则，暂不对任意选择序列解释跨调用 Laws。`@nondet` 不免除可行性与安全检查。
+- **裁决的强度**由声明决定。`expect: y` 要求该输入的所有结果都等于 `y`。多解接口可用 `expect_where` 约束结果性质。一个可行方案只作示例时，不能用精确相等把它固化为唯一答案。
+
+## 2. 清结算示例 · 先审批业务规则
+
+### 2.1 没有模型也能发现遗漏
+
+清结算 v1 以非负账本为输入，金额使用数学整数。接口公开是否提交和调用后的完整账本。`Reject` 对应原账本，无公开原因码。批次可以包含未知账户、零金额、负金额或自转，这些都是接口要处理的输入。
+
+```rust
+pub type Ledger = Map<u64, Int>
+pub struct Transfer { from: u64, to: u64, amount: Int }
+pub enum Outcome { Commit(Ledger), Reject }
+
+pub total fn nonnegative(l: Ledger) -> bool {
+    forall (_, b) in l: b >= 0
+}
+
+contract settle(before: Ledger, txs: List<Transfer>) -> Outcome
+    requires nonnegative(before)
+
+law conservation(before: Ledger, txs: List<Transfer>) for settle {
+    match settle(before, txs) {
+        Commit(after) => after.values().sum() == before.values().sum(),
+        Reject => true,
+    }
+}
+```
+
+只有守恒时，`A=1, B=0` 和 `A→B 1` 允许 `Commit(0,1)`、`Commit(1,0)`、`Reject`，还允许总额为 1 的负余额结果。只补一条“资金充足必须成功”仍允许成功但钱没动。`vouch probe` 应并排呈现同一输入下两个不同的合法结果，并列出当时实际启用的约束。
+
+### 2.2 用两个裁决区分三条规则
+
+`vouch clarify` 是上层 Agent 工作流。AI 草拟候选规则，确定性工具负责搜索区分输入，人类裁决。示例假定负责人选择按最终净额结算，允许同批次入账抵扣支出。
+
+| 裁决 | 期初余额与批次 | 原序逐笔 | 可重排逐笔 | 最终净额 |
+| --- | --- | --- | --- | --- |
+| DEC-001 | `A=1,B=C=0`，先 `B→C 1` 后 `A→B 1` | 拒绝 | 成功 | 成功 |
+| DEC-002 | `A=B=0`，`A→B 1` 和 `B→A 1` | 拒绝 | 拒绝 | 成功 |
+
+```rust
+decision DEC_001 for settle@v1 {
+    input: (Ledger { 1: 1, 2: 0, 3: 0 }, [
+        Transfer { from: 2, to: 3, amount: 1 },
+        Transfer { from: 1, to: 2, amount: 1 },
+    ]),
+    expect: Commit(Ledger { 1: 0, 2: 0, 3: 1 }),
+    rationale: "允许使用批内入账，忽略输入顺序",
+}
+
+decision DEC_002 for settle@v1 {
+    input: (Ledger { 1: 0, 2: 0 }, [
+        Transfer { from: 1, to: 2, amount: 1 },
+        Transfer { from: 2, to: 1, amount: 1 },
+    ]),
+    expect: Commit(Ledger { 1: 0, 2: 0 }),
+    rationale: "零余额账户间的循环债务可以相抵",
+}
+```
+
+这两个点不能确定所有批次的含义。下一步要写出适用于整个输入域的规则。AI 可以提交规则变更建议，不能在修复实现时顺手改掉已批准的预期结果。
+
+### 2.3 补全逐输入规则，再加独立的跨输入性质
+
+下表是 `settle@v1` 的规范性约束。记 `V` 为每笔金额严格为正、双方不同且都在期初账本内。对每个期初账户 `a`，令 `B(a)` 等于期初余额加全部入账再减全部出账，`F` 为所有 `B(a) ≥ 0`。不收手续费，无单笔或笔数限制。
+
+| Law | 约束 |
+| --- | --- |
+| `must_commit` | `V ∧ F` 时必须返回 `Commit` |
+| `must_reject` | `¬V ∨ ¬F` 时必须返回 `Reject`，即使非法交易的净额为零 |
+| `account_delta` | 成功时账户集合不变，每个账户的新余额等于 `B(a)` |
+| `nonnegative_after`、`conservation` | 成功后余额非负，总额守恒。保留可独立检查的冗余业务要求 |
+| `rollback_on_err` | 实现适配层将 `Reject` 映射为失败标记和**未改变的完整账本** |
+| `empty_batch` | 空批次提交原账本 |
+
+跨输入 Laws 引用同一个抽象 `settle`，不调用模型内的合法性判断。下例用相邻交换表示排列不变性，`++` 表示列表拼接。拆分性质只适用于上述无手续费和限额的版本。
+
+```rust
+law swap_neighbors(
+    l: Ledger, prefix: List<Transfer>, a: Transfer, b: Transfer, suffix: List<Transfer>
+) for settle {
+    settle(l, prefix ++ [a, b] ++ suffix)
+    == settle(l, prefix ++ [b, a] ++ suffix)
+}
+
+law split_two(l: Ledger, a: u64, b: u64) for settle
+    requires a != b && l.contains(a) && l.contains(b)
+{
+    settle(l, [Transfer { from: a, to: b, amount: 2 }])
+    == settle(l, [Transfer { from: a, to: b, amount: 1 },
+                  Transfer { from: a, to: b, amount: 1 }])
+}
+```
+
+`for settle` 指定被检验的抽象接口。Law 的参数是待量化的变量，所有调用均继承契约前提。有限样本上的相邻交换通过只能说明已测范围。要得到任意排列下的全称结论，还需相邻交换生成所有排列的论证。
+
+### 2.4 可选模型与生产实现
+
+```rust
+pub total fn settle_model(before: Ledger, txs: List<Transfer>) -> Outcome
+    implements settle
+{
+    for t in txs {
+        if t.amount <= 0 || t.from == t.to
+            || !before.contains(t.from) || !before.contains(t.to) {
+            return Reject;
+        }
+    }
+    let after = before.map_values(|id, balance|
+        balance
+        + txs.filter(|t| t.to == id).map(|t| t.amount).sum()
+        - txs.filter(|t| t.from == id).map(|t| t.amount).sum()
+    );
+    if nonnegative(after) { Commit(after) } else { Reject }
+}
+```
+
+`implements settle` 继承契约输入域，禁止候选额外排除输入。先用独立 Laws 和 DEC 检验候选，再把它用于诊断或运行时对拍。模型与实现同时复用同一业务辅助函数时，账本应显示共享依赖。若误加 `amount ≤ 1`，两条 DEC 仍会通过，`split_two` 可在 `A=2, B=0` 上发现偏差，详见 [R3 的可复现实验](design-r3-review.md)。
+
+生产入口可采用 `settle_batch(inout ledger: Ledger, txs: List<Transfer>) -> Status`，其中 `Status` 只包含 `Committed` 和 `Rejected`。适配器把状态变化与结果一起纳入验证。
+
+```text
+Committed   ⇒  y = Commit(ledger_after)
+Rejected    ⇒  y = Reject  ∧  ledger_after = ledger_before
+两条路径    ⇒  R_settle((ledger_before, txs), y)
+```
+
+即使 `Reject` 本身不携带账本，适配器也必须比较新旧状态，不能仅凭返回标记通过。若未来要公开 `InvalidTx`、`InsufficientNetFunds` 或失败交易下标，先约定多种拒因共存时的优先级，再分别规定账本与诊断是否应满足顺序无关。版本变更须检查 `Reject → Reject′`。
+
+## 3. Spec Explorer 与语义变更
+
+### 3.1 命令与结果
+
+下列命令均为规划接口。工具保存输入版本、域、预算、种子和启用的规则，便于复现。`clarify` 由 Agent 编排，求解与重放可离线独立运行。
+
+| 入口 | 输入与输出 |
+| --- | --- |
+| `vouch probe` | Contract + Laws + 当前有效 DEC。给出歧义、不可行输入、冲突约束或未决范围，无需 Model 和 `src/` |
+| `vouch diff --semantic old new` | 区分契约变化和候选变化，展示差异输入、约束方向、受影响 DEC |
+| `vouch check` | 类型、依赖、MVS、裁决重放、历史反例和轻量的性质检查。只提供模型时也能运行 |
+| `vouch falsify` | 有界枚举、覆盖引导采样、有界符号执行、缩减与局部反例搜索 |
+| `vouch prove` | 为指定目标与性质产生义务，读取或生成 `.vpf`，提交小核检查并保存 `.vcert` |
+| `vouch audit --no-cache`、`vouch audit --show <property>` | 从源码与证明材料重新核验，或打印小核实际检查的项、依赖和假设 |
+| `vouch clarify` | Agent 提出候选解释并调用 `probe` 或 `diff`。人类确认后才写入裁决 |
+| `vouch mutate`（探索项） | 检查独立规则能否识别候选或共享谓词的变异。变异存活需进一步判断 |
+
+### 3.2 探针的精确含义
+
+仅有逐输入规则时，先检查 `∃x. P(x)`，再分别搜索以下目标。
+
+```text
+不可行    ∃x. P(x) ∧ ¬∃y. R(x,y)
+歧义      ∃x,y₁,y₂. P(x) ∧ R(x,y₁) ∧ R(x,y₂) ∧ y₁ ≠ y₂
+```
+
+这里的 `y` 已经过公开投影。对 `@nondet` 接口，多解可作为示例，不能据此标记失败。对已准入的 `spec` 简写，结果由定义固定，重点转向检查独立 Laws、DEC 和替代定义的差异。
+
+存在跨输入约束时，在同一作用域内先检查 `∃f. Adm_C(f)`。全局歧义是两个均可满足全部约束的行为在某一点有分歧。
+
+```text
+∃f₁,f₂,x. Adm_C(f₁) ∧ Adm_C(f₂) ∧ P_C(x) ∧ f₁(x) ≠ f₂(x)
+```
+
+有限域可把行为表示为输入到结果的表，并在表之间检查跨输入规则。S0 先实现逐输入查询。若省略了跨输入 Laws，必须列出名称并把发现标为**局部候选**，不能声称两个全局合规行为都存在。模型层 `check` 仍可对 `split_two` 的两次调用直接求值。重放 DEC 时以候选的实际行为对照预期，不得把预期作为候选输出填回表中。
+
+**输入与输出边界必须分列。** 例如 `A=B=2`，转 `A→B 1`，正确的终值为 `(1,3)`。若枚举器也把输出余额限制为 0–2，就会遗漏唯一结果。此时只能报告“当前输出域内无解”。只有覆盖完整输出域、推导出充分的输出界，或取得相应逻辑证明，才能判定该输入的契约矛盾。未穷尽、超时和不支持的规则均须标注。
+
+### 3.3 差异、精化与版本链
+
+- **候选对比**固定相同输入和公开投影，比较 `obs(M₁(x))` 与 `obs(M₂(x))`。两个候选不同是调查线索。若均满足多解契约，这种差异可以完全合法。
+- **契约对比**先单独列出前提变化，再在共同输入域搜索 `S_old(x) ∖ S_new(x)` 和 `S_new(x) ∖ S_old(x)` 中的结果。报告任意公开字段变化，包括提交状态、成功余额和公开拒因。投影或类型不兼容时须显式给出迁移映射。
+- **行为精化**要求新契约可行，不加强旧调用方的前提（`P_old ⇒ P_new`），且所有旧输入上的新结果均获旧契约允许（`S_new ⊆ S_old`）。若有跨输入性质，还要验证新行为限制在旧输入域后满足旧的全部 Laws 和裁决。契约精化不自动证明某个具体实现合规。
+
+例如 `settle@v2` 规定每个账户总支出不得超过期初余额。DEC-001 与 DEC-002 在新规则下都会从提交变为拒绝。这是**不兼容的行为替换**。v1 要求提交，v2 允许的拒绝结果并不属于原集合。即使新增规则看起来更严格，也不能据此复用旧版证明。
+
+比较版本时先分别加载各自生效的裁决，再把历史 DEC 作为外部样本重放。不得把旧预期直接并入新约束来掩盖差异。批准后生成带 `supersedes` 的新裁决，按依赖图标记需要重验的候选、Checker、回退、证明和发布门槛。
+
+## 4. 语言、工程和共享 SIR
+
+### 4.1 数据流与边界
 
 ```mermaid
 flowchart TD
-    subgraph Frontend["Vouch 语言前端（轻量、同源 .vch）"]
-        DEC["specs/decisions/DEC-*.vch\n人类业务裁决"]
-        SPEC["specs/*_laws.vch & model.vch\n独立性质 + 可执行参考模型"]
-        SRC["src/*.vch\n工程实现（可选：首轮评审前可为空）"]
-        WIT["verify/witnesses/*.vch\n全分支极简 Checker"]
-        FE["Parser + Type/MVS Checker\n+ Effect & Dependency Enforcer"]
-        DEC --> FE
-        SPEC --> FE
-        SRC --> FE
-        WIT --> FE
-    end
-
-    SIR["窄腰：Vouch SIR (.vsir)\n纯 SSA 值流 + SpecExpr + Property Obligation 图 + Decisions"]
-    FE --> SIR
-
-    subgraph Codegen["宿主生态集成（MVP 不自建汇编后端）"]
-        CG["Codegen Backend\n转译 Rust / WASM / C ABI"]
-        SIR --> CG
-    end
-
-    subgraph Orchestrator["正确性编排器与 Spec Explorer"]
-        EXP["Spec Explorer 入口\nprobe（歧义/无解）/ diff --semantic（行为变更）"]
-        ORCH["Orchestrator\n引擎联动 / 按性质聚合 Trust Ledger"]
-        SIR --> EXP
-        EXP --> ORCH
-        SIR --> ORCH
-
-        E1["引擎 1：Falsifier（矛）\n裁决重放 + 有界枚举 + Fuzz + 有界符号执行 + Shrinking"]
-        E2["引擎 2：Witness Runtime（护甲）\n全分支校验壳 + 状态未验不提交 + Fallback"]
-        E3P["引擎 3a：Prover Producer（不受信）\nSMT 求解器 / AI Proof Agent -> .vpf"]
-        E3K["引擎 3b：Minimal Kernel（终极裁判）\n<3k 行独立小核 + --no-cache 无糖打印"]
-
-        ORCH <-->|"歧义探测 / 语义 Diff / 矛喂盾 / 盾喂矛"| E1
-        ORCH <-->|"生成 Checker 全分支可靠性义务"| E2
-        ORCH <-->|"下发 Open Goals"| E3P
-        E3P -->|"产出 Proof Certificate"| E3K
-        E3K -->|"Verdict + 脱糖命题"| ORCH
-    end
-
-    E2 -.->|"注入运行期零信任校验壳"| CG
+    A["Contract / Laws / DEC / 可选 Model"] --> F["类型、效果、依赖与 MVS 检查"]
+    B["可选实现 / Checker / Fallback"] --> F
+    F --> S["SIR · 契约关系、候选、公开投影、验证义务"]
+    S --> E["Spec Explorer · probe / diff"]
+    E --> O["编排器"]
+    S --> O
+    S --> G["Rust / WASM 代码生成"]
+    O <--> T["Falsifier · 重放、枚举、采样、缩减"]
+    O --> W["Witness Runtime · 生成校验壳与义务"]
+    W --> G
+    W --> O
+    O --> P["不受信的证明生产者"]
+    S --> V["SIR 到 VCL 翻译"]
+    P --> K["VCL 小核"]
+    V --> K
+    K --> L["按目标和性质记录证据"]
+    O --> L
 ```
 
-### 2.2 工程目录布局与单向依赖铁律
+Spec Explorer 复用反例引擎与证明引擎。首版使用进程内接口，后续需要隔离时再经 VSP（JSON-RPC/IPC）传输相同的查询和证据。代码生成面向安全 Rust，可进一步构建 WASM 或宿主 ABI。前端、翻译和后端的信任边界见第 7 节。
+
+### 4.2 工程资产与单向依赖
 
 ```text
 clearing-core/
-├── vouch.toml                       # 引擎预算、按性质发布门禁、白名单外部假设
-├── specs/                           # 【首次评审核心区：无 src/ 即可完整运行与审查】
-│   ├── decisions/
-│   │   ├── DEC-001.vch              # 裁决：同批次入账能否用于本批次支出
-│   │   └── DEC-002.vch              # 裁决：零余额循环债务能否互相抵消
-│   ├── settlement_laws.vch          # 独立业务性质：守恒、必须成功条件、顺序无关、失败回滚
-│   └── settlement.vch               # 可执行参考模型 v1（覆盖非法输入与边界条件）
-├── src/                             # 【第二次评审接入：高性能工程实现】
-│   ├── settlement_fast.vch          # 单次遍历净额结算 / 复杂批处理实现
-│   └── fee_policy.vch               # 频繁变更的阶梯费率规则
-└── verify/                          # 【正确性资产区：与 src 物理隔离】
-    ├── witnesses/
-    │   └── settlement_check.vch     # 覆盖 Commit 与 Reject 全分支的极简 O(N) Checker
-    ├── proofs/
-    │   ├── settlement.inv.vpf       # 循环不变量 / 终止度量（实现 Given 接口）
-    │   └── settlement.proof.vpf     # 静态证明答卷（实现 Needs 结构体）
-    └── corpus/
-        └── settlement.vcases.json   # 机器自动搜出的最小反例回归集
+├── vouch.toml                       # 预算、按性质发布门槛、外部假设
+├── specs/
+│   ├── settlement_contract.vch      # 公开类型与契约
+│   ├── settlement_laws.vch          # 约束抽象行为，独立于候选
+│   ├── decisions/                   # 经人类批准的版本化裁决
+│   │   ├── DEC-001.vch
+│   │   └── DEC-002.vch
+│   └── settlement_model.vch         # 可选参考模型
+├── src/settlement_fast.vch          # 生产实现与暂存变更
+├── verify/
+│   ├── witnesses/plan_check.vch     # 内部凭证与 Checker
+│   ├── proofs/settlement.vpf         # 证明项、归纳引理与不变量
+│   └── corpus/settlement.vcases.json
+├── target/sir/                      # 确定性 .vsir 与可读 dump
+└── vouch.certs.lock                 # 已检查证书的内容索引
 ```
 
-> [!IMPORTANT]
-> **编译器强制执行的 3 条单向依赖铁律**：
-> 1. `specs/` **禁止** import `src/` 或 `verify/`（防“拿错误实现当标准”、防证明反向污染规约）。
-> 2. `src/` **禁止** import `verify/proofs/`（保证业务代码与静态证明彻底解耦）。
-> 3. `verify/proofs/` **禁止**留洞或私自声明 `axiom`；任何外部假设或 FFI 契约必须在 `vouch.toml` 显式列出，并在 `vouch audit` 信任账本中按受影响的性质逐条高亮。
+1. `specs/` 不导入 `src/` 或 `verify/`。契约与 Laws 只依赖公开类型、准入的规约定义和抽象目标，不能反向调用可选模型。`spec` 糖生成的私有定义属于契约本身。
+2. `src/` 可依赖接口与 Checker，不能导入证明答卷。实现可以请求校验策略，不能覆盖 `vouch.toml` 中的发布门槛。
+3. `verify/proofs/` 禁止留洞或自设公理。FFI 契约和外部假设只能来自显式白名单，按受影响性质披露。
+4. `verify/witnesses/` 在项目内只能导入 `specs/`。共享业务类型放入 `specs/`，内部 Witness 类型由校验模块声明。自动反例与人类裁决分别保存。
 
----
+### 4.3 可变值语义与中间表示
 
-## 3. 核心问题一：Spec-First 语法、MVS 与修正后的清结算全景示例
+结构体、列表和映射逻辑上都是值。`inout` 要求独占访问，禁止同一调用中与另一可写路径或只读路径重叠。SIR 以 SSA 旧值和新值表达变更，`old(x)` 始终引用入口版本。只有在保持旧值、校验隔离和回滚语义时，才允许后端复用存储。
 
-### 3.1 语言设计的 4 项核心决策
+下表列出 SIR 必须保留的信息。序列化采用稳定标识、确定顺序和内容哈希，语义摘要覆盖传递依赖、公开投影、逻辑版本及实际生效的假设。
 
-1. **可变值语义（MVS）替代全套 Rust 借用检查器**
-   - 所有数据结构逻辑上均为值类型，禁止共享可变别名；原地修改必须使用独占 `inout` 参数（底层编译器照常优化为原地指针修改）。
-   - 因为无别名，每个 `inout x` 在契约与 IR 中天然对应 `old(x)` 与 `x` 两个纯值，**免去生命周期标注 `'a` 与分离逻辑**，大幅降低编译器和三引擎复杂度。
-2. **默认确定性契约 + 显式可观察投影（`obs`）与非确定性豁免**
-   - 默认情况下，契约被视为要求**可观察行为唯一确定**（`@deterministic`），从而让 `vouch probe` 在无实现阶段自动抓出“同时允许成功和拒绝”等业务歧义。
-   - 若某接口有意允许多个合法解（例如“输出任意一种合法轧差方案”），必须显式声明 `@nondet(obs = ...)`，并指定调用方可观察投影 `obs`（自动屏蔽内部 Witness、哈希表迭代顺序等不可观察细节，避免误报噪音）。
-3. **非法输入显式建模，禁止用 `requires` 掩盖接口拒绝义务**
-   - `requires` 只用于表达真正由上游保证的不变量（例如内部账本初始非负）；对外部可能传入的非法金额、自转、未知账户，**必须纳入模型显式返回 `Reject`**，否则实现就没有义务拒绝它们。
-4. **全分支 Witness 规则（防“永远拒绝”绕过运行期校验）**
-   - 凡是允许返回多种可观察分支（如 `Commit` / `Reject`）的函数，其 `@verify(witness = C)` 中的 Checker `C` **必须覆盖全部可观察分支**（不仅校验 `Commit` 的正确性，也必须校验 `Reject` 确实持有合法拒因凭证），或者将“是否提交的判定”保留在已证明核心内、仅对候选构造方案使用 Witness。
-   - 运行时检验壳严格执行 **“未验证通过绝不提交状态”**；若检验失败，则在原始输入 `old(state)` 上执行满足同一规约的安全 `fallback`。
+| 记录 | 必要字段与用途 |
+| --- | --- |
+| `SirModule` | 模块、类型、版本、内容摘要、契约、候选、裁决、查询与义务 |
+| `SirContract` | 输入和公开结果类型、`P`、`obs`、确定性要求、逐输入规则、跨输入规则、有效裁决。独立存在，无函数体也能查询 |
+| `SirLaw` / `DecisionCase` | 抽象目标、守卫、调用位置与绑定、稳定 ID、输入、期望谓词、理由、版本链和来源 |
+| `SirFunction` | 角色、候选绑定、效果、总性证据、参数、旧值和新值、SSA 控制流、调用边。保留糖展开的源位置 |
+| `SpecExpr` | 值、布尔和算术、条件、匹配、集合、量词及受控函数调用。区分可直接求值的有限域表达式与仅用于逻辑查询的表达式 |
+| `Query` | 查询种类、候选或行为表、版本对、输入与输出域、约束覆盖范围、搜索预算和缩减目标 |
+| `Obligation` | 目标、性质、义务类型、自由变量、路径事实、结论、依赖 ID 与源码位置。覆盖定义准入、Law、DEC、契约满足、循环、部分操作、全分支校验和回退 |
 
-### 3.2 清结算全景示例（按真实研发顺序展开）
+搜索查询与证明义务须保留各自的量词和极性。找到两个解可以见证歧义。一次搜索没有找到解，不能直接作为证明证书。
 
-#### 阶段 1：首次评审（此时尚无 `src/`）——裁决、性质与可执行参考模型
+## 5. Vouch Core Logic（VCL）与小核准入
 
-**(1) `specs/decisions/DEC-001.vch` & `DEC-002.vch`（人类业务裁决）**
+### 5.1 把程序用作数学定义的条件
+
+| 属性 | 承诺 | 不能由此推出 |
+| --- | --- | --- |
+| `pure` | 无可观察副作用，只操作显式输入与局部值 | 一定返回、任意表达式都可安全展开 |
+| `@deterministic` | 契约要求同一输入的可见结果唯一 | 合法输入一定有结果、实现已经符合契约 |
+| `total` | 在声明域内终止，所有被执行的操作均有定义，返回符合类型的值 | 在给定时间、栈或堆上限内返回 |
+
+用作定义的 `total fn` 还要求纯且确定。前端可推断候选资格，准入由小核复核。带前提的定义只允许在已建立前提时展开。未验证的程序可供工程执行或有预算的测试，不能凭函数声明把任意递归方程加入逻辑。
+
 ```rust
-// DEC-001: 同批次入账能否用于本批次后续支出？
-// 业务裁决（2026-12-30，清结算负责人批准，适用于 settlement@v1）：
-// 批准 Commit —— 本批次按最终净额结算，不要求按输入顺序逐笔具备中间余额。
-decision DEC_001 for settlement@v1 {
-    input: (
-        Ledger { 1: 1, 2: 0, 3: 0 },
-        [ Transfer { from: 2, to: 3, amount: 1 },
-          Transfer { from: 1, to: 2, amount: 1 } ],
-    ),
-    expect: Outcome::Commit(Ledger { 1: 0, 2: 0, 3: 1 }),
-}
-
-// DEC-002: 两个零余额账户互转（循环债务）能否相抵？
-// 业务裁决（2026-12-30，清结算负责人批准，适用于 settlement@v1）：
-// 批准 Commit —— 允许循环债务在批次内净额抵消。
-decision DEC_002 for settlement@v1 {
-    input: (
-        Ledger { 1: 0, 2: 0 },
-        [ Transfer { from: 1, to: 2, amount: 1 },
-          Transfer { from: 2, to: 1, amount: 1 } ],
-    ),
-    expect: Outcome::Commit(Ledger { 1: 0, 2: 0 }),
-}
+pure fn f(x: Int) -> Int { f(x) + 1 }
 ```
 
-**(2) `specs/settlement.vch`（可执行参考模型 v1：明确可观察结果与所有非法输入）**
+若允许展开 `f(x) = f(x) + 1`，整数等式推理会得到 `0 = 1`。K0 必须拒绝把该方程登记为定义。未准入符号最多作为不透明名字出现，不附加方程或未经验证的后置条件，也不能据此证明真实调用会返回。
+
+### 5.2 最小逻辑边界
+
+- **项与值。** 采用有类型的多类一阶项。`Int` 为任意精度整数，布尔、记录、枚举、有限列表按值比较。有限 Map 按键集合与逐键值外延相等，缺键与显式零不同。K0 用规范键序遍历 `u64` 键，不能依赖宿主哈希迭代顺序。
+- **定义。** K0 只接受无环定义与内建的结构有限迭代（如 `map`、`filter`、`fold`），按子结构递减。K1 再引入结构递归、显式下降度量及检查过的归纳规则。规模目标不能代替规则规范。
+- **部分运算。** 查询缺键可返回 `Option`。裸下标、解包、除法等生成路径上的定义域义务。短路表达式 `i < len && xs[i] == x` 的右侧只在左侧成立时求值，带符号索引还需非负证明。域外不得引入任意默认值来完成证明。机器整数的范围、溢出与数学整数之间的对应单独验证。
+- **判断。** K0 检查定义准入和闭合项求值相等。后续支持上下文中的等式重写、受保护的定义展开、分类讨论、结构归纳和带证书的算术推理。量词和跨输入性质在支持相应规则之前保留为查询或未决义务。
+- **证明输入。** 证明项携带规则、参数、前提引用及结论。小核重建每一步，检查类型、作用域、前提、定义环境及最终目标。缺失规则、循环引用、错误目标、未经声明的假设一律不通过。超时或资源耗尽记为未完成。
+
+### 5.3 第一份证书选择 DEC-002
+
+```text
+目标    settle_model(DEC_002.input) = DEC_002.expect
+环境    已准入定义及其摘要、类型、输入值、期望值、VCL 版本
+规则    EvalEq(lhs, rhs)
+检查    独立求值两侧，比较规范值，核对请求的命题
+范围    仅此模型、此版本、此输入
+```
+
+左侧必须由实际模型和输入计算，右侧来自已批准的裁决。不得用契约中的 `expect` 作为证明左侧的假设。通过后，`model::DEC-002` 可记为 `Proved`。任意输入的守恒、生产实现对齐及资源内返回仍各需证据。SIR 解释器与小核分别计算并对拍，出现分歧时阻止使用这份证据。
+
+`.vpf` 由人或 AI 补充归纳引理、循环不变量和证明项。对于支持的片段，外部求解器可生成 Alethe，再由不受信的重建器转换成 VCL 步骤。第三方检查器可用于诊断，单独通过不能签发 VCL 证书。未实现重建的规则保留 `Unknown`。后续要证明清结算守恒，需准备列表折叠、单笔收支相消、有限 Map 求和交换等引理，并逐条交给小核复核。
+
+## 6. 三引擎如何协作
+
+### 6.1 Falsifier · 先复现，再定位
+
+先重放有效 DEC 与 `verify/corpus/`，再做有限枚举、类型引导采样和符号搜索。发现偏差时按批次长度、账户数、金额等缩减，保留导致偏差的约束。只有对指定排序完整排除更小输入，才称为最小反例。
+
+证明卡住时，编排器从 `Obligation` 取出路径事实 `known` 和目标 `goal`，定向寻找 `known ∧ ¬goal`。
+
+| 观察 | 处理 |
+| --- | --- |
+| 可从入口重放并破坏顶层要求 | 记录对应目标和性质的 `Falsified`，保存输入、结果与版本 |
+| 局部有解，入口未复现 | 标记可达性未决。若已证不可达，另列证明。提示核查不变量和子契约 |
+| 局部有限域已穷尽无解 | 仅该局部义务在所列范围内记 `BoundedVerified` |
+| 采样未发现、求解超时、编码不支持 | 保留采样记录或 `Unknown` 原因，不能由此判断缺少引理 |
+
+### 6.2 Witness Runtime · 先隔离，再检查，再提交
+
+对 N 个账户和 M 笔交易，结算参考模型逐账户扫描交易，最坏需要 O(NM) 量级的访问。小规模可差分对拍。若候选规模较大，可比较预期 O(N+M) 次哈希操作的聚合校验器与直接采用线性实现的成本。选择专用 Checker 时，仍须证明它检查了完整契约。
+
+源文件可用 `@verify(witness = checker, fallback = fallback_fn)` 指定运行策略。前端检查两者的类型、对应契约和可见结果映射。缺失必需的分支或回退义务时，禁止声称已有完整的运行时保证。
+
+对待提交的原始输出 `z` 和内部凭证 `w`，小核需要验证以下**可靠性**义务。
+
+```text
+∀x,z,w. P_C(x) ∧ check(x,z,w) ⇒ adapter_ok(x,z) ∧ R_C(x, obs_C(x,z))
+```
+
+`adapter_ok` 包括状态映射、回滚等边界要求。每个成功返回都必须经过校验或另有证明的路径。若实现能拒绝，拒绝也要核验，例如给出确实违规的交易或结算后余额为负的账户。跨输入性质和资源界不能从这条单次检查推出。永远返回 `false` 的 Checker 可能满足可靠性，因此还须单独测试接受样本、回退频率与可用性。
+
+1. 保存原始输入，在隔离副本或暂存变更集上运行候选。候选不能提前写入外部账本或发出不可回滚的操作。
+2. 检查通过才提交候选状态。拒绝路径确保账本未变，公开接口不返回内部 Witness。
+3. 检查失败即丢弃暂存状态，在原输入上运行满足同一契约的回退。回退需有独立合规证据或经过同等校验。若没有可交付的结果，不得伪造业务 `Reject`。运行故障另列，资源与返回保证保持未决。
+
+### 6.3 多解示例 · 可逐笔执行的划转清单
+
 ```rust
-pub struct Transfer { from: u64, to: u64, amount: Int }
-pub type Ledger = Map<u64, Int>
-pub enum Outcome { Commit(Ledger), Reject }
-
-pub pure fn total_balance(l: Ledger) -> Int { l.values().sum() }
-pub pure fn all_non_negative(l: Ledger) -> bool { forall (_, b) in l: b >= 0 }
-
-pub pure fn net_delta(txs: List<Transfer>, acct: u64) -> Int {
-    txs.filter(|t| t.to == acct).map(|t| t.amount).sum()
-      - txs.filter(|t| t.from == acct).map(|t| t.amount).sum()
-}
-
-pub pure fn tx_well_formed(before: Ledger, t: Transfer) -> bool {
-    t.amount > 0 && t.from != t.to && before.contains(t.from) && before.contains(t.to)
-}
-
-// 可执行参考模型 v1：对所有输入（含非法交易）给出唯一可观察结果
-@deterministic
-pub pure fn settle_spec(before: Ledger, txs: List<Transfer>) -> Outcome
-    requires all_non_negative(before)
-{
-    for t in txs {
-        if !tx_well_formed(before, t) {
-            return Outcome::Reject;
+pub total fn executes_to(before: Ledger, steps: List<Transfer>, target: Ledger) -> bool {
+    let mut l = before;
+    for t in steps {
+        if t.amount <= 0 || t.from == t.to
+            || !l.contains(t.from) || !l.contains(t.to) {
+            return false;
         }
+        let available = l.get(t.from);
+        if available < t.amount { return false; }
+        let received = l.get(t.to);
+        l.set(t.from, available - t.amount);
+        l.set(t.to, received + t.amount);
     }
-    let after = before.map_values(|id, bal| bal + net_delta(txs, id));
-    if all_non_negative(after) { Outcome::Commit(after) } else { Outcome::Reject }
+    l == target
 }
+
+@nondet
+contract plan(before: Ledger, target: Ledger) -> List<Transfer>
+    requires nonnegative(before) && nonnegative(target)
+    requires before.keys() == target.keys()
+    requires before.values().sum() == target.values().sum()
+    ensures |steps| executes_to(before, steps, target)
 ```
 
-**(3) `specs/settlement_laws.vch`（独立于模型写出的核心业务性质）**
-```rust
-use specs::settlement::{Ledger, Transfer, Outcome, settle_spec, total_balance, all_non_negative, net_delta, tx_well_formed};
+`executes_to` 只修改局部值，逐笔检查转账合法性、每步可用余额和最终账本。它可以直接用作 Checker。清单本身是公开结果，观察投影保留条目与顺序。清单已经能作为可检查的构造，不需要额外凭证时 `w` 可为空。
 
-// 性质 1：资金守恒（所有成功提交不改变总余额）
-law conservation(before: Ledger, txs: List<Transfer>)
-    requires all_non_negative(before)
-{
-    match settle_spec(before, txs) {
-        Outcome::Commit(after) => total_balance(after) == total_balance(before),
-        Outcome::Reject => true,
-    }
-}
+| 期初 `(100,50,0,0)`，目标 `(0,0,80,70)` | 判断 |
+| --- | --- |
+| `A→C 80, A→D 20, B→D 50` | 允许 |
+| `A→D 70, A→C 30, B→C 50` | 允许。同样满足契约 |
+| `A→C 80, A→D 21, B→D 49, B→A 1` | 最终净额相同，但第二笔扣款时 A 余额不足，拒绝候选 |
 
-// 性质 2：必须成功条件（防止“永远拒绝”！）
-law must_commit_when_valid_and_solvent(before: Ledger, txs: List<Transfer>)
-    requires all_non_negative(before)
-    requires forall t in txs: tx_well_formed(before, t)
-    requires forall (id, bal) in before: bal + net_delta(txs, id) >= 0
-{
-    matches!(settle_spec(before, txs), Outcome::Commit(_))
-}
+笔数更少只作优化目标。回退可按账户顺序配对剩余付款方与收款方，每次转出剩余应付与应收的较小值，并对清单执行同样的检查。接口在前提内没有业务拒绝分支。若未来允许“无可行方案”，必须为这一新分支增加可靠的拒绝依据。
 
-// 性质 3：交易顺序无关（排列不变性）
-law order_independent(before: Ledger, xs: List<Transfer>, ys: List<Transfer>)
-    requires all_non_negative(before) && is_permutation(xs, ys)
-{
-    settle_spec(before, xs) == settle_spec(before, ys)
-}
+### 6.4 Prover · 对指定目标签发证据
+
+编排器只为目标性质生成所需义务，生产者可以使用 SMT、AI 或手写证明。小核只根据第 5 节的规则验收。循环需检查初始成立、保持、退出和适用的终止度量。证明缓存可加速日常构建，不能代替重新检查。每条证书都应绑定目标、依赖、定义摘要、语义版本和假设。
+
+## 7. 按目标、性质与路径记录证据
+
+### 7.1 两条验证路径
+
+```text
+直接验证    实现 I ── 满足 ──► Contract C
+经模型验证  实现 I ── 可见行为相等 ──► Model M ── 满足 ──► Contract C
 ```
 
-#### 阶段 2：第二次评审——接入工程实现与全分支运行时 Witness
+直接验证无需 Model。经模型传递需要相同的输入域、观察方式和版本，且所有依赖都覆盖目标调用。对多解契约可直接证明输出被允许，避免把 `I = M` 当成通用门槛。若仅有模型层的证明和每次返回前的差分检查，账本必须同时显示两者，不能把实现直接标成 `Proved`。
 
-**(4) `src/settlement_fast.vch`（接入 `inout` 实现，精确绑定返回值与可见状态）**
-```rust
-use specs::settlement::{Ledger, Transfer, Outcome, settle_spec, all_non_negative};
-use verify::witnesses::settlement_check::{SettleWitness, check_settle_outcome};
+每条记录由 `(目标版本, 性质, 路径, 作用域)` 标识，可同时关联多份证据、依赖、反例和未决项。已复现的冲突必须保留并阻断受影响的门禁，不能被其他测试通过的数量覆盖。
 
-pub enum SettleErr { InvalidTx, InsufficientNetFunds }
+| 证据 | 能声明的事实 |
+| --- | --- |
+| `Proved` | 指定命题由小核核验，可为单个闭合输入或全称性质。列出假设与证书 |
+| `RuntimeChecked` | 给定返回经过不可绕过的校验，列出 Checker 可靠性、包装壳和回退证据。未证明的检查只能记录执行事实 |
+| `BoundedVerified` | 明确给出的域与约束内已穷尽或已证无反例，记录边界和数量 |
+| `Tested` | 已运行的样本、种子、时间预算与裁决重放结果 |
+| `Falsified` | 有可重放反例，记录最初输入、缩减结果和受影响裁决 |
+| `Unknown` | 未检查、超时、准入失败、可达性未知或规则不支持等原因 |
 
-// 编译器对 inout 实现自动生成的对齐义务：
-//   settle_spec(old(ledger), txs) == Commit(next)  ==>  res == Ok(()) && ledger == next
-//   settle_spec(old(ledger), txs) == Reject        ==>  res == Err(_) && ledger == old(ledger)
-// 注意：由于使用了全分支 Witness Checker，实现既不能算错余额，也不能偷偷永远返回 Err！
-@verify(
-    witness  = check_settle_outcome,
-    fallback = settle_reference_impl,
-    properties = {
-        conservation:    Proved,
-        rollback_on_err: Proved,
-        matches_model:   RuntimeChecked,
-    }
-)
-pub fn settle_batch(inout ledger: Ledger, txs: List<Transfer>) -> (Result<(), SettleErr>, SettleWitness)
-    requires all_non_negative(ledger)
-    ensures |(res, _)| match settle_spec(old(ledger), txs) {
-        Outcome::Commit(next) => res == Ok(()) && ledger == next,
-        Outcome::Reject       => matches!(res, Err(_)) && ledger == old(ledger),
-    }
-{
-    // ... 单次遍历 / 并行哈希聚合等高性能实现；
-    // 返回时顺带给出 SettleWitness：
-    //   - Commit 分支：净变动表 deltas
-    //   - Reject 分支：具体违规交易下标 InvalidTxAt(idx) 或净余额为负的账户 NegativeAcct(id)
-}
-```
+### 7.2 示例账本
 
-**(5) `verify/witnesses/settlement_check.vch`（覆盖 Commit 与 Reject 全分支的极简 Checker）**
-```rust
-use specs::settlement::{Ledger, Transfer, Outcome, settle_spec, tx_well_formed, all_non_negative};
+以下演示假定未来已取得表中相应证据。当前仓库没有生成这些证明。
 
-pub enum SettleWitness {
-    CommitDeltas(Map<u64, Int>),
-    RejectInvalidTx { index: usize },
-    RejectNegativeAcct { acct: u64 },
-}
+| 目标性质 | 契约或模型层 | 实现层路径 | 额外依赖或缺口 |
+| --- | --- | --- | --- |
+| `settle_model::DEC-002` | `Proved`，仅该次求值 | 无 | VCL 定义准入、源码到 VCL 的对应 |
+| `settle_batch::conservation` | 模型守恒 `Proved` | 实现对拍 `RuntimeChecked` | 包装壳、模型执行、回退和代码生成 |
+| `settle_batch::must_commit` | 模型的成功条件 `Proved` | 正常返回时检查提交与拒绝两支 | 无法推出一定在期限内返回 |
+| `settle_batch::rollback_on_err` | 契约要求保留旧值 | 直接检查包装壳与隔离协议 | 仅覆盖已建模的状态与错误路径 |
+| `plan::executes_to` | 无参考模型 | 直接校验清单，附 Checker 可靠性证明 | 覆盖本次返回，不保证笔数最优 |
+| `settle_batch::resource_bound` | `Unknown` | 冒烟样本 `Tested` | 堆、栈、时限尚无上界证明 |
 
-// 只静态证明这个极简 O(N) Checker！
-// 同时覆盖 Ok 与 Err 两条可见分支，彻底堵死“永远拒绝”绕过漏洞。
-@verify(prove)
-pub pure fn check_settle_outcome(
-    before: Ledger,
-    txs: List<Transfer>,
-    after: Ledger,
-    res: Result<(), SettleErr>,
-    w: SettleWitness,
-) -> bool
-    requires all_non_negative(before)
-    ensures |ok| ok ==> match settle_spec(before, txs) {
-        Outcome::Commit(next) => res == Ok(()) && after == next,
-        Outcome::Reject       => matches!(res, Err(_)) && after == before,
-    }
-{
-    match (res, w) {
-        (Ok(()), SettleWitness::CommitDeltas(deltas)) => {
-            // 一次线性扫描确认所有交易合法、deltas 与 txs 一致、且 after == before + deltas 非负
-            verify_all_txs_and_deltas(before, txs, deltas, after)
-        }
-        (Err(_), SettleWitness::RejectInvalidTx { index }) => {
-            after == before && index < txs.len() && !tx_well_formed(before, txs[index])
-        }
-        (Err(_), SettleWitness::RejectNegativeAcct { acct }) => {
-            after == before && before.contains(acct)
-                && before.get(acct) + linear_net_delta(txs, acct) < 0
-        }
-        _ => false,
-    }
-}
-```
+`vouch.toml` 按性质选择允许的证据组合、范围、假设和失败策略。证据之间没有通用的高低排序。源文件只描述业务约束和校验策略，不能降低项目门槛。
 
-> [!NOTE]
-> **未验证不提交原则**：在运行时，编译器为 `settle_batch` 生成的零信任包装壳绝不会让未验证的 `fast` 实现直接污染外部真实账本；实现先在隔离副本/暂存变更集上产出 `(candidate_after, res, witness)`，经 `check_settle_outcome` 返回 `true` 后才原子提交到 `inout ledger`，否则丢弃暂存态并在 `old(ledger)` 上执行 `fallback`。
+### 7.3 信任边界与审计红线
 
----
+1. **缓存不充当证据。** `audit --no-cache` 跳过锁文件和增量结果，从 `.vch`、裁决和 `.vpf` 重新生成义务并核验证书。改变目标、定义、依赖或期望值使对应旧证书失效。
+2. **从小核打印真实命题。** `audit --show` 输出小核实际检查的 VCL 项、定义、假设与源码位置。解析、名称解析、SIR 生成、义务提取与 SIR→VCL 的忠实性仍需信任或另行验证。双算只能发现部分偏差。
+3. **列出执行依赖。** 实现证据按路径列出解释器、SIR→Rust 翻译、包装壳、回退、宿主编译器及运行时、整数表示对应和 FFI。独立小核只保证送达它的命题。AI、证明生产者、缓存均不得直接授予 `Proved`。
+4. **算术与故障显式化。** 检查器、解释器、枚举器启用溢出检查，检查索引和计数转换。超时、OOM、栈耗尽、校验跳过或证书解析失败都不能记为通过。用 DEC 和 corpus 执行核心路径，单列资源保证。
+5. **没有静默降级。** 任何未验证依赖、外部假设、缺失证据或搜索边界均沿依赖边显示到受影响的性质。审计展示使用者可见的命题与验证范围，不能只列出工具是否退出成功。
 
-## 4. 核心问题二：窄腰 `Vouch SIR` 与按性质组织的信任账本
+## 8. MVP 路线与验收
 
-### 4.1 `Vouch SIR`（`.vsir`）核心数据结构 Schema
+两条工作线共用同一份契约、闭合输入与期望结果，按可验收的能力推进。各行是依赖顺序，具体周期待原型测量后估算。
 
-`Vouch SIR` 作为唯一中间表示，同时承载 **Spec Explorer 查询（无实现可用）**、**代码生成** 与 **三引擎验证**：
+| 阶段 | 规约与工程线 | 小核与证据线 |
+| --- | --- | --- |
+| S0 / K0 | 最小类型与纯函数、`contract` 和 `spec` 展开、逐输入有界 `probe`、候选 `diff`、DEC 重放、给定模型的跨输入样本检查。先不接 SMT | 固定 VCL 值语义与准入规则，闭合项求值。与 SIR 双算 DEC-001/002，拒绝循环方程 |
+| S1 / K1 | MVS、SSA、历史反例与缩减、Rust 转译、有限行为表探索、版本化契约差异 | 可检查的结构归纳、线性算术证书、列表和有限 Map 引理。先用手写证明验证结算守恒 |
+| S2 / K2 | 差分校验、原子提交与回退、多解 `plan` 的 Witness。实测成本后再决定专用净额 Checker | 核验 Checker 和适配器义务，打印实际 VCL 项。逐片段支持 Alethe 重建，破坏证书必须被拒绝 |
+| 联合验收 | 局部反例诊断、按性质发布门槛、Agent 澄清流程、WASM 集成 | 全量重验和依赖审计，确保未支持的证明或资源义务不会静默通过 |
 
-```rust
-/// 模块级 IR：唯一单一事实源（确定性 CBOR + 可读文本 dump）
-pub struct SirModule {
-    pub module_id: String,
-    pub spec_version: Option<String>,     // 如 "settlement@v1"，用于语义 Diff 与裁决绑定
-    pub content_hash: [u8; 32],           // 内容寻址哈希，防止缓存错配
-    pub types: Vec<SirTypeDef>,           // 值类型（Struct / Enum / Int / List / Map）
-    pub decisions: Vec<DecisionCase>,     // 人类业务裁决（DEC-*），一等公民
-    pub laws: Vec<SirLaw>,                // 独立业务性质
-    pub functions: Vec<SirFunction>,      // 可执行参考模型 & 工程实现
-    pub obligations: Vec<Obligation>,     // 编译器切出的全部性质验证义务
-}
+### 首轮演示的退出条件
 
-pub struct DecisionCase {
-    pub id: String,                       // 如 "DEC-001"
-    pub spec_version: String,             // 如 "settlement@v1"
-    pub target: SymbolId,
-    pub input: Vec<ConstVal>,
-    pub expected_obs: ConstVal,
-    pub rationale: String,
-}
+1. 不写 Model 或 `src/` 就能为守恒契约找到两个可见结果。输出域遗漏 `(1,3)` 时不能误报矛盾。
+2. 用 DEC-001/002 区分逐笔、可重排、净额三种候选。用错误的逐笔模型代替生产代码完成第一轮对拍。
+3. 对同一有限样本，`spec sum` 与显式展开的 Contract 产生一致结果。替换普通候选不改契约。候选与契约的变更分别报告。
+4. 对共享谓词增加单笔上限后，原两例仍通过，`split_two` 在 `A=2,B=0` 上失败。比较 v1 与禁止复用入账的候选时，两条旧裁决都翻转。
+5. 小核独立重算两个闭合裁决。篡改期望值后重验失败，递归方程 `f(x)=f(x)+1` 不得准入。账本不把单例证书提升为全称结论。
 
-pub struct SirFunction {
-    pub sym: SymbolId,
-    pub role: FnRole,                     // SpecModel | Impl | WitnessChecker | Fallback
-    pub is_pure: bool,
-    pub determinism: DeterminismMode,     // Deterministic { obs } | Nondet { obs }
-    pub params: Vec<SirParam>,            // MVS `inout` 已拆为 (in_var, out_slot)
-    pub ret_ty: TypeId,
-    pub requires: Vec<NamedSpec>,
-    pub ensures: Vec<NamedSpec>,
-    pub cfg: Option<SsaCfg>,              // Spec-only 契约可为 None（无实现阶段照样可 probe！）
-    pub calls: Vec<CallEdge>,             // 静态调用图，用于按性质追踪依赖
-}
-
-/// 统一规约表达式：支持解释求值（枚举/Fuzz）、SMT 编码与极简内核检查
-pub enum SpecExpr {
-    Var(SsaVal),
-    LitInt(BigInt), LitBool(bool),
-    BinOp(Op, Box<SpecExpr>, Box<SpecExpr>),
-    CallPure(SymbolId, Vec<SpecExpr>),    // 默认 opaque，显式展开
-    Ite(Box<SpecExpr>, Box<SpecExpr>, Box<SpecExpr>),
-    MapGet(Box<SpecExpr>, Box<SpecExpr>),
-    Forall { binder: (VarId, TypeId), domain: Option<Box<SpecExpr>>, body: Box<SpecExpr> },
-    Exists { binder: (VarId, TypeId), domain: Option<Box<SpecExpr>>, body: Box<SpecExpr> },
-}
-
-/// 按性质索引的原子验证义务（Spec Explorer 与三引擎共用）
-pub struct Obligation {
-    pub id: ObligationId,                 // 如 "settlement::settle_batch::prop#conservation::ret_ok"
-    pub property: PropertyId,             // 归属的业务性质（用于按性质聚合 Trust Ledger）
-    pub kind: ObligationKind,             // SpecAmbiguity | SpecInfeasibility | SemanticDiff
-                                          // | Law | Ensures | CalleeRequires | LoopInit
-                                          // | LoopPreserved | WitnessAllBranches | UncheckedOp
-    pub span: SourceSpan,
-    pub free_vars: Vec<(VarId, TypeId)>,
-    pub known: Vec<NamedFact>,
-    pub goal: SpecExpr,
-}
-```
-
-### 4.2 诚实的正交证据体系与“按性质组织的信任账本”
-
-彻底抛弃“一个函数压成一个最低评级”的粗糙做法，并严格纠正术语：**`Falsified` 仅用于已找到反例的性质**。每条 `(目标, 性质)` 独立记录精确的证据状态与适用边界：
-
-```rust
-pub enum Evidence {
-    Proved { cert_hash: [u8; 32], assumptions: Vec<String> },
-    RuntimeChecked { checker: SymbolId, checker_proved: bool, non_bypassable: bool },
-    BoundedVerified { domain: String, inputs_checked: u64 },
-    Tested { samples: u64, budget_ms: u64, decisions_replayed: usize },
-    Falsified { minimal_counterexample: Counterexample, flipped_decisions: Vec<String> },
-    Unknown { reason: UnknownReason },    // Timeout | NoTerminationProof | ReachabilityUnknown | Unchecked
-}
-```
-
-#### `vouch audit` 信任账本输出示例（`clearing-core::settle_batch`）
-
-| 性质（Property） | 证据等级 | 精确适用范围与依赖假设 | 发布门禁（`vouch.toml`） |
-|---|---|---|---|
-| `decisions::DEC-001, DEC-002` | `Tested`（全量重放） | 2 条已批准业务裁决全部通过 | 必须 PASS |
-| `law::conservation`（资金守恒） | `Proved` | `settle_spec` 全部 `Commit` 路径；依赖 `Int` 算术公理 | 必须 `Proved` ✅ |
-| `impl::matches_model`（余额与提交判定） | `RuntimeChecked` | 每次返回经已 `Proved` 的 `check_settle_outcome` 校验（含 `Commit` 与 `Reject` 分支），调用不可绕过 | 至少 `RuntimeChecked` ✅ |
-| `law::must_commit_when_valid`（不错误拒绝） | `Proved` | 通过 `check_settle_outcome` 的 `Reject` 分支可靠性定理覆盖 | 至少 `BoundedVerified` ✅ |
-| `impl::rollback_on_err`（失败回滚） | `Proved` | 所有正常错误返回；依赖包装壳“未验不提交”协议 | 必须 `Proved` ✅ |
-| `runtime::terminates_within_budget`（资源内返回） | `Unknown` | 尚无终止性与栈/堆资源上界证明（已通过 `corpus` 实跑冒烟） | 显式标注（警示） ⚠️ |
-
----
-
-## 5. 核心问题三：三大生命周期闭环与引擎协同
-
-Vouch 不再只关注“写完代码后去证明它”，而是把正确性引擎嵌入软件生命周期的 **3 个完整闭环**：
-
-### 5.1 闭环 A：无实现阶段的 Spec 探索（第一次评审）
-
-在 AI 写出第一行 `src/` 之前，Spec Explorer 直接在 SIR 上驱动两类确定性查询：
-
-1. **单规约歧义探针（`vouch probe`）**：
-   - **歧义检测**（针对默认 `@deterministic` 接口）：
-     $$P(x) \land R(x, y_1) \land R(x, y_2) \land \mathrm{obs}(y_1) \neq \mathrm{obs}(y_2)$$
-     若找到解，立即并排展示 `(x, obs(y₁), obs(y₂))`（例如对漏写成功条件的 `apply_transfer`，直接甩出 `A=1, B=0, A→B 1` 同时允许 `Ok((0,1))` 与 `Err((1,0))`），请人类决定是否收紧契约或显式标记 `@nondet`。
-   - **可行性检测（防空真/矛盾契约）**：
-     - 检查前置条件是否自相矛盾（`SAT(P(x))`）；
-     - 检查是否存在合法输入没有任何允许输出（`SAT(P(x) ∧ ∀y. ¬R(x, y))`），避免把矛盾契约误判成“唯一解”。
-2. **多候选规则区分（`vouch clarify` = AI 起草候选模型 + `vouch diff --semantic`）**：
-   - 面对模糊需求，AI 起草多个候选模型（如 `in_order`、`reorderable`、`final_netting`），调用确定性的 `vouch diff --semantic` 找出最小区分输入（即 `DEC-001` 与 `DEC-002`）。
-   - 业务负责人批准后，裁决写入 `specs/decisions/DEC-*.vch`，参考模型自动跑完裁决重放与独立 `laws` 检验，首次评审闭环完成。
-
-### 5.2 闭环 B：实现验证与“矛 ↔ 盾”双向联动（第二次评审）
-
-```mermaid
-sequenceDiagram
-    participant Dev as 开发者 / AI Agent
-    participant Orch as 编排器 (Orchestrator)
-    participant Fal as 引擎1: Falsifier (矛)
-    participant Prv as 引擎3a: Prover Producer
-    participant Krn as 引擎3b: Minimal Kernel (盾)
-
-    Dev->>Orch: 接入 / 修改 src/*.vch
-
-    Note over Orch,Fal: 联动 1：矛喂盾（Falsify-First Gate）
-    Orch->>Fal: 重放 DEC-* + corpus/ + 对拍 Model vs Impl（Fuzz/有界枚举+Shrinking）
-    alt 抓到行为偏差
-        Fal-->>Dev: 标记 Falsified，返回最小复现输入（如 DEC-002）并固化至 corpus/
-    else 未发现偏差
-        Orch->>Prv: 仅对要求 Proved 的性质下发 Obligation 列表
-        alt 证明成功
-            Prv->>Krn: 提交 Proof Certificate（Alethe / Core Term）
-            Krn-->>Orch: 独立小核验收通过 -> 该性质记为 Proved
-        else 局部子目标 G 卡住或超时
-            Note over Orch,Fal: 联动 2：盾喂矛（Goal-Directed Counterexample）
-            Prv-->>Orch: 返回局部切片 G = (free_vars, known, goal)
-            Orch->>Fal: 定向求解 SAT(known ∧ ¬goal) + Model Minimizer
-            Fal-->>Orch: 返回最小局部反例（或记录有界内无反例）
-            Orch-->>Dev: 诚实分流诊断（绝不过度断言）
-        end
-    end
-```
-
-#### “盾喂矛”局部反例的诚实分流规则（修正 v1 过度断言）
-
-当静态证明卡在局部子目标 `G = (free_vars, known, goal)`（例如循环不变量保持性）时，Falsifier 绕过函数入口直接对 `known ∧ ¬goal` 做有界求解 + 字典序 Model Minimizer（先缩减集合长度，再缩减数值绝对值之和），然后按严格语义分流：
-
-| 分流情形 | 判定条件 | 诚实诊断结论与去向 |
-|---|---|---|
-| **① 入口可复现偏差** | 最小局部反例可从函数入口重放，并真实破坏顶层 `ensures` / `model` | 🔴 **`Falsified`（真实实现或契约缺陷）**：交给实现修复，并写入 `verify/corpus/` |
-| **② 局部反例，入口未复现** | 满足局部 `known ∧ ¬goal`，但经入口搜索在预算内未复现（或已被证明入口不可达） | 🟡 **不变量/子契约可能过弱（`ReachabilityUnknown` 或 `Unreachable`）**：展示逃逸的最小局部状态（例如 `i = -1`），提示补强不变量或子函数 `ensures`，**明确标出可达性是否已证实** |
-| **③ 有界内无局部反例** | 在给定有界域内 `known ∧ ¬goal` 无解 | 🔵 **`BoundedVerified(bound)`（注意：不等同于“命题为真”！）**：诚实报告已排除的搜索边界，建议补充归纳引理、放宽证明预算或交由 AI Proof Agent 填写 `.vpf` |
-
-### 5.3 闭环 C：需求变更的行为级 Diff 审查（`vouch diff --semantic v1 v2`）
-
-当业务需求变更（例如新增规则“不得使用本批次入账资金”，即任一账户总出账不得超过期初余额，形成 `settlement@v2`）：
-1. **三类可观察行为搜索**：引擎自动并行搜索三类差异输入：
-   - `Commit → Reject`（原本成功、现在被拒绝）
-   - `Reject → Commit`（原本拒绝、现在被放行）
-   - `Commit → Commit'`（两版均成功、但可观察状态不同）
-2. **历史人类裁决影响分析**：自动在 `v2` 上重放全部 `specs/decisions/DEC-*.vch`，直接报告 **“本次变更翻转了 `DEC-001` 与 `DEC-002`”**，强制要求业务负责人确认并产生带版本链的新裁决（保留旧版本历史记录，不静默覆盖）。
-3. **增量联动回归**：裁决批准后，编排器沿 SIR 依赖图精确标记所有受影响的实现、Witness Checker、Fallback 与静态证明为待重验状态。
-
----
-
-## 6. MVP 落地路线（垂直打穿优先）与安全红线
-
-### 6.1 调整后的 4 里程碑路线：先让 Spec Explorer 惊艳亮相
-
-吸取 Review §5 的关键建议，**不再先花 6 周写底层编译器和重型证明器**，而是第 1–2 周就垂直打通能给业务方直接演示 `DEC-002` 的完整 Spec-First 闭环，再逐层叠加工程能力：
-
-| 里程碑 | 周期 | 核心交付物 | 硬核验收标准 |
-|---|---|---|---|
-| **M0：Spec Explorer 垂直打穿** | Week 1–2 | 极简 `.vch` 纯函数子集解析 → `SirModule` → 有限域有界枚举 & SMT 求解后端 → `vouch probe` + `vouch diff --semantic` + `decisions/` 重放 + 按性质 Trust Ledger | **端到端演示清结算 5 步**：① 无 `src/` 报出 `A→B 1` 双解歧义；② 用 `DEC-001`/`DEC-002` 区分 3 种规则；③ 审 `settle_spec` 与 `Laws` 输出分性质账本；④ 故意接错的逐笔实现被 `DEC-002` 秒抓，换净额实现通过；⑤ `v1`→`v2` 语义 Diff 标出翻转裁决 |
-| **M1：工程实现层 + MVS + 宿主转译** | Week 3–4 | MVS `inout` 别名检查与 SSA 降级、覆盖引导 Fuzz + 结构化 Shrinking、`verify/corpus/`、SIR 转译安全 Rust / WASM crate | 能将 `clearing-core` 编译为可被外部 Rust/WASM 项目直接调用的库，并完整校验 `inout` 成功状态与失败回滚 |
-| **M2：护甲（Witness）+ 盾（小核证明）** | Week 5–6 | `@verify(witness)` 全分支零信任包装壳（未验不提交 + Fallback）；SIR `Obligations` 导出 → cvc5 生成 Alethe Proof → Carcara / `<3k` 行独立小核无缓存重验 | `check_settle_outcome` 的 `Commit` 与 `Reject` 全分支可靠性获得 `Proved`，复杂 `settle_batch` 获得 `RuntimeChecked` 且可演示注入 Bug 自动切入 Fallback |
-| **M3：深度协同与 Agent 工作流** | Week 7–8 | “盾喂矛”局部反例定向求解与 Model Minimizer、按性质发布门禁（`vouch.toml`）、上层 `vouch clarify` Agent Skill 与审计报告 | 故意删掉循环不变量中的 `i >= 0` 时，能在 1 秒内自动给出最小局部逃逸状态并精准归类 |
-
-### 6.2 必须写进架构铁律的 5 条安全红线（吸收 Rattle 红队教训）
-
-> [!CAUTION]
-> 1. **Cache 绝不进入 TCB**：日常开发可用增量缓存与 `vouch.certs.lock` 加速，但 `vouch audit --no-cache` 必须抛弃一切缓存，从原始 `.vch` + `.vpf` 经由独立小核全量重验。
-> 2. **强制脱糖命题打印（Anti-Elaborator-Bug）**：小核验完后必须提供 `vouch audit --show <property>`，以无糖标准形式打印核心命题，防止前端优先级/名称解析/宏把你想证的定理 $P$ 悄悄偷换成 $Q$。
-> 3. **Checker 强制开启整数溢出检查**：SIR 解释器、枚举器与独立小核的构建配置永久锁死 `overflow-checks = true`，彻底杜绝 Lean 与 AnTT 都中招的“32 位计数器溢出证出 `⊥`”。
-> 4. **资源与终止性绝不假装已证**：凡未做终止性与栈/堆资源界证明的函数，Trust Ledger 必须显式标为 `Unknown`，并结合 `decisions/` 与 `corpus/` 实跑确认核心路径能正常返回，杜绝“爆栈即空真”。
-> 5. **Trust Ledger 严禁静默降级或掩盖假设**：任何外部 FFI 契约、公理白名单、有界搜索上限、求解超时或 Witness 校验跳过，必须逐条挂在受影响的业务性质下并在 CI 门禁中显式暴露。
+示例随对应能力纳入前端与解释器测试。首轮只验收纯函数子集，后续再接生产接口、证明重建和多解校验。变异测试自动化列为探索项，手工注入上述变异即可检验首轮设计。
