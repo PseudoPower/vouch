@@ -1,0 +1,94 @@
+pub enum Status {
+    Committed,
+    Rejected,
+}
+
+/// In-place O(M log N) net-settlement production candidate with local `saved` rollback.
+/// Touches only the accounts referenced in `txs` without cloning the entire ledger.
+pub total fn settle_batch(inout ledger: Ledger, txs: List<Transfer>) -> Status
+    implements settle(old(ledger), txs) via |status| {
+        Status::Committed => Commit(ledger),
+        Status::Rejected => Reject,
+    }
+{
+    let mut saved = Ledger {};
+    for t in txs {
+        if t.amount <= 0 || t.from == t.to {
+            for (id, orig) in saved {
+                ledger.set(id, orig);
+            }
+            return Status::Rejected;
+        }
+        match (ledger.get(t.from), ledger.get(t.to)) {
+            (Some(from_bal), Some(to_bal)) => {
+                if !saved.contains(t.from) {
+                    saved.set(t.from, from_bal);
+                }
+                if !saved.contains(t.to) {
+                    saved.set(t.to, to_bal);
+                }
+                ledger.set(t.from, from_bal - t.amount);
+                ledger.set(t.to, to_bal + t.amount);
+            }
+            _ => {
+                for (id, orig) in saved {
+                    ledger.set(id, orig);
+                }
+                return Status::Rejected;
+            }
+        }
+    }
+    for (id, _) in saved {
+        match ledger.get(id) {
+            Some(final_bal) if final_bal < 0 => {
+                for (rid, orig) in saved {
+                    ledger.set(rid, orig);
+                }
+                return Status::Rejected;
+            }
+            _ => {}
+        }
+    }
+    Status::Committed
+}
+
+/// Defective in-place candidate that forgets to restore `saved` before returning `Rejected`.
+/// Even with no explicit `ledger == old(ledger)` guard in `via`, Vouch automatically
+/// enforces frame preservation on `Rejected` and catches the dirty ledger on DEC-003.
+pub total fn settle_batch_no_rollback(inout ledger: Ledger, txs: List<Transfer>) -> Status
+    implements settle(old(ledger), txs) via |status| {
+        Status::Committed => Commit(ledger),
+        Status::Rejected => Reject,
+    }
+{
+    let mut saved = Ledger {};
+    for t in txs {
+        if t.amount <= 0 || t.from == t.to {
+            return Status::Rejected;
+        }
+        match (ledger.get(t.from), ledger.get(t.to)) {
+            (Some(from_bal), Some(to_bal)) => {
+                if !saved.contains(t.from) {
+                    saved.set(t.from, from_bal);
+                }
+                if !saved.contains(t.to) {
+                    saved.set(t.to, to_bal);
+                }
+                ledger.set(t.from, from_bal - t.amount);
+                ledger.set(t.to, to_bal + t.amount);
+            }
+            _ => {
+                return Status::Rejected;
+            }
+        }
+    }
+    for (id, _) in saved {
+        match ledger.get(id) {
+            Some(final_bal) if final_bal < 0 => {
+                return Status::Rejected;
+            }
+            _ => {}
+        }
+    }
+    Status::Committed
+}

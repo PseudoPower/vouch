@@ -6,7 +6,9 @@ use num_traits::{Signed, ToPrimitive, Zero};
 use serde::ser::{SerializeMap, SerializeSeq, Serializer};
 use serde::{Deserialize, Serialize};
 
-use vouch_front::ast::{BinOp, Determinism, EnumId, QuantifierKind, StructId, UnaryOp, ValType};
+use vouch_front::ast::{
+    BinOp, Determinism, EnumId, ParamMode, QuantifierKind, StructId, UnaryOp, ValType,
+};
 use vouch_front::sema::{
     CallTarget, ContractId, FnId, FnRole, LocalId, TypedContainerOp, TypedExprKind, TypedPattern,
     TypedStmt,
@@ -14,7 +16,7 @@ use vouch_front::sema::{
 use vouch_front::span::Span;
 use vouch_sir::{
     DecisionCase, NormalizedLawKind, SirContract, SirExpr, SirFunction, SirLaw, SirModule,
-    SlotPattern,
+    SirViaClause, SlotPattern,
 };
 
 /// Canonical runtime value of the independent SIR interpreter (`vouch-explore`).
@@ -558,6 +560,12 @@ pub enum SirEvalError {
         contract: String,
         span: Span,
     },
+    AdapterOkViolated {
+        condition: String,
+        raw_return: Box<SirValue>,
+        inout_after: BTreeMap<String, SirValue>,
+        span: Span,
+    },
     BudgetExhausted {
         limit: u64,
         span: Span,
@@ -577,6 +585,16 @@ impl fmt::Display for SirEvalError {
             SirEvalError::AbstractContractExecuted { contract, .. } => {
                 write!(f, "cannot directly execute abstract contract '{contract}'")
             }
+            SirEvalError::AdapterOkViolated {
+                condition,
+                raw_return,
+                ..
+            } => {
+                write!(
+                    f,
+                    "via adapter condition violated ({condition}); raw_return={raw_return}"
+                )
+            }
             SirEvalError::BudgetExhausted { limit, .. } => {
                 write!(f, "SIR evaluation step budget ({limit}) exhausted")
             }
@@ -587,11 +605,115 @@ impl fmt::Display for SirEvalError {
     }
 }
 
+/// Result of statefully evaluating a `SirFunction`, capturing both its raw return value
+/// and the post-call values of every `ParamMode::InOut` parameter.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StatefulEvalResult {
+    pub return_value: SirValue,
+    /// Final values of `ParamMode::InOut` parameters keyed by param name (deterministic order for JSON).
+    pub inout_after: BTreeMap<String, SirValue>,
+    /// Final values of `ParamMode::InOut` parameters keyed by `LocalId` (for internal `via` evaluation).
+    #[serde(skip)]
+    pub inout_after_by_id: BTreeMap<LocalId, SirValue>,
+    pub steps_used: u64,
+}
+
+/// Result of evaluating a candidate through its optional `implements ... via` observation bridge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ViaEvalOutcome {
+    pub adapter_ok: bool,
+    pub failed_condition: Option<String>,
+    pub projected: Option<SirValue>,
+    pub raw_return: SirValue,
+    pub inout_after: BTreeMap<String, SirValue>,
+}
+
 #[derive(Debug, Clone)]
 enum Control {
     Val(SirValue),
     Void,
     Return(SirValue),
+}
+
+/// Evaluate a `SirFunction` on closed arguments, returning its raw return value and the final
+/// values of all `ParamMode::InOut` parameters.
+pub fn evaluate_function_stateful(
+    module: &SirModule,
+    fn_id: FnId,
+    args: &[SirValue],
+    max_steps: u64,
+) -> Result<StatefulEvalResult, SirEvalError> {
+    let mut fuel = max_steps;
+    let res = evaluate_function_stateful_with_fuel(module, fn_id, args, &mut fuel, max_steps)?;
+    Ok(StatefulEvalResult {
+        steps_used: max_steps - fuel,
+        ..res
+    })
+}
+
+fn evaluate_function_stateful_with_fuel(
+    module: &SirModule,
+    fn_id: FnId,
+    args: &[SirValue],
+    fuel: &mut u64,
+    limit: u64,
+) -> Result<StatefulEvalResult, SirEvalError> {
+    let func = module
+        .function(fn_id)
+        .ok_or_else(|| SirEvalError::InternalError {
+            message: format!("unknown FnId({})", fn_id.0),
+            span: Span::new(vouch_front::span::FileId(0), 0, 0),
+        })?;
+    if args.len() != func.params.len() {
+        return Err(SirEvalError::InternalError {
+            message: format!(
+                "function '{}' expects {} arguments, got {}",
+                func.name,
+                func.params.len(),
+                args.len()
+            ),
+            span: func.span,
+        });
+    }
+    let start_fuel = *fuel;
+    let mut env = BTreeMap::new();
+    for (p, v) in func.params.iter().zip(args) {
+        env.insert(p.id, v.clone());
+    }
+    let res = eval_expr_imp(module, &func.body, &mut env, fuel, limit, None)?;
+    let return_value = match res {
+        Control::Val(v) | Control::Return(v) => v,
+        Control::Void => {
+            return Err(SirEvalError::InternalError {
+                message: format!("function '{}' completed without value", func.name),
+                span: func.span,
+            });
+        }
+    };
+    let mut inout_after = BTreeMap::new();
+    let mut inout_after_by_id = BTreeMap::new();
+    for p in &func.params {
+        if p.mode == ParamMode::InOut {
+            let final_val = env
+                .get(&p.id)
+                .cloned()
+                .ok_or_else(|| SirEvalError::InternalError {
+                    message: format!(
+                        "missing final value for inout parameter '{}' of '{}'",
+                        p.name, func.name
+                    ),
+                    span: p.span,
+                })?;
+            inout_after.insert(p.name.clone(), final_val.clone());
+            inout_after_by_id.insert(p.id, final_val);
+        }
+    }
+    Ok(StatefulEvalResult {
+        return_value,
+        inout_after,
+        inout_after_by_id,
+        steps_used: start_fuel - *fuel,
+    })
 }
 
 /// Evaluate a `SirFunction` on closed arguments using the independent imperative SIR interpreter.
@@ -601,28 +723,239 @@ pub fn evaluate_function(
     args: &[SirValue],
     fuel_limit: u64,
 ) -> Result<(SirValue, u64), SirEvalError> {
-    let func = module
-        .function(fn_id)
-        .ok_or_else(|| SirEvalError::InternalError {
-            message: format!("unknown FnId({})", fn_id.0),
-            span: Span::new(vouch_front::span::FileId(0), 0, 0),
-        })?;
-    let mut env = BTreeMap::new();
-    for (p, v) in func.params.iter().zip(args) {
-        env.insert(p.id, v.clone());
-    }
-    let mut fuel = fuel_limit;
-    let res = eval_expr_imp(module, &func.body, &mut env, &mut fuel, fuel_limit, None)?;
-    let val = match res {
-        Control::Val(v) | Control::Return(v) => v,
-        Control::Void => {
-            return Err(SirEvalError::InternalError {
-                message: format!("function '{}' completed without value", func.name),
-                span: func.span,
-            });
-        }
+    let res = evaluate_function_stateful(module, fn_id, args, fuel_limit)?;
+    Ok((res.return_value, res.steps_used))
+}
+
+/// Evaluate a candidate function on arguments in **contract parameter order**, applying its
+/// `implements ... via` observation bridge and `AdapterOk` checks (auto frame preservation +
+/// explicit `via` guard) if present.
+pub fn evaluate_candidate_via(
+    module: &SirModule,
+    target_fn: &SirFunction,
+    contract_args: &[SirValue],
+    max_steps: u64,
+) -> Result<ViaEvalOutcome, SirEvalError> {
+    let mut fuel = max_steps;
+    evaluate_candidate_via_with_fuel(module, target_fn, contract_args, &mut fuel, max_steps)
+}
+
+fn evaluate_candidate_via_with_fuel(
+    module: &SirModule,
+    target_fn: &SirFunction,
+    contract_args: &[SirValue],
+    fuel: &mut u64,
+    limit: u64,
+) -> Result<ViaEvalOutcome, SirEvalError> {
+    let Some(via) = &target_fn.via else {
+        let res =
+            evaluate_function_stateful_with_fuel(module, target_fn.id, contract_args, fuel, limit)?;
+        return Ok(ViaEvalOutcome {
+            adapter_ok: true,
+            failed_condition: None,
+            projected: Some(res.return_value.clone()),
+            raw_return: res.return_value,
+            inout_after: res.inout_after,
+        });
     };
-    Ok((val, fuel_limit - fuel))
+
+    evaluate_via_clause_with_fuel(module, target_fn, via, contract_args, fuel, limit)
+}
+
+fn evaluate_via_clause_with_fuel(
+    module: &SirModule,
+    target_fn: &SirFunction,
+    via: &SirViaClause,
+    contract_args: &[SirValue],
+    fuel: &mut u64,
+    limit: u64,
+) -> Result<ViaEvalOutcome, SirEvalError> {
+    if contract_args.len() != via.contract_param_map.len()
+        || target_fn.params.len() != via.contract_param_map.len()
+    {
+        return Err(SirEvalError::InternalError {
+            message: format!(
+                "via clause arity mismatch for '{}': got {} contract arg(s), expected {}",
+                target_fn.name,
+                contract_args.len(),
+                via.contract_param_map.len()
+            ),
+            span: via.span,
+        });
+    }
+
+    // Reorder contract-order arguments into candidate parameter order via `contract_param_map`.
+    let mut cand_slots: Vec<Option<SirValue>> = vec![None; target_fn.params.len()];
+    for (c_idx, &p_idx) in via.contract_param_map.iter().enumerate() {
+        let slot = cand_slots
+            .get_mut(p_idx)
+            .ok_or_else(|| SirEvalError::InternalError {
+                message: format!(
+                    "via contract_param_map index {p_idx} out of bounds for '{}'",
+                    target_fn.name
+                ),
+                span: via.span,
+            })?;
+        *slot = Some(contract_args[c_idx].clone());
+    }
+    let cand_args: Vec<SirValue> = cand_slots
+        .into_iter()
+        .enumerate()
+        .map(|(i, opt)| {
+            opt.ok_or_else(|| SirEvalError::InternalError {
+                message: format!(
+                    "candidate parameter index {i} missing in via mapping for '{}'",
+                    target_fn.name
+                ),
+                span: via.span,
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let stateful =
+        evaluate_function_stateful_with_fuel(module, target_fn.id, &cand_args, fuel, limit)?;
+    let raw_return = stateful.return_value;
+    let inout_after = stateful.inout_after;
+
+    // Build `via` evaluation environment: return binder, post-call params, and `old(param)` entry snapshots.
+    let mut via_locals = BTreeMap::new();
+    via_locals.insert(via.ret_binder_id, raw_return.clone());
+
+    let mut entry_by_id: BTreeMap<LocalId, SirValue> = BTreeMap::new();
+    let mut param_name_by_id: BTreeMap<LocalId, &str> = BTreeMap::new();
+    for (i, p) in target_fn.params.iter().enumerate() {
+        param_name_by_id.insert(p.id, p.name.as_str());
+        entry_by_id.insert(p.id, cand_args[i].clone());
+        match p.mode {
+            ParamMode::In => {
+                via_locals.insert(p.id, cand_args[i].clone());
+            }
+            ParamMode::InOut => {
+                let post_val = stateful
+                    .inout_after_by_id
+                    .get(&p.id)
+                    .cloned()
+                    .ok_or_else(|| SirEvalError::InternalError {
+                        message: format!(
+                            "missing post-call value for inout param '{}' in via clause",
+                            p.name
+                        ),
+                        span: via.span,
+                    })?;
+                via_locals.insert(p.id, post_val);
+            }
+        }
+    }
+
+    let mut old_id_by_param_id: BTreeMap<LocalId, LocalId> = BTreeMap::new();
+    for &(p_id, old_id) in &via.old_param_locals {
+        let entry_val =
+            entry_by_id
+                .get(&p_id)
+                .cloned()
+                .ok_or_else(|| SirEvalError::InternalError {
+                    message: format!("unknown inout LocalId({}) in via.old_param_locals", p_id.0),
+                    span: via.span,
+                })?;
+        via_locals.insert(old_id, entry_val);
+        old_id_by_param_id.insert(p_id, old_id);
+    }
+
+    // Match `raw_return` against the mutually exclusive `via` arms.
+    for arm in &via.arms {
+        let mut pat_bound = BTreeMap::new();
+        if !match_sir_pattern(&arm.pattern, &raw_return, &mut pat_bound) {
+            continue;
+        }
+
+        let mut arm_locals = via_locals.clone();
+        arm_locals.extend(pat_bound);
+
+        // 1. FIRST enforce compiler-generated automatic frame preservation for all omitted `inout` params.
+        for s_id in &arm.auto_preserve_inouts {
+            let post_val = via_locals
+                .get(s_id)
+                .ok_or_else(|| SirEvalError::InternalError {
+                    message: format!(
+                        "missing post-call value for auto-preserved LocalId({})",
+                        s_id.0
+                    ),
+                    span: arm.span,
+                })?;
+            let old_id =
+                old_id_by_param_id
+                    .get(s_id)
+                    .ok_or_else(|| SirEvalError::InternalError {
+                        message: format!("missing old(...) local for LocalId({})", s_id.0),
+                        span: arm.span,
+                    })?;
+            let old_val = via_locals
+                .get(old_id)
+                .ok_or_else(|| SirEvalError::InternalError {
+                    message: format!("missing entry value for old LocalId({})", old_id.0),
+                    span: arm.span,
+                })?;
+            if post_val != old_val {
+                let pname = param_name_by_id.get(s_id).copied().unwrap_or("state");
+                return Ok(ViaEvalOutcome {
+                    adapter_ok: false,
+                    failed_condition: Some(format!("auto frame preserve: {pname} == old({pname})")),
+                    projected: None,
+                    raw_return,
+                    inout_after,
+                });
+            }
+        }
+
+        // 2. SECOND check optional explicit user `via` guard.
+        if let Some(guard) = &arm.guard {
+            match eval_expr_imp(module, guard, &mut arm_locals, fuel, limit, None)? {
+                Control::Val(SirValue::Bool(true)) => {}
+                Control::Val(SirValue::Bool(false)) => {
+                    return Ok(ViaEvalOutcome {
+                        adapter_ok: false,
+                        failed_condition: Some("via guard violated".to_string()),
+                        projected: None,
+                        raw_return,
+                        inout_after,
+                    });
+                }
+                _ => {
+                    return Err(SirEvalError::InternalError {
+                        message: "via arm guard did not evaluate to a boolean".to_string(),
+                        span: guard.span,
+                    });
+                }
+            }
+        }
+
+        // 3. ONLY when both auto-preserve and guard pass, project the observable contract value.
+        let obs_val = match eval_expr_imp(module, &arm.body, &mut arm_locals, fuel, limit, None)? {
+            Control::Val(v) | Control::Return(v) => v,
+            Control::Void => {
+                return Err(SirEvalError::InternalError {
+                    message: "via arm body completed without value".to_string(),
+                    span: arm.body.span,
+                });
+            }
+        };
+
+        return Ok(ViaEvalOutcome {
+            adapter_ok: true,
+            failed_condition: None,
+            projected: Some(obs_val),
+            raw_return,
+            inout_after,
+        });
+    }
+
+    Err(SirEvalError::InternalError {
+        message: format!(
+            "non-exhaustive via clause at runtime for '{}' on return value {raw_return}",
+            target_fn.name
+        ),
+        span: via.span,
+    })
 }
 
 pub fn evaluate_expr_with_locals(
@@ -955,6 +1288,56 @@ fn eval_expr_imp(
                     }
                     SirValue::Int(a % b)
                 }
+                (BinOp::Add, SirValue::U64(a), SirValue::U64(b)) => {
+                    let Some(v) = a.checked_add(b) else {
+                        return Err(SirEvalError::DomainError {
+                            op: "u64_add",
+                            message: "u64 addition overflow".to_string(),
+                            span: expr.span,
+                        });
+                    };
+                    SirValue::U64(v)
+                }
+                (BinOp::Sub, SirValue::U64(a), SirValue::U64(b)) => {
+                    let Some(v) = a.checked_sub(b) else {
+                        return Err(SirEvalError::DomainError {
+                            op: "u64_sub",
+                            message: "u64 subtraction underflow".to_string(),
+                            span: expr.span,
+                        });
+                    };
+                    SirValue::U64(v)
+                }
+                (BinOp::Mul, SirValue::U64(a), SirValue::U64(b)) => {
+                    let Some(v) = a.checked_mul(b) else {
+                        return Err(SirEvalError::DomainError {
+                            op: "u64_mul",
+                            message: "u64 multiplication overflow".to_string(),
+                            span: expr.span,
+                        });
+                    };
+                    SirValue::U64(v)
+                }
+                (BinOp::Div, SirValue::U64(a), SirValue::U64(b)) => {
+                    let Some(v) = a.checked_div(b) else {
+                        return Err(SirEvalError::DomainError {
+                            op: "u64_div",
+                            message: "u64 division by zero".to_string(),
+                            span: rhs.span,
+                        });
+                    };
+                    SirValue::U64(v)
+                }
+                (BinOp::Mod, SirValue::U64(a), SirValue::U64(b)) => {
+                    let Some(v) = a.checked_rem(b) else {
+                        return Err(SirEvalError::DomainError {
+                            op: "u64_rem",
+                            message: "u64 modulo by zero".to_string(),
+                            span: rhs.span,
+                        });
+                    };
+                    SirValue::U64(v)
+                }
                 (BinOp::Concat, SirValue::List(mut a), SirValue::List(b)) => {
                     a.extend(b);
                     SirValue::List(a)
@@ -1029,8 +1412,14 @@ fn eval_expr_imp(
                             contract_override.as_deref_mut(),
                         )? {
                             Control::Val(SirValue::Bool(true)) => {}
-                            Control::Val(SirValue::Bool(false)) => continue,
-                            ret @ Control::Return(_) => return Ok(ret),
+                            Control::Val(SirValue::Bool(false)) => {
+                                propagate_outer_mutations(env, &outer_snapshot, &arm_env, &bound);
+                                continue;
+                            }
+                            ret @ Control::Return(_) => {
+                                propagate_outer_mutations(env, &outer_snapshot, &arm_env, &bound);
+                                return Ok(ret);
+                            }
                             _ => unreachable!(),
                         }
                     }
@@ -1042,14 +1431,7 @@ fn eval_expr_imp(
                         limit,
                         contract_override,
                     )?;
-                    // Propagate mutations to outer locals (excluding arm-bound pattern vars)!
-                    for k in outer_snapshot.keys() {
-                        if !bound.contains_key(k)
-                            && let Some(updated) = arm_env.get(k)
-                        {
-                            env.insert(*k, updated.clone());
-                        }
-                    }
+                    propagate_outer_mutations(env, &outer_snapshot, &arm_env, &bound);
                     return Ok(res);
                 }
             }
@@ -1068,7 +1450,7 @@ fn eval_expr_imp(
             for a in args {
                 match eval_expr_imp(
                     module,
-                    a,
+                    &a.expr,
                     env,
                     fuel,
                     limit,
@@ -1080,10 +1462,46 @@ fn eval_expr_imp(
                 }
             }
 
-            let resolved_fid = match target {
-                CallTarget::Function(fid) => *fid,
+            match target {
+                CallTarget::Function(fid) => {
+                    let callee = module.function(*fid).unwrap();
+                    let mut callee_env = BTreeMap::new();
+                    for (p, v) in callee.params.iter().zip(arg_vals) {
+                        callee_env.insert(p.id, v);
+                    }
+                    let res =
+                        eval_expr_imp(module, &callee.body, &mut callee_env, fuel, limit, None)?;
+                    // Propagate mutated `ParamMode::InOut` values back into caller locals immediately.
+                    for (param, arg) in callee.params.iter().zip(args) {
+                        if param.mode == ParamMode::InOut {
+                            let TypedExprKind::Local { id: caller_id, .. } = arg.expr.kind else {
+                                return Err(SirEvalError::InternalError {
+                                    message: format!(
+                                        "inout argument for parameter '{}' of '{}' must be a local variable",
+                                        param.name, callee.name
+                                    ),
+                                    span: arg.span,
+                                });
+                            };
+                            let updated = callee_env.get(&param.id).cloned().ok_or_else(|| {
+                                SirEvalError::InternalError {
+                                    message: format!(
+                                        "missing final value for inout parameter '{}' of '{}'",
+                                        param.name, callee.name
+                                    ),
+                                    span: param.span,
+                                }
+                            })?;
+                            env.insert(caller_id, updated);
+                        }
+                    }
+                    match res {
+                        Control::Val(v) | Control::Return(v) => Ok(Control::Val(v)),
+                        Control::Void => unreachable!(),
+                    }
+                }
                 CallTarget::Contract(cid) => {
-                    if let Some((ov_cid, ov_fid, counter)) = contract_override {
+                    let ov_fid = if let Some((ov_cid, ov_fid, counter)) = contract_override {
                         if ov_cid == *cid {
                             *counter += 1;
                             ov_fid
@@ -1098,24 +1516,57 @@ fn eval_expr_imp(
                             contract: callee_name.clone(),
                             span: expr.span,
                         });
+                    };
+
+                    let callee = module.function(ov_fid).unwrap();
+                    if let Some(via) = &callee.via {
+                        let via_out = evaluate_via_clause_with_fuel(
+                            module, callee, via, &arg_vals, fuel, limit,
+                        )?;
+                        if !via_out.adapter_ok {
+                            return Err(SirEvalError::AdapterOkViolated {
+                                condition: via_out.failed_condition.unwrap_or_else(|| {
+                                    "via adapter condition violated".to_string()
+                                }),
+                                raw_return: Box::new(via_out.raw_return),
+                                inout_after: via_out.inout_after,
+                                span: via.span,
+                            });
+                        }
+                        let projected =
+                            via_out
+                                .projected
+                                .ok_or_else(|| SirEvalError::InternalError {
+                                    message: format!(
+                                        "via evaluation succeeded without projected value for '{}'",
+                                        callee.name
+                                    ),
+                                    span: via.span,
+                                })?;
+                        Ok(Control::Val(projected))
+                    } else {
+                        let mut callee_env = BTreeMap::new();
+                        for (p, v) in callee.params.iter().zip(arg_vals) {
+                            callee_env.insert(p.id, v);
+                        }
+                        let res = eval_expr_imp(
+                            module,
+                            &callee.body,
+                            &mut callee_env,
+                            fuel,
+                            limit,
+                            None,
+                        )?;
+                        match res {
+                            Control::Val(v) | Control::Return(v) => Ok(Control::Val(v)),
+                            Control::Void => unreachable!(),
+                        }
                     }
                 }
-            };
-
-            let callee = module.function(resolved_fid).unwrap();
-            let mut callee_env = BTreeMap::new();
-            for (p, v) in callee.params.iter().zip(arg_vals) {
-                callee_env.insert(p.id, v);
-            }
-            let res = eval_expr_imp(module, &callee.body, &mut callee_env, fuel, limit, None)?;
-            match res {
-                Control::Val(v) | Control::Return(v) => Ok(Control::Val(v)),
-                Control::Void => unreachable!(),
             }
         }
         TypedExprKind::ContainerOp(cop) => {
             eval_container_op_imp(module, cop, env, fuel, limit, contract_override)
-                .map(Control::Val)
         }
         TypedExprKind::Quantifier {
             kind,
@@ -1300,6 +1751,21 @@ fn eval_stmts_imp(
     Ok(None)
 }
 
+fn propagate_outer_mutations(
+    env: &mut BTreeMap<LocalId, SirValue>,
+    outer_snapshot: &BTreeMap<LocalId, SirValue>,
+    inner_env: &BTreeMap<LocalId, SirValue>,
+    excluded: &BTreeMap<LocalId, SirValue>,
+) {
+    for k in outer_snapshot.keys() {
+        if !excluded.contains_key(k)
+            && let Some(updated) = inner_env.get(k)
+        {
+            env.insert(*k, updated.clone());
+        }
+    }
+}
+
 fn restore_block_scope(
     env: &mut BTreeMap<LocalId, SirValue>,
     outer_snapshot: &BTreeMap<LocalId, SirValue>,
@@ -1321,36 +1787,36 @@ fn eval_container_op_imp(
     fuel: &mut u64,
     limit: u64,
     mut contract_override: Option<(ContractId, FnId, &mut u64)>,
-) -> Result<SirValue, SirEvalError> {
-    let mut eval_val = |e: &SirExpr,
-                        env: &mut BTreeMap<LocalId, SirValue>,
-                        ov: Option<(ContractId, FnId, &mut u64)>|
-     -> Result<SirValue, SirEvalError> {
-        match eval_expr_imp(module, e, env, fuel, limit, ov)? {
-            Control::Val(v) => Ok(v),
-            _ => unreachable!("closures and pure container operands cannot early-return"),
-        }
-    };
+) -> Result<Control, SirEvalError> {
+    macro_rules! eval_val {
+        ($e:expr, $env:expr, $ov:expr) => {
+            match eval_expr_imp(module, $e, $env, fuel, limit, $ov)? {
+                Control::Val(v) => v,
+                ret @ Control::Return(_) => return Ok(ret),
+                Control::Void => unreachable!("container operand cannot be void"),
+            }
+        };
+    }
 
     match cop {
         TypedContainerOp::ListLen(list) => {
-            let SirValue::List(items) = eval_val(list, env, contract_override)? else {
+            let SirValue::List(items) = eval_val!(list, env, contract_override) else {
                 unreachable!()
             };
-            Ok(SirValue::Int(BigInt::from(items.len())))
+            Ok(Control::Val(SirValue::Int(BigInt::from(items.len()))))
         }
         TypedContainerOp::ListIsEmpty(list) => {
-            let SirValue::List(items) = eval_val(list, env, contract_override)? else {
+            let SirValue::List(items) = eval_val!(list, env, contract_override) else {
                 unreachable!()
             };
-            Ok(SirValue::Bool(items.is_empty()))
+            Ok(Control::Val(SirValue::Bool(items.is_empty())))
         }
         TypedContainerOp::ListGet { list, index } => {
-            let SirValue::List(items) = eval_val(list, env, contract_override.as_deref_mut())?
+            let SirValue::List(items) = eval_val!(list, env, contract_override.as_deref_mut())
             else {
                 unreachable!()
             };
-            let SirValue::Int(idx) = eval_val(index, env, contract_override)? else {
+            let SirValue::Int(idx) = eval_val!(index, env, contract_override) else {
                 unreachable!()
             };
             let found = if idx.is_negative() {
@@ -1358,18 +1824,27 @@ fn eval_container_op_imp(
             } else {
                 idx.to_usize().and_then(|i| items.get(i).cloned())
             };
-            Ok(SirValue::Option(found.map(Box::new)))
+            Ok(Control::Val(SirValue::Option(found.map(Box::new))))
         }
         TypedContainerOp::ListContains { list, elem } => {
-            let SirValue::List(items) = eval_val(list, env, contract_override.as_deref_mut())?
+            let SirValue::List(items) = eval_val!(list, env, contract_override.as_deref_mut())
             else {
                 unreachable!()
             };
-            let ev = eval_val(elem, env, contract_override)?;
-            Ok(SirValue::Bool(items.contains(&ev)))
+            let ev = eval_val!(elem, env, contract_override);
+            Ok(Control::Val(SirValue::Bool(items.contains(&ev))))
+        }
+        TypedContainerOp::ListPush { list, elem } => {
+            let SirValue::List(mut items) = eval_val!(list, env, contract_override.as_deref_mut())
+            else {
+                unreachable!()
+            };
+            let ev = eval_val!(elem, env, contract_override);
+            items.push(ev);
+            Ok(Control::Val(SirValue::List(items)))
         }
         TypedContainerOp::ListSumInt(list) => {
-            let SirValue::List(items) = eval_val(list, env, contract_override)? else {
+            let SirValue::List(items) = eval_val!(list, env, contract_override) else {
                 unreachable!()
             };
             let mut sum = BigInt::zero();
@@ -1377,10 +1852,10 @@ fn eval_container_op_imp(
                 let SirValue::Int(n) = it else { unreachable!() };
                 sum += n;
             }
-            Ok(SirValue::Int(sum))
+            Ok(Control::Val(SirValue::Int(sum)))
         }
         TypedContainerOp::ListMap { list, param, body } => {
-            let SirValue::List(items) = eval_val(list, env, contract_override.as_deref_mut())?
+            let SirValue::List(items) = eval_val!(list, env, contract_override.as_deref_mut())
             else {
                 unreachable!()
             };
@@ -1388,12 +1863,12 @@ fn eval_container_op_imp(
             for it in items {
                 let mut cenv = env.clone();
                 cenv.insert(param.id, it);
-                out.push(eval_val(body, &mut cenv, contract_override.as_deref_mut())?);
+                out.push(eval_val!(body, &mut cenv, contract_override.as_deref_mut()));
             }
-            Ok(SirValue::List(out))
+            Ok(Control::Val(SirValue::List(out)))
         }
         TypedContainerOp::ListFilter { list, param, body } => {
-            let SirValue::List(items) = eval_val(list, env, contract_override.as_deref_mut())?
+            let SirValue::List(items) = eval_val!(list, env, contract_override.as_deref_mut())
             else {
                 unreachable!()
             };
@@ -1401,13 +1876,13 @@ fn eval_container_op_imp(
             for it in items {
                 let mut cenv = env.clone();
                 cenv.insert(param.id, it.clone());
-                if eval_val(body, &mut cenv, contract_override.as_deref_mut())?
+                if eval_val!(body, &mut cenv, contract_override.as_deref_mut())
                     == SirValue::Bool(true)
                 {
                     out.push(it);
                 }
             }
-            Ok(SirValue::List(out))
+            Ok(Control::Val(SirValue::List(out)))
         }
         TypedContainerOp::ListFold {
             list,
@@ -1416,62 +1891,77 @@ fn eval_container_op_imp(
             elem_param,
             body,
         } => {
-            let SirValue::List(items) = eval_val(list, env, contract_override.as_deref_mut())?
+            let SirValue::List(items) = eval_val!(list, env, contract_override.as_deref_mut())
             else {
                 unreachable!()
             };
-            let mut acc = eval_val(init, env, contract_override.as_deref_mut())?;
+            let mut acc = eval_val!(init, env, contract_override.as_deref_mut());
             for it in items {
                 let mut cenv = env.clone();
                 cenv.insert(acc_param.id, acc);
                 cenv.insert(elem_param.id, it);
-                acc = eval_val(body, &mut cenv, contract_override.as_deref_mut())?;
+                acc = eval_val!(body, &mut cenv, contract_override.as_deref_mut());
             }
-            Ok(acc)
+            Ok(Control::Val(acc))
         }
         TypedContainerOp::MapLen(map) => {
-            let SirValue::Map(entries) = eval_val(map, env, contract_override)? else {
+            let SirValue::Map(entries) = eval_val!(map, env, contract_override) else {
                 unreachable!()
             };
-            Ok(SirValue::Int(BigInt::from(entries.len())))
+            Ok(Control::Val(SirValue::Int(BigInt::from(entries.len()))))
         }
         TypedContainerOp::MapContains { map, key } => {
-            let SirValue::Map(entries) = eval_val(map, env, contract_override.as_deref_mut())?
+            let SirValue::Map(entries) = eval_val!(map, env, contract_override.as_deref_mut())
             else {
                 unreachable!()
             };
-            let kv = eval_val(key, env, contract_override)?;
-            Ok(SirValue::Bool(entries.contains_key(&kv)))
+            let kv = eval_val!(key, env, contract_override);
+            Ok(Control::Val(SirValue::Bool(entries.contains_key(&kv))))
         }
         TypedContainerOp::MapGet { map, key } => {
-            let SirValue::Map(entries) = eval_val(map, env, contract_override.as_deref_mut())?
+            let SirValue::Map(entries) = eval_val!(map, env, contract_override.as_deref_mut())
             else {
                 unreachable!()
             };
-            let kv = eval_val(key, env, contract_override)?;
-            Ok(SirValue::Option(entries.get(&kv).cloned().map(Box::new)))
+            let kv = eval_val!(key, env, contract_override);
+            Ok(Control::Val(SirValue::Option(
+                entries.get(&kv).cloned().map(Box::new),
+            )))
         }
         TypedContainerOp::MapInsert { map, key, val } => {
-            let SirValue::Map(mut entries) = eval_val(map, env, contract_override.as_deref_mut())?
+            let SirValue::Map(mut entries) = eval_val!(map, env, contract_override.as_deref_mut())
             else {
                 unreachable!()
             };
-            let kv = eval_val(key, env, contract_override.as_deref_mut())?;
-            let vv = eval_val(val, env, contract_override)?;
+            let kv = eval_val!(key, env, contract_override.as_deref_mut());
+            let vv = eval_val!(val, env, contract_override);
             entries.insert(kv, vv);
-            Ok(SirValue::Map(entries))
+            Ok(Control::Val(SirValue::Map(entries)))
+        }
+        TypedContainerOp::MapRemove { map, key } => {
+            let SirValue::Map(mut entries) = eval_val!(map, env, contract_override.as_deref_mut())
+            else {
+                unreachable!()
+            };
+            let kv = eval_val!(key, env, contract_override);
+            entries.remove(&kv);
+            Ok(Control::Val(SirValue::Map(entries)))
         }
         TypedContainerOp::MapKeys(map) => {
-            let SirValue::Map(entries) = eval_val(map, env, contract_override)? else {
+            let SirValue::Map(entries) = eval_val!(map, env, contract_override) else {
                 unreachable!()
             };
-            Ok(SirValue::List(entries.keys().cloned().collect()))
+            Ok(Control::Val(SirValue::List(
+                entries.keys().cloned().collect(),
+            )))
         }
         TypedContainerOp::MapValues(map) => {
-            let SirValue::Map(entries) = eval_val(map, env, contract_override)? else {
+            let SirValue::Map(entries) = eval_val!(map, env, contract_override) else {
                 unreachable!()
             };
-            Ok(SirValue::List(entries.values().cloned().collect()))
+            Ok(Control::Val(SirValue::List(
+                entries.values().cloned().collect(),
+            )))
         }
         TypedContainerOp::MapMapValues {
             map,
@@ -1479,7 +1969,7 @@ fn eval_container_op_imp(
             val_param,
             body,
         } => {
-            let SirValue::Map(entries) = eval_val(map, env, contract_override.as_deref_mut())?
+            let SirValue::Map(entries) = eval_val!(map, env, contract_override.as_deref_mut())
             else {
                 unreachable!()
             };
@@ -1488,10 +1978,10 @@ fn eval_container_op_imp(
                 let mut cenv = env.clone();
                 cenv.insert(key_param.id, k.clone());
                 cenv.insert(val_param.id, v);
-                let nv = eval_val(body, &mut cenv, contract_override.as_deref_mut())?;
+                let nv = eval_val!(body, &mut cenv, contract_override.as_deref_mut());
                 out.insert(k, nv);
             }
-            Ok(SirValue::Map(out))
+            Ok(Control::Val(SirValue::Map(out)))
         }
     }
 }
@@ -2071,6 +2561,14 @@ pub struct FailureDetail {
     pub input: BTreeMap<String, SirValue>,
     pub actual_output: Option<SirValue>,
     pub expected_output: Option<SirValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw_return: Option<SirValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inout_after: Option<BTreeMap<String, SirValue>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adapter_ok: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub projected_output: Option<SirValue>,
     pub span: Span,
 }
 
@@ -2091,6 +2589,56 @@ pub struct CheckReport {
     pub error: Option<SirEvalError>,
 }
 
+fn domain_param_names(dom: &InputDomainSpec) -> Vec<&str> {
+    match dom {
+        InputDomainSpec::Product { param_domains } => {
+            param_domains.iter().map(|(n, _)| n.as_str()).collect()
+        }
+        InputDomainSpec::ExplicitPoints { param_names, .. } => {
+            param_names.iter().map(String::as_str).collect()
+        }
+    }
+}
+
+/// Convert an `input_domain` point into contract parameter order for a `via` candidate.
+///
+/// By convention (matching `vouch-cli`), `input_domain` points for a candidate function are
+/// supplied in candidate parameter order (`target_fn.params`). If `dom`'s parameter names do not
+/// match `target_fn.params` but match `contract.params`, the point is already in contract order.
+/// Otherwise, `via.contract_param_map` permutes the candidate-order point into contract order.
+fn map_domain_point_to_contract_order(
+    pt: &[SirValue],
+    dom: &InputDomainSpec,
+    target_fn: &SirFunction,
+    bound_contract: Option<&SirContract>,
+) -> Vec<SirValue> {
+    let Some(via) = &target_fn.via else {
+        return pt.to_vec();
+    };
+    let dom_names = domain_param_names(dom);
+    let cand_names: Vec<&str> = target_fn.params.iter().map(|p| p.name.as_str()).collect();
+    if dom_names != cand_names
+        && let Some(c) = bound_contract
+    {
+        let contract_names: Vec<&str> = c.params.iter().map(|p| p.name.as_str()).collect();
+        if dom_names == contract_names {
+            return pt.to_vec();
+        }
+    }
+    via.contract_param_map
+        .iter()
+        .map(|&cand_idx| pt[cand_idx].clone())
+        .collect()
+}
+
+/// Check a candidate function (pure or stateful with `implements ... via`) against its bound
+/// contract (`requires`/`ensures`), pointwise & cross-input laws, and decision cases.
+///
+/// Note on parameter order for `via` candidates: `decisions` and `cross_input_laws` are always in
+/// contract parameter order, whereas `input_domain` points are expected in candidate parameter
+/// order (`target_fn.params`, as built by `vouch-cli`) and mapped into contract parameter order
+/// via `via.contract_param_map` (points whose domain parameter names already match `contract.params`
+/// are also accepted directly).
 pub fn check_candidate(
     module: &SirModule,
     target_fn: &SirFunction,
@@ -2103,6 +2651,12 @@ pub fn check_candidate(
         FnRole::Candidate(cid) | FnRole::SpecBody(cid) => module.contract(cid),
         FnRole::Standalone => None,
     };
+    let is_via = target_fn.via.is_some();
+    let via_span = target_fn
+        .via
+        .as_ref()
+        .map(|v| v.span)
+        .unwrap_or(target_fn.span);
 
     let mut inputs_tried = 0u64;
     let mut valid_calls = 0u64;
@@ -2133,7 +2687,25 @@ pub fn check_candidate(
         error,
     };
 
-    // 1. Replay active DecisionCases.
+    let make_adapter_failure = |input: BTreeMap<String, SirValue>,
+                                expected_output: Option<SirValue>,
+                                condition: String,
+                                raw_return: SirValue,
+                                inout_after: BTreeMap<String, SirValue>,
+                                span: Span| FailureDetail {
+        kind: "AdapterOkViolated",
+        condition,
+        input,
+        actual_output: None,
+        expected_output,
+        raw_return: Some(raw_return),
+        inout_after: Some(inout_after),
+        adapter_ok: Some(false),
+        projected_output: None,
+        span,
+    };
+
+    // 1. Replay active DecisionCases (already in contract parameter order).
     if let Some(contract) = bound_contract {
         let mut all_decs: Vec<&DecisionCase> = contract
             .decisions
@@ -2189,9 +2761,9 @@ pub fn check_candidate(
             };
 
             candidate_invocations += 1;
-            let actual =
-                match evaluate_function(module, target_fn.id, &x_vals, budget.fuel_per_eval) {
-                    Ok((v, _)) => v,
+            let via_out =
+                match evaluate_candidate_via(module, target_fn, &x_vals, budget.fuel_per_eval) {
+                    Ok(out) => out,
                     Err(SirEvalError::DomainError { message, span, .. }) => {
                         let input_map = contract
                             .params
@@ -2212,6 +2784,10 @@ pub fn check_candidate(
                                 input: input_map,
                                 actual_output: None,
                                 expected_output: Some(exp_val),
+                                raw_return: None,
+                                inout_after: None,
+                                adapter_ok: None,
+                                projected_output: None,
                                 span,
                             }),
                             None,
@@ -2244,6 +2820,37 @@ pub fn check_candidate(
                 };
 
             decisions_checked += 1;
+            if !via_out.adapter_ok {
+                let input_map = contract
+                    .params
+                    .iter()
+                    .zip(&x_vals)
+                    .map(|(p, v)| (p.name.clone(), v.clone()))
+                    .collect();
+                return finish(
+                    CheckFinding::Falsified,
+                    inputs_tried,
+                    valid_calls,
+                    candidate_invocations,
+                    decisions_checked,
+                    cross_laws_checked,
+                    Some(make_adapter_failure(
+                        input_map,
+                        Some(exp_val),
+                        via_out
+                            .failed_condition
+                            .unwrap_or_else(|| "via adapter condition violated".to_string()),
+                        via_out.raw_return,
+                        via_out.inout_after,
+                        via_span,
+                    )),
+                    None,
+                );
+            }
+
+            let actual = via_out
+                .projected
+                .expect("adapter_ok == true guarantees projected output");
             if actual != exp_val {
                 let input_map = contract
                     .params
@@ -2262,8 +2869,12 @@ pub fn check_candidate(
                         kind: "DecisionMismatch",
                         condition: format!("decision {}", dec.name),
                         input: input_map,
-                        actual_output: Some(actual),
+                        actual_output: Some(actual.clone()),
                         expected_output: Some(exp_val),
+                        raw_return: is_via.then_some(via_out.raw_return),
+                        inout_after: is_via.then_some(via_out.inout_after),
+                        adapter_ok: is_via.then_some(true),
+                        projected_output: is_via.then_some(actual),
                         span: dec.span,
                     }),
                     None,
@@ -2275,8 +2886,13 @@ pub fn check_candidate(
     // 2. Check across `input_domain` if provided.
     let mut domain_points: Option<(Vec<Vec<SirValue>>, bool)> = None;
     if let Some(dom) = input_domain {
-        let (points, truncated) = dom.enumerate_bounded(budget.max_inputs);
-        for x in &points {
+        let (raw_points, truncated) = dom.enumerate_bounded(budget.max_inputs);
+        let contract_points: Vec<Vec<SirValue>> = raw_points
+            .iter()
+            .map(|pt| map_domain_point_to_contract_order(pt, dom, target_fn, bound_contract))
+            .collect();
+
+        for x in &contract_points {
             inputs_tried += 1;
             let mut base_locals = BTreeMap::new();
             let reqs = if let Some(c) = bound_contract {
@@ -2338,15 +2954,23 @@ pub fn check_candidate(
 
             valid_calls += 1;
             candidate_invocations += 1;
-            let actual = match evaluate_function(module, target_fn.id, x, budget.fuel_per_eval) {
-                Ok((v, _)) => v,
+            let via_out = match evaluate_candidate_via(module, target_fn, x, budget.fuel_per_eval) {
+                Ok(out) => out,
                 Err(SirEvalError::DomainError { message, span, .. }) => {
-                    let input_map = target_fn
-                        .params
-                        .iter()
-                        .zip(x)
-                        .map(|(p, v)| (p.name.clone(), v.clone()))
-                        .collect();
+                    let input_map = if let Some(c) = bound_contract {
+                        c.params
+                            .iter()
+                            .zip(x)
+                            .map(|(p, v)| (p.name.clone(), v.clone()))
+                            .collect()
+                    } else {
+                        target_fn
+                            .params
+                            .iter()
+                            .zip(x)
+                            .map(|(p, v)| (p.name.clone(), v.clone()))
+                            .collect()
+                    };
                     return finish(
                         CheckFinding::Falsified,
                         inputs_tried,
@@ -2360,6 +2984,10 @@ pub fn check_candidate(
                             input: input_map,
                             actual_output: None,
                             expected_output: None,
+                            raw_return: None,
+                            inout_after: None,
+                            adapter_ok: None,
+                            projected_output: None,
                             span,
                         }),
                         None,
@@ -2391,6 +3019,46 @@ pub fn check_candidate(
                 }
             };
 
+            if !via_out.adapter_ok {
+                let input_map = if let Some(c) = bound_contract {
+                    c.params
+                        .iter()
+                        .zip(x)
+                        .map(|(p, v)| (p.name.clone(), v.clone()))
+                        .collect()
+                } else {
+                    target_fn
+                        .params
+                        .iter()
+                        .zip(x)
+                        .map(|(p, v)| (p.name.clone(), v.clone()))
+                        .collect()
+                };
+                return finish(
+                    CheckFinding::Falsified,
+                    inputs_tried,
+                    valid_calls,
+                    candidate_invocations,
+                    decisions_checked,
+                    cross_laws_checked,
+                    Some(make_adapter_failure(
+                        input_map,
+                        None,
+                        via_out
+                            .failed_condition
+                            .unwrap_or_else(|| "via adapter condition violated".to_string()),
+                        via_out.raw_return,
+                        via_out.inout_after,
+                        via_span,
+                    )),
+                    None,
+                );
+            }
+
+            let actual = via_out
+                .projected
+                .expect("adapter_ok == true guarantees projected output");
+
             if let Some(contract) = bound_contract {
                 for ens in &contract.ensures {
                     let mut ens_locals = base_locals.clone();
@@ -2421,8 +3089,12 @@ pub fn check_candidate(
                                     kind: "EnsuresViolated",
                                     condition: ens.source_text.clone(),
                                     input: input_map,
-                                    actual_output: Some(actual),
+                                    actual_output: Some(actual.clone()),
                                     expected_output: None,
+                                    raw_return: is_via.then_some(via_out.raw_return),
+                                    inout_after: is_via.then_some(via_out.inout_after),
+                                    adapter_ok: is_via.then_some(true),
+                                    projected_output: is_via.then_some(actual),
                                     span: ens.span,
                                 }),
                                 None,
@@ -2466,8 +3138,12 @@ pub fn check_candidate(
                                     kind: "LawViolated",
                                     condition: format!("law {}: {}", law.name, law.source_text),
                                     input: input_map,
-                                    actual_output: Some(actual),
+                                    actual_output: Some(actual.clone()),
                                     expected_output: None,
+                                    raw_return: is_via.then_some(via_out.raw_return),
+                                    inout_after: is_via.then_some(via_out.inout_after),
+                                    adapter_ok: is_via.then_some(true),
+                                    projected_output: is_via.then_some(actual),
                                     span: law.span,
                                 }),
                                 None,
@@ -2489,7 +3165,7 @@ pub fn check_candidate(
                 }
             }
         }
-        domain_points = Some((points, truncated));
+        domain_points = Some((contract_points, truncated));
     }
 
     // 3. Sample cross-input `SirLaw`s independently (T04: `swap_neighbors`, `split_two`, etc.).
@@ -2539,6 +3215,37 @@ pub fn check_candidate(
                             Ok(v) => {
                                 candidate_invocations += c;
                                 c_args.push(v);
+                            }
+                            Err(SirEvalError::AdapterOkViolated {
+                                condition,
+                                raw_return,
+                                inout_after,
+                                span,
+                            }) => {
+                                candidate_invocations += c;
+                                let input_map = law
+                                    .params
+                                    .iter()
+                                    .zip(u_vals)
+                                    .map(|(p, v)| (p.name.clone(), v.clone()))
+                                    .collect();
+                                return finish(
+                                    CheckFinding::Falsified,
+                                    inputs_tried,
+                                    valid_calls,
+                                    candidate_invocations,
+                                    decisions_checked,
+                                    cross_laws_checked,
+                                    Some(make_adapter_failure(
+                                        input_map,
+                                        None,
+                                        condition,
+                                        *raw_return,
+                                        inout_after,
+                                        span,
+                                    )),
+                                    None,
+                                );
                             }
                             Err(_) => {
                                 precond_ok = false;
@@ -2593,6 +3300,50 @@ pub fn check_candidate(
                             break;
                         }
                         Ok(_) => unreachable!(),
+                        Err(SirEvalError::AdapterOkViolated {
+                            condition,
+                            raw_return,
+                            inout_after,
+                            span,
+                        }) => {
+                            candidate_invocations += calls;
+                            let input_map = law
+                                .params
+                                .iter()
+                                .zip(u_vals)
+                                .map(|(p, v)| (p.name.clone(), v.clone()))
+                                .collect();
+                            return finish(
+                                CheckFinding::Falsified,
+                                inputs_tried,
+                                valid_calls,
+                                candidate_invocations,
+                                decisions_checked,
+                                cross_laws_checked,
+                                Some(make_adapter_failure(
+                                    input_map,
+                                    None,
+                                    condition,
+                                    *raw_return,
+                                    inout_after,
+                                    span,
+                                )),
+                                None,
+                            );
+                        }
+                        Err(SirEvalError::BudgetExhausted { .. }) => {
+                            candidate_invocations += calls;
+                            return finish(
+                                CheckFinding::BudgetExhausted,
+                                inputs_tried,
+                                valid_calls,
+                                candidate_invocations,
+                                decisions_checked,
+                                cross_laws_checked,
+                                None,
+                                None,
+                            );
+                        }
                         Err(e) => {
                             return finish(
                                 CheckFinding::EvalError,
@@ -2645,12 +3396,61 @@ pub fn check_candidate(
                                 input: input_map,
                                 actual_output: None,
                                 expected_output: None,
+                                raw_return: None,
+                                inout_after: None,
+                                adapter_ok: None,
+                                projected_output: None,
                                 span: law.span,
                             }),
                             None,
                         );
                     }
                     Ok(_) => unreachable!(),
+                    Err(SirEvalError::AdapterOkViolated {
+                        condition,
+                        raw_return,
+                        inout_after,
+                        span,
+                    }) => {
+                        valid_calls += 1;
+                        candidate_invocations += calls;
+                        let input_map = law
+                            .params
+                            .iter()
+                            .zip(u_vals)
+                            .map(|(p, v)| (p.name.clone(), v.clone()))
+                            .collect();
+                        return finish(
+                            CheckFinding::Falsified,
+                            inputs_tried,
+                            valid_calls,
+                            candidate_invocations,
+                            decisions_checked,
+                            cross_laws_checked,
+                            Some(make_adapter_failure(
+                                input_map,
+                                None,
+                                condition,
+                                *raw_return,
+                                inout_after,
+                                span,
+                            )),
+                            None,
+                        );
+                    }
+                    Err(SirEvalError::BudgetExhausted { .. }) => {
+                        candidate_invocations += calls;
+                        return finish(
+                            CheckFinding::BudgetExhausted,
+                            inputs_tried,
+                            valid_calls,
+                            candidate_invocations,
+                            decisions_checked,
+                            cross_laws_checked,
+                            None,
+                            None,
+                        );
+                    }
                     Err(e) => {
                         return finish(
                             CheckFinding::EvalError,
@@ -2759,19 +3559,75 @@ impl DiffFinding {
     }
 }
 
+/// Observable output of one candidate side during semantic diffing.
+/// Serializes identically to `SirValue` for valid projected outputs, and exposes full
+/// `AdapterOkViolated` details (condition, raw return, dirty `inout` state) when an
+/// adapter obligation fails.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiffOutput {
+    Value(SirValue),
+    AdapterOkViolated {
+        condition: String,
+        raw_return: SirValue,
+        inout_after: BTreeMap<String, SirValue>,
+    },
+}
+
+impl fmt::Display for DiffOutput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DiffOutput::Value(v) => write!(f, "{v}"),
+            DiffOutput::AdapterOkViolated {
+                condition,
+                raw_return,
+                inout_after,
+            } => {
+                let state_str = inout_after
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                write!(
+                    f,
+                    "AdapterOkViolated({condition}; raw_return={raw_return}, inout_after={{{state_str}}})"
+                )
+            }
+        }
+    }
+}
+
+impl Serialize for DiffOutput {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            DiffOutput::Value(v) => v.serialize(serializer),
+            DiffOutput::AdapterOkViolated {
+                condition,
+                raw_return,
+                inout_after,
+            } => {
+                let mut m = serializer.serialize_map(Some(3))?;
+                m.serialize_entry("adapter_ok_violated", condition)?;
+                m.serialize_entry("raw_return", raw_return)?;
+                m.serialize_entry("inout_after", inout_after)?;
+                m.end()
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct DecisionFlip {
     pub decision: String,
     pub expected: SirValue,
-    pub old_output: SirValue,
-    pub new_output: SirValue,
+    pub old_output: DiffOutput,
+    pub new_output: DiffOutput,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DiffWitness {
     pub input: BTreeMap<String, SirValue>,
-    pub old_output: SirValue,
-    pub new_output: SirValue,
+    pub old_output: DiffOutput,
+    pub new_output: DiffOutput,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2785,6 +3641,192 @@ pub struct DiffReport {
     pub first_diff: Option<DiffWitness>,
     pub flipped_decisions: Vec<String>,
     pub decision_details: Vec<DecisionFlip>,
+}
+
+fn sir_values_structurally_equal(a: &SirValue, b: &SirValue) -> bool {
+    match (a, b) {
+        (SirValue::Bool(x), SirValue::Bool(y)) => x == y,
+        (SirValue::Int(x), SirValue::Int(y)) => x == y,
+        (SirValue::U64(x), SirValue::U64(y)) => x == y,
+        (SirValue::Tuple(xs), SirValue::Tuple(ys)) | (SirValue::List(xs), SirValue::List(ys)) => {
+            xs.len() == ys.len()
+                && xs
+                    .iter()
+                    .zip(ys)
+                    .all(|(x, y)| sir_values_structurally_equal(x, y))
+        }
+        (SirValue::Option(Some(x)), SirValue::Option(Some(y))) => {
+            sir_values_structurally_equal(x, y)
+        }
+        (SirValue::Option(None), SirValue::Option(None)) => true,
+        (SirValue::Map(xm), SirValue::Map(ym)) => {
+            xm.len() == ym.len()
+                && xm.iter().all(|(xk, xv)| {
+                    if let Some(yv) = ym.get(xk) {
+                        sir_values_structurally_equal(xv, yv)
+                    } else {
+                        ym.iter().any(|(yk, yv)| {
+                            sir_values_structurally_equal(xk, yk)
+                                && sir_values_structurally_equal(xv, yv)
+                        })
+                    }
+                })
+        }
+        (
+            SirValue::Struct {
+                name: nx,
+                fields: fx,
+                ..
+            },
+            SirValue::Struct {
+                name: ny,
+                fields: fy,
+                ..
+            },
+        ) => {
+            nx == ny
+                && fx.len() == fy.len()
+                && fx.iter().zip(fy).all(|((fnx, fvx), (fny, fvy))| {
+                    fnx == fny && sir_values_structurally_equal(fvx, fvy)
+                })
+        }
+        (
+            SirValue::Enum {
+                enum_name: enx,
+                variant_name: vnx,
+                payload: px,
+                ..
+            },
+            SirValue::Enum {
+                enum_name: eny,
+                variant_name: vny,
+                payload: py,
+                ..
+            },
+        ) => {
+            enx == eny
+                && vnx == vny
+                && match (px, py) {
+                    (Some(x), Some(y)) => sir_values_structurally_equal(x, y),
+                    (None, None) => true,
+                    _ => false,
+                }
+        }
+        _ => false,
+    }
+}
+
+fn remap_sir_value_for_module(val: &SirValue, target_mod: &SirModule) -> SirValue {
+    match val {
+        SirValue::Bool(_) | SirValue::Int(_) | SirValue::U64(_) => val.clone(),
+        SirValue::Tuple(vs) => SirValue::Tuple(
+            vs.iter()
+                .map(|v| remap_sir_value_for_module(v, target_mod))
+                .collect(),
+        ),
+        SirValue::Option(opt) => SirValue::Option(
+            opt.as_ref()
+                .map(|v| Box::new(remap_sir_value_for_module(v, target_mod))),
+        ),
+        SirValue::List(vs) => SirValue::List(
+            vs.iter()
+                .map(|v| remap_sir_value_for_module(v, target_mod))
+                .collect(),
+        ),
+        SirValue::Map(entries) => SirValue::Map(
+            entries
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        remap_sir_value_for_module(k, target_mod),
+                        remap_sir_value_for_module(v, target_mod),
+                    )
+                })
+                .collect(),
+        ),
+        SirValue::Struct { id, name, fields } => {
+            let new_id = target_mod.find_struct(name).map_or(*id, |s| s.id);
+            SirValue::Struct {
+                id: new_id,
+                name: name.clone(),
+                fields: fields
+                    .iter()
+                    .map(|(fname, fv)| (fname.clone(), remap_sir_value_for_module(fv, target_mod)))
+                    .collect(),
+            }
+        }
+        SirValue::Enum {
+            id,
+            enum_name,
+            variant_idx,
+            variant_name,
+            payload,
+        } => {
+            let (new_id, new_vidx) = if let Some(ed) = target_mod.find_enum(enum_name) {
+                let vidx = ed
+                    .variants
+                    .iter()
+                    .position(|(vn, _)| vn == variant_name)
+                    .unwrap_or(*variant_idx);
+                (ed.id, vidx)
+            } else {
+                (*id, *variant_idx)
+            };
+            SirValue::Enum {
+                id: new_id,
+                enum_name: enum_name.clone(),
+                variant_idx: new_vidx,
+                variant_name: variant_name.clone(),
+                payload: payload
+                    .as_ref()
+                    .map(|p| Box::new(remap_sir_value_for_module(p, target_mod))),
+            }
+        }
+    }
+}
+
+fn via_outcome_to_diff_output(out: ViaEvalOutcome) -> DiffOutput {
+    if out.adapter_ok {
+        DiffOutput::Value(
+            out.projected
+                .expect("adapter_ok == true guarantees projected output"),
+        )
+    } else {
+        DiffOutput::AdapterOkViolated {
+            condition: out
+                .failed_condition
+                .unwrap_or_else(|| "via adapter condition violated".to_string()),
+            raw_return: out.raw_return,
+            inout_after: out.inout_after,
+        }
+    }
+}
+
+/// Compare two `ViaEvalOutcome`s. Returns `None` iff both passed `AdapterOk` and produced
+/// structurally equal projected values; if either side violated `AdapterOk`, always reports a
+/// concrete difference so dirty state is never masked.
+fn compare_via_outcomes(
+    old_out: ViaEvalOutcome,
+    new_out: ViaEvalOutcome,
+) -> Option<(DiffOutput, DiffOutput)> {
+    if old_out.adapter_ok && new_out.adapter_ok {
+        let old_y = old_out
+            .projected
+            .expect("adapter_ok == true guarantees projected output");
+        let new_y = new_out
+            .projected
+            .expect("adapter_ok == true guarantees projected output");
+        if sir_values_structurally_equal(&old_y, &new_y) {
+            None
+        } else {
+            Some((DiffOutput::Value(old_y), DiffOutput::Value(new_y)))
+        }
+    } else {
+        Some((
+            via_outcome_to_diff_output(old_out),
+            via_outcome_to_diff_output(new_out),
+        ))
+    }
 }
 
 pub fn diff_candidates(
@@ -2809,6 +3851,26 @@ pub fn diff_candidates(
         _ => None,
     };
 
+    let old_arity = old_c.map_or(old_fn.params.len(), |c| c.params.len());
+    let new_arity = new_c.map_or(new_fn.params.len(), |c| c.params.len());
+
+    let make_input_map = |contract_x: &[SirValue]| -> BTreeMap<String, SirValue> {
+        if let Some(c) = old_c {
+            c.params
+                .iter()
+                .zip(contract_x)
+                .map(|(p, v)| (p.name.clone(), v.clone()))
+                .collect()
+        } else {
+            old_fn
+                .params
+                .iter()
+                .zip(contract_x)
+                .map(|(p, v)| (p.name.clone(), v.clone()))
+                .collect()
+        }
+    };
+
     let mut inputs_compared = 0u64;
     let mut first_diff: Option<DiffWitness> = None;
     let mut flipped_decisions = Vec::new();
@@ -2824,7 +3886,7 @@ pub fn diff_candidates(
                 x.push(v);
             }
         }
-        if x.len() != old_fn.params.len() {
+        if x.len() != old_arity || x.len() != new_arity {
             continue;
         }
         let Ok(exp_y) =
@@ -2832,32 +3894,31 @@ pub fn diff_candidates(
         else {
             continue;
         };
-        let Ok((old_y, _)) = evaluate_function(old_mod, old_fn.id, &x, budget.fuel_per_eval) else {
+        let Ok(old_out) = evaluate_candidate_via(old_mod, old_fn, &x, budget.fuel_per_eval) else {
             continue;
         };
-        let Ok((new_y, _)) = evaluate_function(new_mod, new_fn.id, &x, budget.fuel_per_eval) else {
+        let new_x: Vec<SirValue> = x
+            .iter()
+            .map(|v| remap_sir_value_for_module(v, new_mod))
+            .collect();
+        let Ok(new_out) = evaluate_candidate_via(new_mod, new_fn, &new_x, budget.fuel_per_eval)
+        else {
             continue;
         };
         inputs_compared += 1;
-        if old_y != new_y {
+        if let Some((old_d, new_d)) = compare_via_outcomes(old_out, new_out) {
             flipped_decisions.push(dec.name.clone());
             decision_details.push(DecisionFlip {
                 decision: dec.name.clone(),
                 expected: exp_y,
-                old_output: old_y.clone(),
-                new_output: new_y.clone(),
+                old_output: old_d.clone(),
+                new_output: new_d.clone(),
             });
             if first_diff.is_none() {
-                let input_map = old_fn
-                    .params
-                    .iter()
-                    .zip(&x)
-                    .map(|(p, v)| (p.name.clone(), v.clone()))
-                    .collect();
                 first_diff = Some(DiffWitness {
-                    input: input_map,
-                    old_output: old_y,
-                    new_output: new_y,
+                    input: make_input_map(&x),
+                    old_output: old_d,
+                    new_output: new_d,
                 });
             }
         }
@@ -2865,47 +3926,80 @@ pub fn diff_candidates(
 
     if let Some(dom) = input_domain {
         let (points, truncated) = dom.enumerate_bounded(budget.max_inputs);
-        for x in &points {
-            let Ok((old_y, _)) = evaluate_function(old_mod, old_fn.id, x, budget.fuel_per_eval)
-            else {
-                return DiffReport {
-                    command: "diff",
-                    old_target: old_fn.name.clone(),
-                    new_target: new_fn.name.clone(),
-                    same_contract_digest,
-                    finding: DiffFinding::EvalError,
-                    inputs_compared,
-                    first_diff,
-                    flipped_decisions,
-                    decision_details,
+        for raw_x in &points {
+            let contract_x = map_domain_point_to_contract_order(raw_x, dom, old_fn, old_c);
+            let old_out =
+                match evaluate_candidate_via(old_mod, old_fn, &contract_x, budget.fuel_per_eval) {
+                    Ok(o) => o,
+                    Err(SirEvalError::BudgetExhausted { .. }) => {
+                        return DiffReport {
+                            command: "diff",
+                            old_target: old_fn.name.clone(),
+                            new_target: new_fn.name.clone(),
+                            same_contract_digest,
+                            finding: DiffFinding::BudgetExhausted,
+                            inputs_compared,
+                            first_diff,
+                            flipped_decisions,
+                            decision_details,
+                        };
+                    }
+                    Err(_) => {
+                        return DiffReport {
+                            command: "diff",
+                            old_target: old_fn.name.clone(),
+                            new_target: new_fn.name.clone(),
+                            same_contract_digest,
+                            finding: DiffFinding::EvalError,
+                            inputs_compared,
+                            first_diff,
+                            flipped_decisions,
+                            decision_details,
+                        };
+                    }
                 };
-            };
-            let Ok((new_y, _)) = evaluate_function(new_mod, new_fn.id, x, budget.fuel_per_eval)
-            else {
-                return DiffReport {
-                    command: "diff",
-                    old_target: old_fn.name.clone(),
-                    new_target: new_fn.name.clone(),
-                    same_contract_digest,
-                    finding: DiffFinding::EvalError,
-                    inputs_compared,
-                    first_diff,
-                    flipped_decisions,
-                    decision_details,
+            let new_x: Vec<SirValue> = contract_x
+                .iter()
+                .map(|v| remap_sir_value_for_module(v, new_mod))
+                .collect();
+            let new_out =
+                match evaluate_candidate_via(new_mod, new_fn, &new_x, budget.fuel_per_eval) {
+                    Ok(o) => o,
+                    Err(SirEvalError::BudgetExhausted { .. }) => {
+                        return DiffReport {
+                            command: "diff",
+                            old_target: old_fn.name.clone(),
+                            new_target: new_fn.name.clone(),
+                            same_contract_digest,
+                            finding: DiffFinding::BudgetExhausted,
+                            inputs_compared,
+                            first_diff,
+                            flipped_decisions,
+                            decision_details,
+                        };
+                    }
+                    Err(_) => {
+                        return DiffReport {
+                            command: "diff",
+                            old_target: old_fn.name.clone(),
+                            new_target: new_fn.name.clone(),
+                            same_contract_digest,
+                            finding: DiffFinding::EvalError,
+                            inputs_compared,
+                            first_diff,
+                            flipped_decisions,
+                            decision_details,
+                        };
+                    }
                 };
-            };
             inputs_compared += 1;
-            if old_y != new_y && first_diff.is_none() {
-                let input_map = old_fn
-                    .params
-                    .iter()
-                    .zip(x)
-                    .map(|(p, v)| (p.name.clone(), v.clone()))
-                    .collect();
+            if let Some((old_d, new_d)) = compare_via_outcomes(old_out, new_out)
+                && first_diff.is_none()
+            {
                 first_diff = Some(DiffWitness {
-                    input: input_map,
-                    old_output: old_y,
-                    new_output: new_y,
+                    input: make_input_map(&contract_x),
+                    old_output: old_d,
+                    new_output: new_d,
                 });
             }
         }

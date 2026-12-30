@@ -4,7 +4,7 @@ use std::fmt;
 use num_bigint::BigInt;
 use serde::{Deserialize, Serialize};
 
-pub const VCL_VERSION: &str = "vcl-k0-v2";
+pub const VCL_VERSION: &str = "vcl-k1-v0";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct VarId(pub u32);
@@ -287,6 +287,10 @@ pub enum VclContainerOp {
         list: Box<VclTerm>,
         elem: Box<VclTerm>,
     },
+    ListPush {
+        list: Box<VclTerm>,
+        elem: Box<VclTerm>,
+    },
     ListSumInt {
         list: Box<VclTerm>,
     },
@@ -305,6 +309,10 @@ pub enum VclContainerOp {
         map: Box<VclTerm>,
         key: Box<VclTerm>,
         val: Box<VclTerm>,
+    },
+    MapRemove {
+        map: Box<VclTerm>,
+        key: Box<VclTerm>,
     },
     MapKeys {
         map: Box<VclTerm>,

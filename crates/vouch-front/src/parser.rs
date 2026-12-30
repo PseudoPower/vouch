@@ -325,20 +325,19 @@ impl Parser {
         self.expect(&TokenKind::LParen, "expected '(' to start parameter list")?;
         let mut params = Vec::new();
         while !self.at(&TokenKind::RParen) && !self.at(&TokenKind::Eof) {
-            if let TokenKind::Ident(kw) = &self.peek().kind
-                && kw == "inout"
-            {
-                return Err(Diagnostic::new(
-                    DiagCode::E0103UnsupportedSyntax,
-                    "`inout` mutable parameters are scheduled for S1",
-                    Some(self.peek().span),
-                ));
-            }
+            let (mode, mode_span) = if self.at(&TokenKind::InOut) {
+                let tok = self.bump();
+                (ParamMode::InOut, Some(tok.span))
+            } else {
+                (ParamMode::In, None)
+            };
             let (name, name_span) = self.expect_ident("expected parameter name")?;
             self.expect(&TokenKind::Colon, "expected ':' after parameter name")?;
             let ty = self.parse_type()?;
-            let span = name_span.merge(ty.span());
+            let start = mode_span.unwrap_or(name_span);
+            let span = start.merge(ty.span());
             params.push(ParamAst {
+                mode,
                 name,
                 name_span,
                 ty,
@@ -523,19 +522,54 @@ impl Parser {
             let imp_tok = self.bump();
             let (cname, cspan) = self.expect_ident("expected contract name after 'implements'")?;
             let ver = self.parse_optional_version()?;
-            if let TokenKind::Ident(kw) = &self.peek().kind
-                && kw == "via"
-            {
-                return Err(Diagnostic::new(
-                    DiagCode::E0103UnsupportedSyntax,
-                    "`implements ... via` state observation is scheduled for S1",
-                    Some(self.peek().span),
-                ));
-            }
+            let mut end_span = cspan;
+            let contract_args = if self.at(&TokenKind::LParen) {
+                self.bump();
+                let mut cargs = Vec::new();
+                while !self.at(&TokenKind::RParen) && !self.at(&TokenKind::Eof) {
+                    cargs.push(self.parse_expr_with_brace(true)?);
+                    if self.at(&TokenKind::Comma) {
+                        self.bump();
+                    } else {
+                        break;
+                    }
+                }
+                let rp = self.expect(
+                    &TokenKind::RParen,
+                    "expected ')' after contract arguments in `implements`",
+                )?;
+                end_span = rp.span;
+                Some(cargs)
+            } else {
+                None
+            };
+            let via = if self.at(&TokenKind::Via) {
+                let via_tok = self.bump();
+                self.expect(&TokenKind::Pipe, "expected '|ret|' binder after 'via'")?;
+                let (ret_binder, ret_binder_span) =
+                    self.expect_ident("expected return binder name inside '|...|'")?;
+                self.expect(&TokenKind::Pipe, "expected closing '|' after 'via' binder")?;
+                self.expect(&TokenKind::LBrace, "expected '{' to start `via` arms")?;
+                let arms = self.parse_match_arms()?;
+                let rb = self.expect(&TokenKind::RBrace, "expected '}' closing `via` clause")?;
+                let via_span = via_tok.span.merge(rb.span);
+                end_span = rb.span;
+                Some(ViaClauseAst {
+                    ret_binder,
+                    ret_binder_span,
+                    arms,
+                    span: via_span,
+                })
+            } else {
+                None
+            };
             Some(ImplementsAst {
                 contract_name: cname,
+                contract_span: cspan,
                 version: ver,
-                span: imp_tok.span.merge(cspan),
+                contract_args,
+                via,
+                span: imp_tok.span.merge(end_span),
             })
         } else {
             None
@@ -1313,23 +1347,13 @@ impl Parser {
                     self.bump();
                     let (vname, vspan) = self.expect_ident("expected variant name after '::'")?;
                     if self.at(&TokenKind::LParen) {
-                        self.bump();
-                        let mut args = Vec::new();
-                        while !self.at(&TokenKind::RParen) && !self.at(&TokenKind::Eof) {
-                            args.push(self.parse_expr_with_brace(true)?);
-                            if self.at(&TokenKind::Comma) {
-                                self.bump();
-                            } else {
-                                break;
-                            }
-                        }
-                        let rp = self.expect(&TokenKind::RParen, "expected ')'")?;
+                        let (args, rp_span) = self.parse_call_args()?;
                         Ok(ExprAst::PathCall {
                             qualifier: Some(name),
                             name: vname,
                             name_span: vspan,
                             args,
-                            span: tok.span.merge(rp.span),
+                            span: tok.span.merge(rp_span),
                         })
                     } else {
                         Ok(ExprAst::PathUnit {
@@ -1338,24 +1362,23 @@ impl Parser {
                             span: tok.span.merge(vspan),
                         })
                     }
-                } else if self.at(&TokenKind::LParen) {
+                } else if name == "old" && self.at(&TokenKind::LParen) {
                     self.bump();
-                    let mut args = Vec::new();
-                    while !self.at(&TokenKind::RParen) && !self.at(&TokenKind::Eof) {
-                        args.push(self.parse_expr_with_brace(true)?);
-                        if self.at(&TokenKind::Comma) {
-                            self.bump();
-                        } else {
-                            break;
-                        }
-                    }
-                    let rparen = self.expect(&TokenKind::RParen, "expected ')' after arguments")?;
+                    let inner = self.parse_expr_with_brace(true)?;
+                    let rp =
+                        self.expect(&TokenKind::RParen, "expected ')' after `old(...)` argument")?;
+                    Ok(ExprAst::Old {
+                        expr: Box::new(inner),
+                        span: tok.span.merge(rp.span),
+                    })
+                } else if self.at(&TokenKind::LParen) {
+                    let (args, rp_span) = self.parse_call_args()?;
                     Ok(ExprAst::PathCall {
                         qualifier: None,
                         name,
                         name_span: tok.span,
                         args,
-                        span: tok.span.merge(rparen.span),
+                        span: tok.span.merge(rp_span),
                     })
                 } else if self.allow_brace_lit && self.at(&TokenKind::LBrace) {
                     self.bump();
@@ -1425,16 +1448,55 @@ impl Parser {
         }
     }
 
+    fn parse_call_args(&mut self) -> Result<(Vec<CallArgAst>, Span), Diagnostic> {
+        self.expect(&TokenKind::LParen, "expected '('")?;
+        let mut args = Vec::new();
+        while !self.at(&TokenKind::RParen) && !self.at(&TokenKind::Eof) {
+            let inout_span = if self.at(&TokenKind::InOut) {
+                Some(self.bump().span)
+            } else {
+                None
+            };
+            let expr = self.parse_expr_with_brace(true)?;
+            let span = match inout_span {
+                Some(s) => s.merge(expr.span()),
+                None => expr.span(),
+            };
+            args.push(CallArgAst {
+                is_inout: inout_span.is_some(),
+                expr,
+                span,
+            });
+            if self.at(&TokenKind::Comma) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        let rp = self.expect(&TokenKind::RParen, "expected ')' after arguments")?;
+        Ok((args, rp.span))
+    }
+
     fn parse_match_expr(&mut self) -> Result<ExprAst, Diagnostic> {
         let mtok = self.expect(&TokenKind::Match, "expected 'match'")?;
         let scrutinee = self.parse_expr_no_brace()?;
         self.expect(&TokenKind::LBrace, "expected '{' in `match`")?;
+        let arms = self.parse_match_arms()?;
+        let rb = self.expect(&TokenKind::RBrace, "expected '}' closing `match`")?;
+        Ok(ExprAst::Match {
+            scrutinee: Box::new(scrutinee),
+            arms,
+            span: mtok.span.merge(rb.span),
+        })
+    }
+
+    fn parse_match_arms(&mut self) -> Result<Vec<MatchArmAst>, Diagnostic> {
         let mut arms = Vec::new();
         while !self.at(&TokenKind::RBrace) && !self.at(&TokenKind::Eof) {
             let pat = self.parse_pattern()?;
             let guard = if self.at(&TokenKind::If) {
                 self.bump();
-                Some(self.parse_expr_no_brace()?)
+                Some(self.parse_expr_with_brace(true)?)
             } else {
                 None
             };
@@ -1465,11 +1527,6 @@ impl Parser {
                 ));
             }
         }
-        let rb = self.expect(&TokenKind::RBrace, "expected '}' closing `match`")?;
-        Ok(ExprAst::Match {
-            scrutinee: Box::new(scrutinee),
-            arms,
-            span: mtok.span.merge(rb.span),
-        })
+        Ok(arms)
     }
 }

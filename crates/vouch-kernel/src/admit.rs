@@ -464,14 +464,17 @@ pub(crate) fn collect_callees(term: &VclTerm, out: &mut Vec<DefId>) {
                 collect_callees(list, out);
                 collect_callees(index, out);
             }
-            VclContainerOp::ListContains { list, elem } => {
+            VclContainerOp::ListContains { list, elem }
+            | VclContainerOp::ListPush { list, elem } => {
                 collect_callees(list, out);
                 collect_callees(elem, out);
             }
             VclContainerOp::MapLen { map }
             | VclContainerOp::MapKeys { map }
             | VclContainerOp::MapValues { map } => collect_callees(map, out),
-            VclContainerOp::MapContains { map, key } | VclContainerOp::MapGet { map, key } => {
+            VclContainerOp::MapContains { map, key }
+            | VclContainerOp::MapGet { map, key }
+            | VclContainerOp::MapRemove { map, key } => {
                 collect_callees(map, out);
                 collect_callees(key, out);
             }
@@ -614,15 +617,18 @@ pub(crate) fn typecheck_term(
             let rt = typecheck_term(rhs, scope, reg, context)?;
             match op {
                 VclBinOp::Add | VclBinOp::Sub | VclBinOp::Mul | VclBinOp::Div | VclBinOp::Mod => {
-                    if lt != VclType::Int || rt != VclType::Int {
-                        return Err(KernelError::TypeMismatch {
+                    if (lt == VclType::Int && rt == VclType::Int)
+                        || (lt == VclType::U64 && rt == VclType::U64)
+                    {
+                        Ok(lt)
+                    } else {
+                        Err(KernelError::TypeMismatch {
                             context: format!("arithmetic op in {context}"),
-                            expected: "(Int, Int)".to_string(),
+                            expected: "(Int, Int) or (u64, u64)".to_string(),
                             actual: format!("({lt}, {rt})"),
                             origin: origin.clone(),
-                        });
+                        })
                     }
-                    Ok(VclType::Int)
                 }
                 VclBinOp::Eq | VclBinOp::Ne => {
                     if lt != rt {
@@ -1312,6 +1318,27 @@ fn typecheck_container_op(
             }
             Ok(VclType::Bool)
         }
+        VclContainerOp::ListPush { list, elem } => {
+            let lt = typecheck_term(list, scope, reg, context)?;
+            let et = typecheck_term(elem, scope, reg, context)?;
+            let VclType::List(inner) = &lt else {
+                return Err(KernelError::TypeMismatch {
+                    context: format!("List::push in {context}"),
+                    expected: "List<T>".to_string(),
+                    actual: lt.to_string(),
+                    origin: origin.clone(),
+                });
+            };
+            if **inner != et {
+                return Err(KernelError::TypeMismatch {
+                    context: format!("List::push element in {context}"),
+                    expected: inner.to_string(),
+                    actual: et.to_string(),
+                    origin: origin.clone(),
+                });
+            }
+            Ok(lt)
+        }
         VclContainerOp::ListSumInt { list } => {
             let lt = typecheck_term(list, scope, reg, context)?;
             if lt != VclType::List(Box::new(VclType::Int)) {
@@ -1395,6 +1422,27 @@ fn typecheck_container_op(
                     context: format!("Map::set key/val in {context}"),
                     expected: format!("({mk}, {mv})"),
                     actual: format!("({kt}, {vt})"),
+                    origin: origin.clone(),
+                });
+            }
+            Ok(mt)
+        }
+        VclContainerOp::MapRemove { map, key } => {
+            let mt = typecheck_term(map, scope, reg, context)?;
+            let kt = typecheck_term(key, scope, reg, context)?;
+            let VclType::Map(mk, _) = &mt else {
+                return Err(KernelError::TypeMismatch {
+                    context: format!("Map::remove in {context}"),
+                    expected: "Map<K, V>".to_string(),
+                    actual: mt.to_string(),
+                    origin: origin.clone(),
+                });
+            };
+            if **mk != kt {
+                return Err(KernelError::TypeMismatch {
+                    context: format!("Map::remove key in {context}"),
+                    expected: mk.to_string(),
+                    actual: kt.to_string(),
                     origin: origin.clone(),
                 });
             }
@@ -1781,14 +1829,17 @@ fn check_domain(
                 check_domain(def_name, list, facts, reg)?;
                 check_domain(def_name, index, facts, reg)
             }
-            VclContainerOp::ListContains { list, elem } => {
+            VclContainerOp::ListContains { list, elem }
+            | VclContainerOp::ListPush { list, elem } => {
                 check_domain(def_name, list, facts, reg)?;
                 check_domain(def_name, elem, facts, reg)
             }
             VclContainerOp::MapLen { map }
             | VclContainerOp::MapKeys { map }
             | VclContainerOp::MapValues { map } => check_domain(def_name, map, facts, reg),
-            VclContainerOp::MapContains { map, key } | VclContainerOp::MapGet { map, key } => {
+            VclContainerOp::MapContains { map, key }
+            | VclContainerOp::MapGet { map, key }
+            | VclContainerOp::MapRemove { map, key } => {
                 check_domain(def_name, map, facts, reg)?;
                 check_domain(def_name, key, facts, reg)
             }
@@ -2204,6 +2255,13 @@ fn hash_term(
                 hash_term(elem, var_indices, next_idx, admitted, hasher);
                 hasher.update(b")");
             }
+            VclContainerOp::ListPush { list, elem } => {
+                hasher.update(b"LPush(");
+                hash_term(list, var_indices, next_idx, admitted, hasher);
+                hasher.update(b",");
+                hash_term(elem, var_indices, next_idx, admitted, hasher);
+                hasher.update(b")");
+            }
             VclContainerOp::ListSumInt { list } => {
                 hasher.update(b"LSum(");
                 hash_term(list, var_indices, next_idx, admitted, hasher);
@@ -2235,6 +2293,13 @@ fn hash_term(
                 hash_term(key, var_indices, next_idx, admitted, hasher);
                 hasher.update(b",");
                 hash_term(val, var_indices, next_idx, admitted, hasher);
+                hasher.update(b")");
+            }
+            VclContainerOp::MapRemove { map, key } => {
+                hasher.update(b"MRem(");
+                hash_term(map, var_indices, next_idx, admitted, hasher);
+                hasher.update(b",");
+                hash_term(key, var_indices, next_idx, admitted, hasher);
                 hasher.update(b")");
             }
             VclContainerOp::MapKeys { map } => {

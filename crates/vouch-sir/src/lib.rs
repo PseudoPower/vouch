@@ -3,25 +3,28 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use vouch_front::ast::{Determinism, EnumId, FnFlavor, StructId, ValType, Visibility};
+use vouch_front::ast::{Determinism, EnumId, FnFlavor, ParamMode, StructId, ValType, Visibility};
 use vouch_front::check_sources;
 use vouch_front::sema::{
-    CallEventId, CallTarget, ContractId, DecisionId, FnId, FnRole, LawId, LocalId,
+    CallEventId, CallTarget, ContractId, DecisionId, FnId, FnRole, LawId, LocalId, TypedCallArg,
     TypedContainerOp, TypedContract, TypedEnsures, TypedExprKind, TypedFunction, TypedMatchArm,
-    TypedPattern, TypedProgram, TypedStmt,
+    TypedPattern, TypedProgram, TypedStmt, ViaStateDisposition,
 };
 use vouch_front::span::{DiagCode, Diagnostic, SourceMap, Span};
 
-pub const SIR_VERSION: &str = "sir-s0-v2";
+pub const SIR_VERSION: &str = "sir-s1-v1";
 
-pub use vouch_front::ast::{EnumId as SirEnumId, StructId as SirStructId};
+pub use vouch_front::ast::{
+    EnumId as SirEnumId, ParamMode as SirParamMode, StructId as SirStructId,
+};
 pub use vouch_front::sema::{
     CallEventId as SirCallEventId, CallTarget as SirCallTarget, ContractId as SirContractId,
     DecisionId as SirDecisionId, FnId as SirFnId, FnRole as SirFnRole, LawId as SirLawId,
-    LocalId as SirLocalId, TypedContainerOp as SirContainerOp, TypedEnumDecl as SirEnumDecl,
-    TypedExpr as SirExpr, TypedExprKind as SirExprKind, TypedMatchArm as SirMatchArm,
-    TypedParam as SirParam, TypedPattern as SirPattern, TypedStmt as SirStmt,
-    TypedStructDecl as SirStructDecl,
+    LocalId as SirLocalId, TypedCallArg as SirCallArg, TypedContainerOp as SirContainerOp,
+    TypedEnumDecl as SirEnumDecl, TypedExpr as SirExpr, TypedExprKind as SirExprKind,
+    TypedMatchArm as SirMatchArm, TypedParam as SirParam, TypedPattern as SirPattern,
+    TypedStmt as SirStmt, TypedStructDecl as SirStructDecl, TypedViaArm as SirViaArm,
+    TypedViaClause as SirViaClause, ViaStateDisposition as SirViaStateDisposition,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,6 +75,7 @@ pub struct SirFunction {
     pub ret_ty: ValType,
     pub requires: Vec<SirClause>,
     pub body: SirExpr,
+    pub via: Option<SirViaClause>,
     pub semantic_digest: String,
     pub span: Span,
 }
@@ -237,6 +241,7 @@ fn lower_to_sir(sm: &SourceMap, prog: TypedProgram) -> Result<SirModule, Vec<Dia
                 .map(|r| make_clause(sm, r.clone()))
                 .collect(),
             body: f.body.clone(),
+            via: f.via.clone(),
             semantic_digest: fn_digests[&f.id].clone(),
             span: f.span,
         })
@@ -540,12 +545,12 @@ fn collect_contract_calls(
             ..
         } => {
             for a in args {
-                collect_contract_calls(a, target, repeated, out);
+                collect_contract_calls(&a.expr, target, repeated, out);
             }
             if *call_t == CallTarget::Contract(target) {
                 out.push(ContractCallEvent {
                     event_id: *event_id,
-                    args: args.clone(),
+                    args: args.iter().map(|a| a.expr.clone()).collect(),
                     in_repeated_context: repeated,
                     span: expr.span,
                 });
@@ -560,8 +565,10 @@ fn collect_contract_calls(
             | TypedContainerOp::MapValues(a) => collect_contract_calls(a, target, repeated, out),
             TypedContainerOp::ListGet { list: a, index: b }
             | TypedContainerOp::ListContains { list: a, elem: b }
+            | TypedContainerOp::ListPush { list: a, elem: b }
             | TypedContainerOp::MapContains { map: a, key: b }
-            | TypedContainerOp::MapGet { map: a, key: b } => {
+            | TypedContainerOp::MapGet { map: a, key: b }
+            | TypedContainerOp::MapRemove { map: a, key: b } => {
                 collect_contract_calls(a, target, repeated, out);
                 collect_contract_calls(b, target, repeated, out);
             }
@@ -721,7 +728,13 @@ fn expr_structurally_equal(a: &SirExpr, b: &SirExpr) -> bool {
                 args: ay,
                 ..
             },
-        ) => tx == ty && args_structurally_equal(ax, ay),
+        ) => {
+            tx == ty
+                && ax.len() == ay.len()
+                && ax.iter().zip(ay).all(|(x, y)| {
+                    x.is_inout == y.is_inout && expr_structurally_equal(&x.expr, &y.expr)
+                })
+        }
         _ => false,
     }
 }
@@ -772,7 +785,9 @@ fn expr_mentions_any_local(expr: &SirExpr, locals: &BTreeSet<LocalId>) -> bool {
                         || expr_mentions_any_local(&a.body, locals)
                 })
         }
-        TypedExprKind::Call { args, .. } => args.iter().any(|a| expr_mentions_any_local(a, locals)),
+        TypedExprKind::Call { args, .. } => args
+            .iter()
+            .any(|a| expr_mentions_any_local(&a.expr, locals)),
         TypedExprKind::ContainerOp(cop) => match cop {
             TypedContainerOp::ListLen(a)
             | TypedContainerOp::ListIsEmpty(a)
@@ -782,8 +797,10 @@ fn expr_mentions_any_local(expr: &SirExpr, locals: &BTreeSet<LocalId>) -> bool {
             | TypedContainerOp::MapValues(a) => expr_mentions_any_local(a, locals),
             TypedContainerOp::ListGet { list: a, index: b }
             | TypedContainerOp::ListContains { list: a, elem: b }
+            | TypedContainerOp::ListPush { list: a, elem: b }
             | TypedContainerOp::MapContains { map: a, key: b }
-            | TypedContainerOp::MapGet { map: a, key: b } => {
+            | TypedContainerOp::MapGet { map: a, key: b }
+            | TypedContainerOp::MapRemove { map: a, key: b } => {
                 expr_mentions_any_local(a, locals) || expr_mentions_any_local(b, locals)
             }
             TypedContainerOp::MapInsert { map, key, val } => {
@@ -972,7 +989,14 @@ fn replace_contract_calls(
                 event_id: *event_id,
                 target: *call_t,
                 callee_name: callee_name.clone(),
-                args: args.iter().map(rec).collect(),
+                args: args
+                    .iter()
+                    .map(|a| TypedCallArg {
+                        is_inout: a.is_inout,
+                        expr: rec(&a.expr),
+                        span: a.span,
+                    })
+                    .collect(),
             }
         }
         TypedExprKind::ContainerOp(cop) => {
@@ -984,6 +1008,10 @@ fn replace_contract_calls(
                     index: Box::new(rec(index)),
                 },
                 TypedContainerOp::ListContains { list, elem } => TypedContainerOp::ListContains {
+                    list: Box::new(rec(list)),
+                    elem: Box::new(rec(elem)),
+                },
+                TypedContainerOp::ListPush { list, elem } => TypedContainerOp::ListPush {
                     list: Box::new(rec(list)),
                     elem: Box::new(rec(elem)),
                 },
@@ -1026,6 +1054,10 @@ fn replace_contract_calls(
                     map: Box::new(rec(map)),
                     key: Box::new(rec(key)),
                     val: Box::new(rec(val)),
+                },
+                TypedContainerOp::MapRemove { map, key } => TypedContainerOp::MapRemove {
+                    map: Box::new(rec(map)),
+                    key: Box::new(rec(key)),
                 },
                 TypedContainerOp::MapKeys(a) => TypedContainerOp::MapKeys(Box::new(rec(a))),
                 TypedContainerOp::MapValues(a) => TypedContainerOp::MapValues(Box::new(rec(a))),
@@ -1143,6 +1175,12 @@ fn find_max_local_id(prog: &TypedProgram) -> u32 {
         for p in &f.params {
             m = m.max(p.id.0);
         }
+        if let Some(via) = &f.via {
+            m = m.max(via.ret_binder_id.0);
+            for &(pid, oid) in &via.old_param_locals {
+                m = m.max(pid.0).max(oid.0);
+            }
+        }
     }
     for l in &prog.laws {
         for p in &l.params {
@@ -1172,6 +1210,10 @@ fn compute_fn_digest(
     let mut local_map = BTreeMap::new();
     for (idx, p) in f.params.iter().enumerate() {
         local_map.insert(p.id, idx as u32);
+        hasher.update(match p.mode {
+            ParamMode::In => b"in:".as_slice(),
+            ParamMode::InOut => b"inout:".as_slice(),
+        });
         hasher.update(p.ty.to_string().as_bytes());
         hasher.update(b",");
     }
@@ -1200,6 +1242,75 @@ fn compute_fn_digest(
         visiting,
         &mut hasher,
     );
+    if let Some(via) = &f.via {
+        hasher.update(b":via:");
+        hasher.update(format!("ver={:?}:map=", via.contract_version).as_bytes());
+        for &pidx in &via.contract_param_map {
+            hasher.update(format!("{pidx},").as_bytes());
+        }
+        let mut via_locals = BTreeMap::new();
+        for (idx, p) in f.params.iter().enumerate() {
+            via_locals.insert(p.id, idx as u32);
+        }
+        let mut via_next = f.params.len() as u32;
+        let ret_idx = via_next;
+        via_next += 1;
+        via_locals.insert(via.ret_binder_id, ret_idx);
+        hasher.update(b":old=");
+        for &(param_id, old_id) in &via.old_param_locals {
+            let p_norm = via_locals.get(&param_id).copied().unwrap_or(u32::MAX);
+            let o_norm = via_next;
+            via_next += 1;
+            via_locals.insert(old_id, o_norm);
+            hasher.update(p_norm.to_le_bytes());
+            hasher.update(b"->");
+            hasher.update(o_norm.to_le_bytes());
+            hasher.update(b",");
+        }
+        for arm in &via.arms {
+            let mut arm_locals = via_locals.clone();
+            let mut arm_next = via_next;
+            hasher.update(b"|");
+            hash_pattern(&arm.pattern, &mut arm_locals, &mut arm_next, &mut hasher);
+            if let Some(g) = &arm.guard {
+                hasher.update(b"?");
+                hash_sir_expr(
+                    g,
+                    &mut arm_locals,
+                    &mut arm_next,
+                    fn_map,
+                    memo,
+                    visiting,
+                    &mut hasher,
+                );
+            }
+            hasher.update(b"=>");
+            hash_sir_expr(
+                &arm.body,
+                &mut arm_locals,
+                &mut arm_next,
+                fn_map,
+                memo,
+                visiting,
+                &mut hasher,
+            );
+            hasher.update(b":auto=");
+            for pid in &arm.auto_preserve_inouts {
+                let norm = via_locals.get(pid).copied().unwrap_or(u32::MAX);
+                hasher.update(norm.to_le_bytes());
+                hasher.update(b",");
+            }
+            hasher.update(b":disp=");
+            for &(pid, disp) in &arm.inout_dispositions {
+                let norm = via_locals.get(&pid).copied().unwrap_or(u32::MAX);
+                hasher.update(norm.to_le_bytes());
+                hasher.update(match disp {
+                    ViaStateDisposition::Carried => b":C,",
+                    ViaStateDisposition::Omitted => b":O,",
+                });
+            }
+        }
+    }
 
     visiting.remove(&fid);
     let digest = hex_encode(&hasher.finalize());
@@ -1540,8 +1651,12 @@ fn hash_sir_expr(
                 }
             }
             for a in args {
-                hasher.update(b",");
-                hash_sir_expr(a, locals, next_idx, fn_map, memo, visiting, hasher);
+                hasher.update(if a.is_inout {
+                    b",inout:".as_slice()
+                } else {
+                    b",".as_slice()
+                });
+                hash_sir_expr(&a.expr, locals, next_idx, fn_map, memo, visiting, hasher);
             }
             hasher.update(b")");
         }
@@ -1565,6 +1680,13 @@ fn hash_sir_expr(
             }
             TypedContainerOp::ListContains { list, elem } => {
                 hasher.update(b"LHas(");
+                hash_sir_expr(list, locals, next_idx, fn_map, memo, visiting, hasher);
+                hasher.update(b",");
+                hash_sir_expr(elem, locals, next_idx, fn_map, memo, visiting, hasher);
+                hasher.update(b")");
+            }
+            TypedContainerOp::ListPush { list, elem } => {
+                hasher.update(b"LPush(");
                 hash_sir_expr(list, locals, next_idx, fn_map, memo, visiting, hasher);
                 hasher.update(b",");
                 hash_sir_expr(elem, locals, next_idx, fn_map, memo, visiting, hasher);
@@ -1641,6 +1763,13 @@ fn hash_sir_expr(
                 hash_sir_expr(key, locals, next_idx, fn_map, memo, visiting, hasher);
                 hasher.update(b",");
                 hash_sir_expr(val, locals, next_idx, fn_map, memo, visiting, hasher);
+                hasher.update(b")");
+            }
+            TypedContainerOp::MapRemove { map, key } => {
+                hasher.update(b"MRem(");
+                hash_sir_expr(map, locals, next_idx, fn_map, memo, visiting, hasher);
+                hasher.update(b",");
+                hash_sir_expr(key, locals, next_idx, fn_map, memo, visiting, hasher);
                 hasher.update(b")");
             }
             TypedContainerOp::MapKeys(a) => {

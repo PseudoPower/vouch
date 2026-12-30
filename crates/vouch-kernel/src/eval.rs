@@ -194,6 +194,41 @@ fn eval_term(
                     }
                     Ok(VclValue::Int(a % b))
                 }
+                (VclBinOp::Add, VclValue::U64(a), VclValue::U64(b)) => a
+                    .checked_add(b)
+                    .map(VclValue::U64)
+                    .ok_or_else(|| KernelError::StuckDomainError {
+                        op: "u64_add",
+                        origin: origin.clone(),
+                    }),
+                (VclBinOp::Sub, VclValue::U64(a), VclValue::U64(b)) => a
+                    .checked_sub(b)
+                    .map(VclValue::U64)
+                    .ok_or_else(|| KernelError::StuckDomainError {
+                        op: "u64_sub",
+                        origin: origin.clone(),
+                    }),
+                (VclBinOp::Mul, VclValue::U64(a), VclValue::U64(b)) => a
+                    .checked_mul(b)
+                    .map(VclValue::U64)
+                    .ok_or_else(|| KernelError::StuckDomainError {
+                        op: "u64_mul",
+                        origin: origin.clone(),
+                    }),
+                (VclBinOp::Div, VclValue::U64(a), VclValue::U64(b)) => a
+                    .checked_div(b)
+                    .map(VclValue::U64)
+                    .ok_or_else(|| KernelError::StuckDomainError {
+                        op: "u64_div",
+                        origin: rhs.origin().cloned().or_else(|| origin.clone()),
+                    }),
+                (VclBinOp::Mod, VclValue::U64(a), VclValue::U64(b)) => a
+                    .checked_rem(b)
+                    .map(VclValue::U64)
+                    .ok_or_else(|| KernelError::StuckDomainError {
+                        op: "u64_rem",
+                        origin: rhs.origin().cloned().or_else(|| origin.clone()),
+                    }),
                 (VclBinOp::Eq, a, b) => Ok(VclValue::Bool(a == b)),
                 (VclBinOp::Ne, a, b) => Ok(VclValue::Bool(a != b)),
                 (VclBinOp::Lt, VclValue::Int(a), VclValue::Int(b)) => Ok(VclValue::Bool(a < b)),
@@ -698,6 +733,15 @@ fn eval_container_op(
             let ev = eval_term(env, elem, locals, fuel, limit)?;
             Ok(VclValue::Bool(items.contains(&ev)))
         }
+        VclContainerOp::ListPush { list, elem } => {
+            let VclValue::List { elem_ty, mut items } = eval_term(env, list, locals, fuel, limit)?
+            else {
+                unreachable!()
+            };
+            let ev = eval_term(env, elem, locals, fuel, limit)?;
+            items.push(ev);
+            Ok(VclValue::List { elem_ty, items })
+        }
         VclContainerOp::ListSumInt { list } => {
             let VclValue::List { items, .. } = eval_term(env, list, locals, fuel, limit)? else {
                 unreachable!()
@@ -749,6 +793,23 @@ fn eval_container_op(
             let kv = eval_term(env, key, locals, fuel, limit)?;
             let vv = eval_term(env, val, locals, fuel, limit)?;
             entries.insert(kv, vv);
+            Ok(VclValue::Map {
+                key_ty,
+                val_ty,
+                entries,
+            })
+        }
+        VclContainerOp::MapRemove { map, key } => {
+            let VclValue::Map {
+                key_ty,
+                val_ty,
+                mut entries,
+            } = eval_term(env, map, locals, fuel, limit)?
+            else {
+                unreachable!()
+            };
+            let kv = eval_term(env, key, locals, fuel, limit)?;
+            entries.remove(&kv);
             Ok(VclValue::Map {
                 key_ty,
                 val_ty,

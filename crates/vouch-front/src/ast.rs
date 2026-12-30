@@ -131,8 +131,15 @@ pub struct EnumDeclAst {
     pub span: Span,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum ParamMode {
+    In,
+    InOut,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParamAst {
+    pub mode: ParamMode,
     pub name: String,
     pub name_span: Span,
     pub ty: TypeAst,
@@ -148,9 +155,20 @@ pub struct EnsuresAst {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViaClauseAst {
+    pub ret_binder: String,
+    pub ret_binder_span: Span,
+    pub arms: Vec<MatchArmAst>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImplementsAst {
     pub contract_name: String,
+    pub contract_span: Span,
     pub version: Option<String>,
+    pub contract_args: Option<Vec<ExprAst>>,
+    pub via: Option<ViaClauseAst>,
     pub span: Span,
 }
 
@@ -336,6 +354,13 @@ pub enum StmtAst {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallArgAst {
+    pub is_inout: bool,
+    pub expr: ExprAst,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExprAst {
     IntLit {
         value: BigInt,
@@ -353,11 +378,15 @@ pub enum ExprAst {
         name: String,
         span: Span,
     },
+    Old {
+        expr: Box<ExprAst>,
+        span: Span,
+    },
     PathCall {
         qualifier: Option<String>,
         name: String,
         name_span: Span,
-        args: Vec<ExprAst>,
+        args: Vec<CallArgAst>,
         span: Span,
     },
     PathUnit {
@@ -450,6 +479,7 @@ impl ExprAst {
             | ExprAst::U64Lit { span, .. }
             | ExprAst::BoolLit { span, .. }
             | ExprAst::Var { span, .. }
+            | ExprAst::Old { span, .. }
             | ExprAst::PathCall { span, .. }
             | ExprAst::PathUnit { span, .. }
             | ExprAst::Tuple { span, .. }

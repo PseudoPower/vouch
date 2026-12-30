@@ -180,6 +180,9 @@ pub enum DiagCode {
     E0210VersionMismatch,
     E0211ImmutableAssignment,
     E0212NonExhaustiveMatch,
+    E0213InOutAliasing,
+    E0214InvalidInOut,
+    E0215InvalidViaClause,
     E0301KernelAdmission,
 }
 
@@ -203,6 +206,9 @@ impl DiagCode {
             DiagCode::E0210VersionMismatch => "E0210",
             DiagCode::E0211ImmutableAssignment => "E0211",
             DiagCode::E0212NonExhaustiveMatch => "E0212",
+            DiagCode::E0213InOutAliasing => "E0213",
+            DiagCode::E0214InvalidInOut => "E0214",
+            DiagCode::E0215InvalidViaClause => "E0215",
             DiagCode::E0301KernelAdmission => "E0301",
         }
     }

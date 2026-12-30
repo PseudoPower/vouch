@@ -9,7 +9,8 @@ use serde::Serialize;
 
 use vouch_explore::{
     CheckFinding, CheckReport, OutputDomainSpec, ProbeFinding, ProbeReport, ScalarDomain,
-    SearchBudget, SirValue, check_candidate, diff_candidates, evaluate_function, probe_contract,
+    SearchBudget, SirValue, check_candidate, diff_candidates, evaluate_candidate_via,
+    evaluate_function, probe_contract,
 };
 use vouch_front::ast::ValType;
 use vouch_front::span::{DiagCode, Diagnostic, SourceLocation, SourceMap};
@@ -19,6 +20,7 @@ use vouch_kernel::{
 };
 use vouch_lower::{
     lower_decision_goal, lower_function_env, lower_val_type, make_closed_value_goal,
+    make_closed_via_goal,
 };
 use vouch_sir::{SirFunction, SirModule, compile};
 
@@ -28,6 +30,11 @@ use crate::domain::{load_toml_domains, parse_inline_input_domain, parse_scalar_d
 pub enum OutputFormat {
     Text,
     Json,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CodegenTarget {
+    Rust,
 }
 
 #[derive(Debug, Parser)]
@@ -121,6 +128,10 @@ pub enum Command {
         #[arg(long)]
         new_target: Option<String>,
 
+        /// Additional shared spec/type files loaded alongside both `old_file` and `new_file`.
+        #[arg(long)]
+        shared: Vec<PathBuf>,
+
         #[arg(long, allow_hyphen_values = true)]
         input: Option<String>,
 
@@ -153,6 +164,18 @@ pub enum Command {
 
         #[arg(required = true)]
         files: Vec<PathBuf>,
+    },
+
+    /// Lower executable Vouch definitions through VIR and emit target-language source code.
+    Codegen {
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+
+        #[arg(long, value_enum)]
+        target: CodegenTarget,
+
+        #[arg(short = 'o', long)]
+        output: Option<PathBuf>,
     },
 }
 
@@ -268,6 +291,7 @@ fn execute_cli(cli: Cli) -> CliOutcome {
             new_file,
             target,
             new_target,
+            shared,
             input,
             domain,
             decisions,
@@ -277,6 +301,7 @@ fn execute_cli(cli: Cli) -> CliOutcome {
             format,
             &old_file,
             &new_file,
+            &shared,
             &target,
             new_target.as_deref().unwrap_or(&target),
             input.as_deref(),
@@ -296,6 +321,11 @@ fn execute_cli(cli: Cli) -> CliOutcome {
             no_cache: _,
             files,
         } => exec_audit(format, &files, decisions.as_deref(), &show, fuel),
+        Command::Codegen {
+            files,
+            target,
+            output,
+        } => exec_codegen(format, &files, target, output.as_deref()),
     }
 }
 
@@ -736,6 +766,13 @@ fn exec_check(
             }
         };
 
+        let cert_target_def = lowered.via_dec_eval_def.unwrap_or(lowered.target_def);
+        let bound_contract_ret_ty: Option<&ValType> = target_fn
+            .via
+            .as_ref()
+            .and_then(|v| module.contract(v.contract_id))
+            .map(|c| &c.ret_ty);
+
         for (dec, goal) in dec_goals {
             let empty = BTreeMap::new();
             let x_sir: Vec<SirValue> = dec
@@ -760,6 +797,151 @@ fn exec_check(
                 None,
             )
             .ok();
+
+            if let (Some(_via), Some(c_ret_ty)) = (&target_fn.via, bound_contract_ret_ty) {
+                let via_eval_opt = if x_sir.len() == dec.inputs.len() {
+                    evaluate_candidate_via(&module, target_fn, &x_sir, budget.fuel_per_eval).ok()
+                } else {
+                    None
+                };
+
+                match check_eval_eq(&admitted, &goal, budget.fuel_per_eval) {
+                    Ok(cert) => {
+                        if let Err(bind_err) = verify_certificate_binding(
+                            &cert,
+                            &goal.goal_id,
+                            &admitted,
+                            cert_target_def,
+                        ) {
+                            return render_divergence(format, &bind_err);
+                        }
+                        if let Some(ve) = &via_eval_opt {
+                            let expected_sir_tuple = match (&ve.projected, ve.adapter_ok) {
+                                (Some(proj), true) => Some(VclValue::Tuple(vec![
+                                    VclValue::Bool(true),
+                                    sir_to_vcl_val(proj, c_ret_ty),
+                                ])),
+                                _ => None,
+                            };
+                            if expected_sir_tuple.as_ref() != Some(&cert.canonical_value) {
+                                return render_divergence(
+                                    format,
+                                    &format!(
+                                        "dual-eval divergence on '{}': SIR adapter_ok={} raw={} inout_after={:?}, VCL={}",
+                                        dec.name,
+                                        ve.adapter_ok,
+                                        ve.raw_return,
+                                        ve.inout_after,
+                                        cert.canonical_value
+                                    ),
+                                );
+                            }
+                        }
+                        if report.finding == CheckFinding::Falsified
+                            && let Some(fail) = &report.failure
+                            && (fail.kind == "DecisionMismatch" || fail.kind == "AdapterOkViolated")
+                            && (fail.condition == format!("decision {}", dec.name)
+                                || fail.adapter_ok == Some(false))
+                        {
+                            // Only treat as divergence if SIR failed this same DEC input!
+                            if via_eval_opt.as_ref().is_some_and(|ve| !ve.adapter_ok) {
+                                return render_divergence(
+                                    format,
+                                    &format!(
+                                        "SIR reported AdapterOkViolated on '{}' while VCL proved it",
+                                        dec.name
+                                    ),
+                                );
+                            }
+                        }
+                        dec_verifications.push(DecisionDualVerification {
+                            decision: dec.name.clone(),
+                            goal_id: cert.goal_id.clone(),
+                            sir_result: via_eval_opt
+                                .as_ref()
+                                .and_then(|ve| ve.projected.as_ref())
+                                .map(ToString::to_string)
+                                .unwrap_or_else(|| "<unavailable>".to_string()),
+                            vcl_result: cert.canonical_value.to_string(),
+                            dec_expect: dec_expect_sir
+                                .as_ref()
+                                .map(ToString::to_string)
+                                .unwrap_or_else(|| "<unavailable>".to_string()),
+                            evidence_scope:
+                                "ClosedInputEvalEq (single closed DEC input + AdapterOk only; not universal Proved)"
+                                    .to_string(),
+                            raw_return: via_eval_opt.as_ref().map(|ve| ve.raw_return.to_string()),
+                            inout_after: via_eval_opt.as_ref().map(|ve| ve.inout_after.clone()),
+                            adapter_ok: via_eval_opt.as_ref().map(|ve| ve.adapter_ok),
+                            projected_output: via_eval_opt
+                                .as_ref()
+                                .and_then(|ve| ve.projected.as_ref())
+                                .map(ToString::to_string),
+                        });
+                        kernel_certs.push(cert);
+                    }
+                    Err(KernelError::EvalNotEqual {
+                        lhs_value,
+                        rhs_value,
+                        ..
+                    }) => {
+                        if let Some(ve) = &via_eval_opt
+                            && let VclValue::Tuple(items) = lhs_value.as_ref()
+                            && items.len() == 2
+                            && let VclValue::Bool(vcl_ok) = items[0]
+                        {
+                            let vcl_obs = &items[1];
+                            if ve.adapter_ok != vcl_ok {
+                                return render_divergence(
+                                    format,
+                                    &format!(
+                                        "dual-eval AdapterOk divergence on '{}': SIR adapter_ok={}, VCL={} (expect={})",
+                                        dec.name, ve.adapter_ok, lhs_value, rhs_value
+                                    ),
+                                );
+                            }
+                            if ve.adapter_ok
+                                && let Some(proj) = &ve.projected
+                                && sir_to_vcl_val(proj, c_ret_ty) != *vcl_obs
+                            {
+                                return render_divergence(
+                                    format,
+                                    &format!(
+                                        "dual-eval observation divergence on '{}': SIR={}, VCL={} (expect={})",
+                                        dec.name, proj, vcl_obs, rhs_value
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                    Err(KernelError::GoalBindingMismatch { reason }) => {
+                        return render_divergence(format, &reason);
+                    }
+                    Err(KernelError::BudgetExhausted { .. }) => {
+                        let mut budget_report = report.clone();
+                        budget_report.finding = CheckFinding::BudgetExhausted;
+                        return render_check_output(
+                            format,
+                            &sm,
+                            &budget_report,
+                            3,
+                            &kernel_certs,
+                            &dec_verifications,
+                            &rendered_vcl,
+                        );
+                    }
+                    Err(other) => {
+                        let diag = Diagnostic::new(
+                            DiagCode::E0301KernelAdmission,
+                            other.to_string(),
+                            Some(dec.span),
+                        );
+                        return render_diagnostics(format, Some(&sm), &[diag]);
+                    }
+                }
+                continue;
+            }
+
             let sir_eval_opt = if x_sir.len() == dec.inputs.len() {
                 evaluate_function(&module, target_fn.id, &x_sir, budget.fuel_per_eval)
                     .ok()
@@ -814,6 +996,10 @@ fn exec_check(
                         evidence_scope:
                             "ClosedInputEvalEq (single closed DEC input only; not universal Proved)"
                                 .to_string(),
+                        raw_return: None,
+                        inout_after: None,
+                        adapter_ok: None,
+                        projected_output: None,
                     });
                     kernel_certs.push(cert);
                 }
@@ -863,53 +1049,176 @@ fn exec_check(
 
         if let Some(dom) = &input_domain {
             let (points, _) = dom.enumerate_bounded(budget.max_inputs);
-            for (idx, x) in points.iter().enumerate() {
-                if let Ok((sir_val, _)) =
-                    evaluate_function(&module, target_fn.id, x, budget.fuel_per_eval)
-                {
-                    let vcl_args: Vec<VclValue> = x
+            if let (Some(via), Some(contract)) = (
+                &target_fn.via,
+                target_fn
+                    .via
+                    .as_ref()
+                    .and_then(|v| module.contract(v.contract_id)),
+            ) {
+                for (idx, x) in points.iter().enumerate() {
+                    let contract_x: Vec<SirValue> = via
+                        .contract_param_map
                         .iter()
-                        .zip(&target_fn.params)
-                        .map(|(v, p)| sir_to_vcl_val(v, &p.ty))
+                        .map(|&cand_idx| x[cand_idx].clone())
                         .collect();
-                    let goal = make_closed_value_goal(
-                        format!("{}::point_{idx}", target_fn.name),
+                    if let Ok(ve) = evaluate_candidate_via(
+                        &module,
                         target_fn,
-                        &vcl_args,
-                        sir_to_vcl_val(&sir_val, &target_fn.ret_ty),
-                    );
-                    match check_eval_eq(&admitted, &goal, budget.fuel_per_eval) {
-                        Ok(cert) => {
-                            if let Err(bind_err) = verify_certificate_binding(
-                                &cert,
-                                &goal.goal_id,
+                        &contract_x,
+                        budget.fuel_per_eval,
+                    ) {
+                        let vcl_args: Vec<VclValue> = contract_x
+                            .iter()
+                            .zip(&contract.params)
+                            .map(|(v, p)| sir_to_vcl_val(v, &p.ty))
+                            .collect();
+                        if let Some(proj) = &ve.projected {
+                            let goal = make_closed_via_goal(
+                                format!("{}::point_{idx}", target_fn.name),
+                                cert_target_def,
+                                target_fn.version.clone(),
+                                &vcl_args,
+                                ve.adapter_ok,
+                                sir_to_vcl_val(proj, &contract.ret_ty),
+                            );
+                            match check_eval_eq(&admitted, &goal, budget.fuel_per_eval) {
+                                Ok(cert) => {
+                                    if let Err(bind_err) = verify_certificate_binding(
+                                        &cert,
+                                        &goal.goal_id,
+                                        &admitted,
+                                        cert_target_def,
+                                    ) {
+                                        return render_divergence(format, &bind_err);
+                                    }
+                                    if kernel_certs.is_empty() && idx == 0 {
+                                        kernel_certs.push(cert);
+                                    }
+                                }
+                                Err(KernelError::BudgetExhausted { .. }) => {
+                                    let mut budget_report = report.clone();
+                                    budget_report.finding = CheckFinding::BudgetExhausted;
+                                    return render_check_output(
+                                        format,
+                                        &sm,
+                                        &budget_report,
+                                        3,
+                                        &kernel_certs,
+                                        &dec_verifications,
+                                        &rendered_vcl,
+                                    );
+                                }
+                                Err(e) => {
+                                    return render_divergence(
+                                        format,
+                                        &format!(
+                                            "dual-eval divergence at point #{idx} ({x:?}): {e}"
+                                        ),
+                                    );
+                                }
+                            }
+                        } else {
+                            let call_term = vouch_kernel::VclTerm::Call {
+                                callee: cert_target_def,
+                                args: vcl_args
+                                    .into_iter()
+                                    .map(|value| vouch_kernel::VclTerm::Lit {
+                                        value,
+                                        origin: None,
+                                    })
+                                    .collect(),
+                                origin: None,
+                            };
+                            match vouch_kernel::eval_closed(
                                 &admitted,
-                                lowered.target_def,
+                                &call_term,
+                                budget.fuel_per_eval,
                             ) {
-                                return render_divergence(format, &bind_err);
-                            }
-                            if kernel_certs.is_empty() && idx == 0 {
-                                kernel_certs.push(cert);
+                                Ok((VclValue::Tuple(items), _))
+                                    if items.first() == Some(&VclValue::Bool(false)) => {}
+                                Ok((other, _)) => {
+                                    return render_divergence(
+                                        format,
+                                        &format!(
+                                            "dual-eval AdapterOk divergence at point #{idx}: SIR adapter_ok=false, VCL={other}"
+                                        ),
+                                    );
+                                }
+                                Err(KernelError::BudgetExhausted { .. }) => {
+                                    let mut budget_report = report.clone();
+                                    budget_report.finding = CheckFinding::BudgetExhausted;
+                                    return render_check_output(
+                                        format,
+                                        &sm,
+                                        &budget_report,
+                                        3,
+                                        &kernel_certs,
+                                        &dec_verifications,
+                                        &rendered_vcl,
+                                    );
+                                }
+                                Err(e) => {
+                                    return render_divergence(
+                                        format,
+                                        &format!(
+                                            "dual-eval divergence at point #{idx} ({x:?}): {e}"
+                                        ),
+                                    );
+                                }
                             }
                         }
-                        Err(KernelError::BudgetExhausted { .. }) => {
-                            let mut budget_report = report.clone();
-                            budget_report.finding = CheckFinding::BudgetExhausted;
-                            return render_check_output(
-                                format,
-                                &sm,
-                                &budget_report,
-                                3,
-                                &kernel_certs,
-                                &dec_verifications,
-                                &rendered_vcl,
-                            );
-                        }
-                        Err(e) => {
-                            return render_divergence(
-                                format,
-                                &format!("dual-eval divergence at point #{idx} ({x:?}): {e}"),
-                            );
+                    }
+                }
+            } else {
+                for (idx, x) in points.iter().enumerate() {
+                    if let Ok((sir_val, _)) =
+                        evaluate_function(&module, target_fn.id, x, budget.fuel_per_eval)
+                    {
+                        let vcl_args: Vec<VclValue> = x
+                            .iter()
+                            .zip(&target_fn.params)
+                            .map(|(v, p)| sir_to_vcl_val(v, &p.ty))
+                            .collect();
+                        let goal = make_closed_value_goal(
+                            format!("{}::point_{idx}", target_fn.name),
+                            target_fn,
+                            &vcl_args,
+                            sir_to_vcl_val(&sir_val, &target_fn.ret_ty),
+                        );
+                        match check_eval_eq(&admitted, &goal, budget.fuel_per_eval) {
+                            Ok(cert) => {
+                                if let Err(bind_err) = verify_certificate_binding(
+                                    &cert,
+                                    &goal.goal_id,
+                                    &admitted,
+                                    lowered.target_def,
+                                ) {
+                                    return render_divergence(format, &bind_err);
+                                }
+                                if kernel_certs.is_empty() && idx == 0 {
+                                    kernel_certs.push(cert);
+                                }
+                            }
+                            Err(KernelError::BudgetExhausted { .. }) => {
+                                let mut budget_report = report.clone();
+                                budget_report.finding = CheckFinding::BudgetExhausted;
+                                return render_check_output(
+                                    format,
+                                    &sm,
+                                    &budget_report,
+                                    3,
+                                    &kernel_certs,
+                                    &dec_verifications,
+                                    &rendered_vcl,
+                                );
+                            }
+                            Err(e) => {
+                                return render_divergence(
+                                    format,
+                                    &format!("dual-eval divergence at point #{idx} ({x:?}): {e}"),
+                                );
+                            }
                         }
                     }
                 }
@@ -956,6 +1265,14 @@ pub struct DecisionDualVerification {
     pub vcl_result: String,
     pub dec_expect: String,
     pub evidence_scope: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw_return: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inout_after: Option<BTreeMap<String, SirValue>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adapter_ok: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub projected_output: Option<String>,
 }
 
 /// Outer certificate-to-request binding verifier (`s0-k0-implementation-plan.md` §§2, 5).
@@ -1246,6 +1563,25 @@ fn render_check_output(
                     .join(", ");
                 let _ = writeln!(&mut out, "  failure kind: {}", fail.kind);
                 let _ = writeln!(&mut out, "  input: ({inp_str})");
+                if let Some(raw_r) = &fail.raw_return {
+                    let _ = writeln!(&mut out, "  raw return: {raw_r}");
+                }
+                if let Some(inouts) = &fail.inout_after
+                    && !inouts.is_empty()
+                {
+                    let io_str = inouts
+                        .iter()
+                        .map(|(k, v)| format!("{k}={v}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let _ = writeln!(&mut out, "  inout after: ({io_str})");
+                }
+                if let Some(ok) = fail.adapter_ok {
+                    let _ = writeln!(&mut out, "  adapter_ok: {ok}");
+                }
+                if let Some(proj) = &fail.projected_output {
+                    let _ = writeln!(&mut out, "  projected output: {proj}");
+                }
                 if let Some(act) = &fail.actual_output {
                     let _ = writeln!(&mut out, "  actual output: {act}");
                 }
@@ -1269,6 +1605,22 @@ fn render_check_output(
                         "  decision {} [goal={}]:",
                         dv.decision, dv.goal_id
                     );
+                    if let Some(raw_r) = &dv.raw_return {
+                        let _ = writeln!(&mut out, "    raw return: {raw_r}");
+                    }
+                    if let Some(inouts) = &dv.inout_after
+                        && !inouts.is_empty()
+                    {
+                        let io_str = inouts
+                            .iter()
+                            .map(|(k, v)| format!("{k}={v}"))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let _ = writeln!(&mut out, "    inout after: ({io_str})");
+                    }
+                    if let Some(ok) = dv.adapter_ok {
+                        let _ = writeln!(&mut out, "    adapter_ok: {ok}");
+                    }
                     let _ = writeln!(&mut out, "    SIR result: {}", dv.sir_result);
                     let _ = writeln!(&mut out, "    VCL result: {}", dv.vcl_result);
                     let _ = writeln!(&mut out, "    DEC expect: {}", dv.dec_expect);
@@ -1362,11 +1714,24 @@ fn types_structurally_compatible(
     }
 }
 
+fn effective_observable_sig<'a>(
+    module: &'a SirModule,
+    func: &'a SirFunction,
+) -> (&'a [vouch_sir::SirParam], &'a ValType) {
+    if let Some(via) = &func.via
+        && let Some(c) = module.contract(via.contract_id)
+    {
+        return (&c.params, &c.ret_ty);
+    }
+    (&func.params, &func.ret_ty)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn exec_diff(
     format: OutputFormat,
     old_file: &Path,
     new_file: &Path,
+    shared_files: &[PathBuf],
     old_target: &str,
     new_target: &str,
     inline_input: Option<&str>,
@@ -1374,8 +1739,14 @@ fn exec_diff(
     decisions_path: Option<&Path>,
     budget: SearchBudget,
 ) -> CliOutcome {
-    let mut old_paths = vec![old_file.to_path_buf()];
-    let new_paths = vec![new_file.to_path_buf()];
+    let mut old_paths: Vec<PathBuf> = shared_files.to_vec();
+    if !old_paths.iter().any(|p| p == old_file) {
+        old_paths.push(old_file.to_path_buf());
+    }
+    let mut new_paths: Vec<PathBuf> = shared_files.to_vec();
+    if !new_paths.iter().any(|p| p == new_file) {
+        new_paths.push(new_file.to_path_buf());
+    }
     if let Some(dp) = decisions_path {
         old_paths.push(dp.to_path_buf());
     }
@@ -1417,13 +1788,14 @@ fn exec_diff(
         return render_diagnostics(format, Some(&new_sm), &[d]);
     };
 
-    let params_ok = old_fn.params.len() == new_fn.params.len()
-        && old_fn
-            .params
+    let (old_eff_params, old_eff_ret) = effective_observable_sig(&old_mod, old_fn);
+    let (new_eff_params, new_eff_ret) = effective_observable_sig(&new_mod, new_fn);
+    let params_ok = old_eff_params.len() == new_eff_params.len()
+        && old_eff_params
             .iter()
-            .zip(&new_fn.params)
+            .zip(new_eff_params)
             .all(|(pa, pb)| types_structurally_compatible(&old_mod, &pa.ty, &new_mod, &pb.ty));
-    let ret_ok = types_structurally_compatible(&old_mod, &old_fn.ret_ty, &new_mod, &new_fn.ret_ty);
+    let ret_ok = types_structurally_compatible(&old_mod, old_eff_ret, &new_mod, new_eff_ret);
     if !params_ok || !ret_ok {
         let d = Diagnostic::new(
             DiagCode::E0206SignatureMismatch,
@@ -1445,7 +1817,7 @@ fn exec_diff(
                 return render_diagnostics(format, Some(&old_sm), &[d]);
             }
         };
-        match load_toml_domains(&old_mod, &raw, &old_fn.params, None) {
+        match load_toml_domains(&old_mod, &raw, old_eff_params, None) {
             Ok(l) => l.input,
             Err(d) => return render_diagnostics(format, Some(&old_sm), &[d]),
         }
@@ -1454,7 +1826,7 @@ fn exec_diff(
     };
 
     let input_domain = if let Some(raw_in) = inline_input {
-        match parse_inline_input_domain(raw_in, &old_fn.params) {
+        match parse_inline_input_domain(raw_in, old_eff_params) {
             Ok(d) => Some(d),
             Err(diag) => return render_diagnostics(format, Some(&old_sm), &[diag]),
         }
@@ -1637,12 +2009,13 @@ fn exec_audit(
         }
     };
 
+    let cert_target_def = lowered.via_dec_eval_def.unwrap_or(lowered.target_def);
     let mut closed_goal_results = Vec::new();
     for (dec_name, goal) in &dec_goals {
         match check_eval_eq(&admitted, goal, fuel) {
             Ok(cert) => {
                 if let Err(bind_err) =
-                    verify_certificate_binding(&cert, &goal.goal_id, &admitted, lowered.target_def)
+                    verify_certificate_binding(&cert, &goal.goal_id, &admitted, cert_target_def)
                 {
                     return render_divergence(format, &bind_err);
                 }
@@ -1681,7 +2054,16 @@ fn exec_audit(
                 "command": "audit",
                 "target": target_fn.name,
                 "vcl_version": vouch_kernel::VCL_VERSION,
-                "trusted_dependencies": ["vouch-kernel (vcl-k0-v2)", "vouch-lower (first-order SIR->VCL)"],
+                "trusted_dependencies": [
+                    format!("vouch-kernel ({})", vouch_kernel::VCL_VERSION),
+                    "vouch-lower (first-order SIR->VCL)",
+                ],
+                "execution_dependencies": [
+                    format!("vouch-vir ({})", vouch_vir::VIR_VERSION),
+                    "vouch-codegen-rust",
+                    "vouch-rt",
+                    "rustc",
+                ],
                 "target_digest": adef.digest,
                 "env_digest": admitted.env_digest(),
                 "closed_goals": closed_goal_results,
@@ -1710,6 +2092,11 @@ fn exec_audit(
                 "  trusted dependencies: vouch-kernel ({}), vouch-lower",
                 vouch_kernel::VCL_VERSION
             );
+            let _ = writeln!(
+                &mut out,
+                "  execution dependencies (codegen): vouch-vir ({}), vouch-codegen-rust, vouch-rt, rustc",
+                vouch_vir::VIR_VERSION
+            );
             for cg in &closed_goal_results {
                 let _ = writeln!(
                     &mut out,
@@ -1733,6 +2120,111 @@ fn exec_audit(
                 exit_code: 0,
                 stdout: out,
                 stderr: String::new(),
+            }
+        }
+    }
+}
+
+fn exec_codegen(
+    format: OutputFormat,
+    files: &[PathBuf],
+    target: CodegenTarget,
+    output_path: Option<&Path>,
+) -> CliOutcome {
+    let sources = match load_source_files(files) {
+        Ok(s) => s,
+        Err(d) => return render_diagnostics(format, None, &[d]),
+    };
+    let (sm, sir_res) = compile(&sources);
+    let module = match sir_res {
+        Ok(m) => m,
+        Err(diags) => return render_diagnostics(format, Some(&sm), &diags),
+    };
+
+    let vir = match vouch_vir::lower_sir_to_vir(&module) {
+        Ok(v) => v,
+        Err(e) => {
+            let d = Diagnostic::new(DiagCode::E0301KernelAdmission, e.to_string(), None);
+            return render_diagnostics(format, Some(&sm), &[d]);
+        }
+    };
+
+    let (target_name, generated) = match target {
+        CodegenTarget::Rust => ("rust", vouch_codegen_rust::emit_rust(&vir)),
+    };
+
+    if let Some(out_path) = output_path {
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty()
+            && let Err(e) = fs::create_dir_all(parent)
+        {
+            let d = Diagnostic::new(
+                DiagCode::E0001IoOrCli,
+                format!("failed to create directory '{}': {e}", parent.display()),
+                None,
+            );
+            return render_diagnostics(format, None, &[d]);
+        }
+        if let Err(e) = fs::write(out_path, &generated) {
+            let d = Diagnostic::new(
+                DiagCode::E0001IoOrCli,
+                format!("failed to write '{}': {e}", out_path.display()),
+                None,
+            );
+            return render_diagnostics(format, None, &[d]);
+        }
+    }
+
+    let vir_digest = vir.digest();
+    let fn_names: Vec<&str> = vir.functions.iter().map(|f| f.name.as_str()).collect();
+
+    match format {
+        OutputFormat::Json => {
+            let mut payload = serde_json::json!({
+                "command": "codegen",
+                "target": target_name,
+                "output_path": output_path.map(|p| p.display().to_string()),
+                "vir_version": vir.vir_version,
+                "vir_digest": vir_digest,
+                "functions": fn_names,
+                "execution_dependencies": [
+                    format!("vouch-vir ({})", vouch_vir::VIR_VERSION),
+                    "vouch-codegen-rust",
+                    "vouch-rt",
+                    "rustc",
+                ],
+                "exit_code": 0,
+            });
+            if output_path.is_none()
+                && let Some(obj) = payload.as_object_mut()
+            {
+                obj.insert("source".to_string(), serde_json::json!(generated));
+            }
+            CliOutcome {
+                exit_code: 0,
+                stdout: serde_json::to_string_pretty(&payload).unwrap() + "\n",
+                stderr: String::new(),
+            }
+        }
+        OutputFormat::Text => {
+            if let Some(out_path) = output_path {
+                CliOutcome {
+                    exit_code: 0,
+                    stdout: format!(
+                        "codegen {target_name} => {} (vir={}, digest={}, functions={})\n",
+                        out_path.display(),
+                        vir.vir_version,
+                        &vir_digest[..12],
+                        fn_names.join(", ")
+                    ),
+                    stderr: String::new(),
+                }
+            } else {
+                CliOutcome {
+                    exit_code: 0,
+                    stdout: generated,
+                    stderr: String::new(),
+                }
             }
         }
     }

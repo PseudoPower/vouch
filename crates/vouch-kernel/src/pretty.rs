@@ -198,6 +198,11 @@ pub fn format_term(term: &VclTerm, env: &VclEnv, var_names: &BTreeMap<VarId, Str
                 format_term(list, env, var_names),
                 format_term(elem, env, var_names)
             ),
+            VclContainerOp::ListPush { list, elem } => format!(
+                "list_push({}, {})",
+                format_term(list, env, var_names),
+                format_term(elem, env, var_names)
+            ),
             VclContainerOp::ListSumInt { list } => {
                 format!("list_sum({})", format_term(list, env, var_names))
             }
@@ -219,6 +224,11 @@ pub fn format_term(term: &VclTerm, env: &VclEnv, var_names: &BTreeMap<VarId, Str
                 format_term(map, env, var_names),
                 format_term(key, env, var_names),
                 format_term(val, env, var_names)
+            ),
+            VclContainerOp::MapRemove { map, key } => format!(
+                "map_remove({}, {})",
+                format_term(map, env, var_names),
+                format_term(key, env, var_names)
             ),
             VclContainerOp::MapKeys { map } => {
                 format!("map_keys({})", format_term(map, env, var_names))

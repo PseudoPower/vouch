@@ -52,8 +52,48 @@ pub struct TypedEnumDecl {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TypedParam {
     pub id: LocalId,
+    pub mode: ParamMode,
     pub name: String,
     pub ty: ValType,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TypedCallArg {
+    pub is_inout: bool,
+    pub expr: TypedExpr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum ViaStateDisposition {
+    Carried,
+    Omitted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TypedViaArm {
+    pub pattern: TypedPattern,
+    pub guard: Option<TypedExpr>,
+    pub body: TypedExpr,
+    /// InOut params NOT carried in `body`; compiler enforces `param == old(param)`.
+    pub auto_preserve_inouts: Vec<LocalId>,
+    /// Disposition for each inout parameter of the function (in param order).
+    pub inout_dispositions: Vec<(LocalId, ViaStateDisposition)>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TypedViaClause {
+    pub contract_id: ContractId,
+    pub contract_version: Option<String>,
+    /// Mapping from each contract param index to candidate param index (validated bijective).
+    pub contract_param_map: Vec<usize>,
+    pub ret_binder_id: LocalId,
+    pub ret_binder_name: String,
+    /// Dedicated `LocalId` for `old(param)` for each `inout` param of the function: `(param_local_id, old_local_id)`.
+    pub old_param_locals: Vec<(LocalId, LocalId)>,
+    pub arms: Vec<TypedViaArm>,
     pub span: Span,
 }
 
@@ -100,6 +140,10 @@ pub enum TypedContainerOp {
         list: Box<TypedExpr>,
         elem: Box<TypedExpr>,
     },
+    ListPush {
+        list: Box<TypedExpr>,
+        elem: Box<TypedExpr>,
+    },
     ListSumInt(Box<TypedExpr>),
     ListMap {
         list: Box<TypedExpr>,
@@ -131,6 +175,10 @@ pub enum TypedContainerOp {
         map: Box<TypedExpr>,
         key: Box<TypedExpr>,
         val: Box<TypedExpr>,
+    },
+    MapRemove {
+        map: Box<TypedExpr>,
+        key: Box<TypedExpr>,
     },
     MapKeys(Box<TypedExpr>),
     MapValues(Box<TypedExpr>),
@@ -246,7 +294,7 @@ pub enum TypedExprKind {
         event_id: CallEventId,
         target: CallTarget,
         callee_name: String,
-        args: Vec<TypedExpr>,
+        args: Vec<TypedCallArg>,
     },
     ContainerOp(TypedContainerOp),
     Quantifier {
@@ -308,6 +356,7 @@ pub struct TypedFunction {
     pub ret_ty: ValType,
     pub requires: Vec<TypedExpr>,
     pub body: TypedExpr,
+    pub via: Option<TypedViaClause>,
     pub span: Span,
 }
 
@@ -358,6 +407,7 @@ struct ContractSig {
 #[derive(Debug, Clone)]
 struct FnSig {
     id: FnId,
+    param_modes: Vec<ParamMode>,
     param_tys: Vec<ValType>,
     ret_ty: ValType,
 }
@@ -371,10 +421,18 @@ struct LocalBinding {
 }
 
 #[derive(Debug, Clone, Copy)]
+enum OldContext<'a> {
+    Disallowed,
+    ViaGuard(&'a BTreeMap<String, (LocalId, ValType)>),
+    ViaBody,
+}
+
+#[derive(Debug, Clone, Copy)]
 struct CheckCtx<'a> {
     ret_ty: Option<&'a ValType>,
     law_target: Option<ContractId>,
     closure_depth: u32,
+    old_ctx: OldContext<'a>,
 }
 
 pub fn resolve_and_typecheck(files: &[FileAst]) -> Result<TypedProgram, Vec<Diagnostic>> {
@@ -725,6 +783,7 @@ impl Checker {
                         if !self.register_top_name(&c.name, c.name_span) {
                             continue;
                         }
+                        self.reject_inout_params(&c.params, "contract");
                         let Some(param_tys) = self.resolve_param_types(&c.params) else {
                             continue;
                         };
@@ -748,6 +807,7 @@ impl Checker {
                         if !self.register_top_name(&s.name, s.name_span) {
                             continue;
                         }
+                        self.reject_inout_params(&s.params, "spec");
                         let Some(param_tys) = self.resolve_param_types(&s.params) else {
                             continue;
                         };
@@ -769,6 +829,7 @@ impl Checker {
                         };
                         let fsig = FnSig {
                             id: fid,
+                            param_modes: vec![ParamMode::In; param_tys.len()],
                             param_tys,
                             ret_ty,
                         };
@@ -787,12 +848,14 @@ impl Checker {
                         let Some(ret_ty) = self.resolve_type(&f.ret_ty) else {
                             continue;
                         };
+                        let param_modes = f.params.iter().map(|p| p.mode).collect();
                         let fid = FnId(self.next_fn_id);
                         self.next_fn_id += 1;
                         self.fn_sigs.insert(
                             f.name.clone(),
                             FnSig {
                                 id: fid,
+                                param_modes,
                                 param_tys,
                                 ret_ty,
                             },
@@ -800,11 +863,27 @@ impl Checker {
                     }
                     ItemAst::Law(l) => {
                         let _ = self.register_top_name(&l.name, l.name_span);
+                        self.reject_inout_params(&l.params, "law");
                     }
                     ItemAst::Decision(d) => {
                         let _ = self.register_top_name(&d.name, d.name_span);
                     }
                 }
+            }
+        }
+    }
+
+    fn reject_inout_params(&mut self, params: &[ParamAst], item_kind: &str) {
+        for p in params {
+            if p.mode == ParamMode::InOut {
+                self.diags.push(Diagnostic::new(
+                    DiagCode::E0214InvalidInOut,
+                    format!(
+                        "`inout` parameter '{}' is not allowed on `{item_kind}`; only `fn` declarations may use `inout`",
+                        p.name
+                    ),
+                    Some(p.span),
+                ));
             }
         }
     }
@@ -846,12 +925,13 @@ impl Checker {
                 LocalBinding {
                     id,
                     ty: ty.clone(),
-                    mutable: false,
+                    mutable: p.mode == ParamMode::InOut,
                     closure_depth: 0,
                 },
             );
             out.push(TypedParam {
                 id,
+                mode: p.mode,
                 name: p.name.clone(),
                 ty,
                 span: p.span,
@@ -906,6 +986,7 @@ impl Checker {
             ret_ty: None,
             law_target: None,
             closure_depth: 0,
+            old_ctx: OldContext::Disallowed,
         };
         let mut requires = Vec::new();
         for req in &c.requires {
@@ -966,6 +1047,7 @@ impl Checker {
             ret_ty: None,
             law_target: None,
             closure_depth: 0,
+            old_ctx: OldContext::Disallowed,
         };
         let mut fn_requires = Vec::new();
         for req in &s.requires {
@@ -977,6 +1059,7 @@ impl Checker {
             ret_ty: Some(&csig.ret_ty),
             law_target: None,
             closure_depth: 0,
+            old_ctx: OldContext::Disallowed,
         };
         let Some(tbody) = self.check_expr_expect(&s.body, &fn_scope, body_ctx, &csig.ret_ty) else {
             return;
@@ -994,6 +1077,7 @@ impl Checker {
             ret_ty: csig.ret_ty.clone(),
             requires: fn_requires,
             body: tbody,
+            via: None,
             span: s.span,
         });
 
@@ -1006,15 +1090,19 @@ impl Checker {
         }
         let result_id = self.alloc_local();
         let call_event_id = self.alloc_call_event();
-        let call_args: Vec<TypedExpr> = c_params
+        let call_args: Vec<TypedCallArg> = c_params
             .iter()
-            .map(|p| TypedExpr {
-                kind: TypedExprKind::Local {
-                    id: p.id,
-                    name: p.name.clone(),
+            .map(|p| TypedCallArg {
+                is_inout: false,
+                expr: TypedExpr {
+                    kind: TypedExprKind::Local {
+                        id: p.id,
+                        name: p.name.clone(),
+                    },
+                    ty: Some(p.ty.clone()),
+                    diverges: false,
+                    span: p.span,
                 },
-                ty: Some(p.ty.clone()),
-                diverges: false,
                 span: p.span,
             })
             .collect();
@@ -1075,14 +1163,16 @@ impl Checker {
             return;
         };
         let (params, scope) = self.build_params(&f.params);
+        let has_inout = params.iter().any(|p| p.mode == ParamMode::InOut);
 
         let mut role = FnRole::Standalone;
+        let mut via: Option<TypedViaClause> = None;
         if let Some(imp) = &f.implements {
             let Some(csig) = self.contract_sigs.get(&imp.contract_name).cloned() else {
                 self.diags.push(Diagnostic::new(
                     DiagCode::E0202UnknownSymbol,
                     format!("unknown contract '{}' in `implements`", imp.contract_name),
-                    Some(imp.span),
+                    Some(imp.contract_span),
                 ));
                 return;
             };
@@ -1097,27 +1187,65 @@ impl Checker {
                     Some(f.requires[0].span()),
                 ));
             }
-            if fsig.param_tys != csig.param_tys || fsig.ret_ty != csig.ret_ty {
-                self.diags.push(Diagnostic::new(
-                    DiagCode::E0206SignatureMismatch,
-                    format!(
-                        "candidate '{}' signature does not match contract '{}'",
-                        f.name, csig.name
-                    ),
-                    Some(imp.span),
-                ));
+            match &imp.via {
+                None => {
+                    if imp.contract_args.is_some() {
+                        self.diags.push(Diagnostic::new(
+                            DiagCode::E0215InvalidViaClause,
+                            format!(
+                                "candidate '{}' specifies contract argument bindings for '{}' without a `via |ret| {{ ... }}` clause",
+                                f.name, csig.name
+                            ),
+                            Some(imp.span),
+                        ));
+                    } else if has_inout {
+                        self.diags.push(Diagnostic::new(
+                            DiagCode::E0215InvalidViaClause,
+                            format!(
+                                "candidate '{}' has `inout` parameter(s) and must provide `implements {}(...) via |ret| {{ ... }}`",
+                                f.name, csig.name
+                            ),
+                            Some(imp.span),
+                        ));
+                    } else if fsig.param_tys != csig.param_tys || fsig.ret_ty != csig.ret_ty {
+                        self.diags.push(Diagnostic::new(
+                            DiagCode::E0215InvalidViaClause,
+                            format!(
+                                "candidate '{}' signature does not match contract '{}'; add a `via |ret| {{ ... }}` clause",
+                                f.name, csig.name
+                            ),
+                            Some(imp.span),
+                        ));
+                    }
+                }
+                Some(via_ast) => {
+                    via = self.check_via_clause(f, &params, &fsig, &csig, imp, via_ast);
+                }
             }
             role = FnRole::Candidate(csig.id);
         }
 
+        let req_scope: BTreeMap<String, LocalBinding> = scope
+            .iter()
+            .map(|(k, b)| {
+                (
+                    k.clone(),
+                    LocalBinding {
+                        mutable: false,
+                        ..b.clone()
+                    },
+                )
+            })
+            .collect();
         let req_ctx = CheckCtx {
             ret_ty: None,
             law_target: None,
             closure_depth: 0,
+            old_ctx: OldContext::Disallowed,
         };
         let mut requires = Vec::new();
         for req in &f.requires {
-            if let Some(treq) = self.check_expr_expect(req, &scope, req_ctx, &ValType::Bool) {
+            if let Some(treq) = self.check_expr_expect(req, &req_scope, req_ctx, &ValType::Bool) {
                 requires.push(treq);
             }
         }
@@ -1126,6 +1254,7 @@ impl Checker {
             ret_ty: Some(&fsig.ret_ty),
             law_target: None,
             closure_depth: 0,
+            old_ctx: OldContext::Disallowed,
         };
         let Some(tbody) = self.check_expr_expect(&f.body, &scope, body_ctx, &fsig.ret_ty) else {
             return;
@@ -1142,8 +1271,706 @@ impl Checker {
             ret_ty: fsig.ret_ty,
             requires,
             body: tbody,
+            via,
             span: f.span,
         });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_via_clause(
+        &mut self,
+        f: &FnAst,
+        params: &[TypedParam],
+        fsig: &FnSig,
+        csig: &ContractSig,
+        imp: &ImplementsAst,
+        via_ast: &ViaClauseAst,
+    ) -> Option<TypedViaClause> {
+        let mut ok = true;
+        let has_inout = params.iter().any(|p| p.mode == ParamMode::InOut);
+
+        // 1. Validate bijective input bindings `implements C(c_args...)`.
+        let mut contract_param_map = Vec::with_capacity(csig.param_tys.len());
+        match &imp.contract_args {
+            None => {
+                if has_inout {
+                    self.diags.push(Diagnostic::new(
+                        DiagCode::E0215InvalidViaClause,
+                        format!(
+                            "candidate '{}' has `inout` parameter(s) and must explicitly bind them via `old(...)` in `implements {}(...)`",
+                            f.name, csig.name
+                        ),
+                        Some(imp.span),
+                    ));
+                    ok = false;
+                } else if fsig.param_tys != csig.param_tys {
+                    self.diags.push(Diagnostic::new(
+                        DiagCode::E0215InvalidViaClause,
+                        format!(
+                            "candidate '{}' parameters do not match contract '{}'; provide explicit bijective bindings in `implements {}(...)`",
+                            f.name, csig.name, csig.name
+                        ),
+                        Some(imp.span),
+                    ));
+                    ok = false;
+                } else {
+                    contract_param_map.extend(0..params.len());
+                }
+            }
+            Some(c_args) => {
+                if c_args.len() != csig.param_tys.len() {
+                    self.diags.push(Diagnostic::new(
+                        DiagCode::E0215InvalidViaClause,
+                        format!(
+                            "`implements {}` supplies {} argument(s), but contract '{}' expects {}",
+                            csig.name,
+                            c_args.len(),
+                            csig.name,
+                            csig.param_tys.len()
+                        ),
+                        Some(imp.span),
+                    ));
+                    ok = false;
+                }
+                if params.len() != csig.param_tys.len() {
+                    self.diags.push(Diagnostic::new(
+                        DiagCode::E0215InvalidViaClause,
+                        format!(
+                            "candidate '{}' has {} parameter(s), which cannot bijectively map to contract '{}' ({} parameter(s))",
+                            f.name,
+                            params.len(),
+                            csig.name,
+                            csig.param_tys.len()
+                        ),
+                        Some(imp.span),
+                    ));
+                    ok = false;
+                }
+
+                let param_by_name: BTreeMap<&str, (usize, &TypedParam)> = params
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, p)| (p.name.as_str(), (idx, p)))
+                    .collect();
+                let mut used_params = BTreeSet::new();
+
+                for (c_idx, (arg_expr, expected_ty)) in
+                    c_args.iter().zip(&csig.param_tys).enumerate()
+                {
+                    match arg_expr {
+                        ExprAst::Var { name, span } => {
+                            let Some(&(p_idx, p)) = param_by_name.get(name.as_str()) else {
+                                self.diags.push(Diagnostic::new(
+                                    DiagCode::E0215InvalidViaClause,
+                                    format!(
+                                        "unknown candidate parameter '{name}' in `implements {}`",
+                                        csig.name
+                                    ),
+                                    Some(*span),
+                                ));
+                                ok = false;
+                                continue;
+                            };
+                            if p.mode == ParamMode::InOut {
+                                self.diags.push(Diagnostic::new(
+                                    DiagCode::E0215InvalidViaClause,
+                                    format!(
+                                        "`inout` parameter '{name}' must be bound as `old({name})` in `implements {}`",
+                                        csig.name
+                                    ),
+                                    Some(*span),
+                                ));
+                                ok = false;
+                                continue;
+                            }
+                            if !used_params.insert(p_idx) {
+                                self.diags.push(Diagnostic::new(
+                                    DiagCode::E0215InvalidViaClause,
+                                    format!(
+                                        "parameter '{name}' is bound more than once in `implements {}`",
+                                        csig.name
+                                    ),
+                                    Some(*span),
+                                ));
+                                ok = false;
+                                continue;
+                            }
+                            if p.ty != *expected_ty {
+                                self.diags.push(Diagnostic::new(
+                                    DiagCode::E0215InvalidViaClause,
+                                    format!(
+                                        "parameter '{name}' has type {}, expected {} for parameter #{} of contract '{}'",
+                                        p.ty, expected_ty, c_idx, csig.name
+                                    ),
+                                    Some(*span),
+                                ));
+                                ok = false;
+                                continue;
+                            }
+                            contract_param_map.push(p_idx);
+                        }
+                        ExprAst::Old { expr: inner, span } => {
+                            let ExprAst::Var {
+                                name,
+                                span: inner_span,
+                            } = inner.as_ref()
+                            else {
+                                self.diags.push(Diagnostic::new(
+                                    DiagCode::E0215InvalidViaClause,
+                                    "`old(...)` in `implements` must wrap an `inout` parameter name directly",
+                                    Some(*span),
+                                ));
+                                ok = false;
+                                continue;
+                            };
+                            let Some(&(p_idx, p)) = param_by_name.get(name.as_str()) else {
+                                self.diags.push(Diagnostic::new(
+                                    DiagCode::E0215InvalidViaClause,
+                                    format!(
+                                        "unknown candidate parameter '{name}' inside `old(...)` in `implements {}`",
+                                        csig.name
+                                    ),
+                                    Some(*inner_span),
+                                ));
+                                ok = false;
+                                continue;
+                            };
+                            if p.mode != ParamMode::InOut {
+                                self.diags.push(Diagnostic::new(
+                                    DiagCode::E0215InvalidViaClause,
+                                    format!(
+                                        "`old({name})` is only allowed for `inout` parameters; bind read-only parameter '{name}' directly as `{name}`"
+                                    ),
+                                    Some(*span),
+                                ));
+                                ok = false;
+                                continue;
+                            }
+                            if !used_params.insert(p_idx) {
+                                self.diags.push(Diagnostic::new(
+                                    DiagCode::E0215InvalidViaClause,
+                                    format!(
+                                        "`inout` parameter '{name}' is bound more than once in `implements {}`",
+                                        csig.name
+                                    ),
+                                    Some(*span),
+                                ));
+                                ok = false;
+                                continue;
+                            }
+                            if p.ty != *expected_ty {
+                                self.diags.push(Diagnostic::new(
+                                    DiagCode::E0215InvalidViaClause,
+                                    format!(
+                                        "`old({name})` has type {}, expected {} for parameter #{} of contract '{}'",
+                                        p.ty, expected_ty, c_idx, csig.name
+                                    ),
+                                    Some(*span),
+                                ));
+                                ok = false;
+                                continue;
+                            }
+                            contract_param_map.push(p_idx);
+                        }
+                        other => {
+                            self.diags.push(Diagnostic::new(
+                                DiagCode::E0215InvalidViaClause,
+                                format!(
+                                    "contract argument #{} in `implements {}` must be a direct parameter binding (`x` or `old(s)`), not an arbitrary expression",
+                                    c_idx, csig.name
+                                ),
+                                Some(other.span()),
+                            ));
+                            ok = false;
+                        }
+                    }
+                }
+
+                if ok {
+                    for (p_idx, p) in params.iter().enumerate() {
+                        if !used_params.contains(&p_idx) {
+                            self.diags.push(Diagnostic::new(
+                                DiagCode::E0215InvalidViaClause,
+                                format!(
+                                    "candidate parameter '{}' is not bound in `implements {}`",
+                                    p.name, csig.name
+                                ),
+                                Some(imp.span),
+                            ));
+                            ok = false;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Allocate `ret` binder and `old(param)` locals for every `inout` parameter.
+        let ret_binder_id = self.alloc_local();
+        let mut old_param_locals = Vec::new();
+        let mut old_lookup: BTreeMap<String, (LocalId, ValType)> = BTreeMap::new();
+        let mut inout_params: Vec<(LocalId, String)> = Vec::new();
+        let mut via_base_scope = BTreeMap::new();
+
+        for p in params {
+            via_base_scope.insert(
+                p.name.clone(),
+                LocalBinding {
+                    id: p.id,
+                    ty: p.ty.clone(),
+                    mutable: false,
+                    closure_depth: 0,
+                },
+            );
+            if p.mode == ParamMode::InOut {
+                let old_id = self.alloc_local();
+                old_param_locals.push((p.id, old_id));
+                old_lookup.insert(p.name.clone(), (old_id, p.ty.clone()));
+                inout_params.push((p.id, p.name.clone()));
+            }
+        }
+
+        if via_ast.ret_binder != "_" {
+            if via_base_scope.contains_key(&via_ast.ret_binder) {
+                self.diags.push(Diagnostic::new(
+                    DiagCode::E0215InvalidViaClause,
+                    format!(
+                        "`via` binder '{}' cannot shadow candidate parameter '{}'",
+                        via_ast.ret_binder, via_ast.ret_binder
+                    ),
+                    Some(via_ast.ret_binder_span),
+                ));
+                ok = false;
+            } else {
+                via_base_scope.insert(
+                    via_ast.ret_binder.clone(),
+                    LocalBinding {
+                        id: ret_binder_id,
+                        ty: fsig.ret_ty.clone(),
+                        mutable: false,
+                        closure_depth: 0,
+                    },
+                );
+            }
+        }
+
+        // 3. Typecheck each `via` arm and classify `inout` dispositions.
+        let guard_ctx = CheckCtx {
+            ret_ty: None,
+            law_target: None,
+            closure_depth: 0,
+            old_ctx: OldContext::ViaGuard(&old_lookup),
+        };
+        let body_ctx = CheckCtx {
+            ret_ty: None,
+            law_target: None,
+            closure_depth: 0,
+            old_ctx: OldContext::ViaBody,
+        };
+
+        let mut typed_arms = Vec::with_capacity(via_ast.arms.len());
+        let mut arm_patterns: Vec<(TypedPattern, Span)> = Vec::with_capacity(via_ast.arms.len());
+        for arm in &via_ast.arms {
+            let mut arm_scope = via_base_scope.clone();
+            let mut seen = BTreeSet::new();
+            let Some(tpat) =
+                self.check_pattern(&arm.pattern, &fsig.ret_ty, 0, &mut seen, &mut arm_scope)
+            else {
+                ok = false;
+                continue;
+            };
+            arm_patterns.push((tpat.clone(), arm.span));
+            let tguard = match &arm.guard {
+                Some(g) => match self.check_expr_expect(g, &arm_scope, guard_ctx, &ValType::Bool) {
+                    Some(tg) => Some(tg),
+                    None => {
+                        ok = false;
+                        continue;
+                    }
+                },
+                None => None,
+            };
+            let Some(tbody) = self.check_expr_expect(&arm.body, &arm_scope, body_ctx, &csig.ret_ty)
+            else {
+                ok = false;
+                continue;
+            };
+
+            let mut auto_preserve_inouts = Vec::new();
+            let mut inout_dispositions = Vec::with_capacity(inout_params.len());
+            for (inout_id, inout_name) in &inout_params {
+                match analyze_via_body_inout_usage(&tbody, *inout_id) {
+                    InOutUsage::Absent => {
+                        auto_preserve_inouts.push(*inout_id);
+                        inout_dispositions.push((*inout_id, ViaStateDisposition::Omitted));
+                    }
+                    InOutUsage::InjectiveCarried => {
+                        inout_dispositions.push((*inout_id, ViaStateDisposition::Carried));
+                    }
+                    InOutUsage::Lossy(use_span) => {
+                        self.diags.push(Diagnostic::new(
+                            DiagCode::E0215InvalidViaClause,
+                            format!(
+                                "`inout` parameter '{inout_name}' cannot be transformed or summarized in a `via` arm body; carry `{inout_name}` directly in a pure constructor or omit it for automatic preservation"
+                            ),
+                            Some(use_span),
+                        ));
+                        ok = false;
+                    }
+                }
+            }
+
+            typed_arms.push(TypedViaArm {
+                pattern: tpat,
+                guard: tguard,
+                body: tbody,
+                auto_preserve_inouts,
+                inout_dispositions,
+                span: arm.span,
+            });
+        }
+
+        // 4. Exhaustiveness, no catch-all wildcard on Enum/Bool/Option, and no duplicate/overlapping arms.
+        if arm_patterns.len() == via_ast.arms.len()
+            && !self.check_via_exhaustiveness_and_overlap(&fsig.ret_ty, &arm_patterns, via_ast.span)
+        {
+            ok = false;
+        }
+
+        if ok {
+            Some(TypedViaClause {
+                contract_id: csig.id,
+                contract_version: imp.version.clone().or_else(|| csig.version.clone()),
+                contract_param_map,
+                ret_binder_id,
+                ret_binder_name: via_ast.ret_binder.clone(),
+                old_param_locals,
+                arms: typed_arms,
+                span: via_ast.span,
+            })
+        } else {
+            None
+        }
+    }
+
+    fn check_via_exhaustiveness_and_overlap(
+        &mut self,
+        ret_ty: &ValType,
+        arms: &[(TypedPattern, Span)],
+        via_span: Span,
+    ) -> bool {
+        if arms.is_empty() {
+            self.diags.push(Diagnostic::new(
+                DiagCode::E0215InvalidViaClause,
+                "`via` clause must have at least one arm",
+                Some(via_span),
+            ));
+            return false;
+        }
+
+        let mut ok = true;
+
+        // Forbid top-level wildcard or variable catch-all when return type is Enum, Bool, or Option.
+        if matches!(
+            ret_ty,
+            ValType::Enum(_, _) | ValType::Bool | ValType::Option(_)
+        ) {
+            for (pat, arm_span) in arms {
+                if matches!(pat, TypedPattern::Wildcard(_) | TypedPattern::Bind { .. }) {
+                    self.diags.push(Diagnostic::new(
+                        DiagCode::E0215InvalidViaClause,
+                        format!(
+                            "top-level catch-all pattern (`_` or variable) is forbidden in `via` clause for `{ret_ty}`; match each variant explicitly"
+                        ),
+                        Some(*arm_span),
+                    ));
+                    ok = false;
+                }
+            }
+        }
+
+        // Check duplicate/overlapping (subsumed) arms.
+        for (idx, (pat, arm_span)) in arms.iter().enumerate() {
+            if arms[..idx]
+                .iter()
+                .any(|(prev, _)| self.pattern_subsumed(prev, pat))
+            {
+                let detail = match pat {
+                    TypedPattern::EnumVariant {
+                        enum_id,
+                        variant_idx,
+                        ..
+                    } => {
+                        let edecl = &self.enum_decls[enum_id];
+                        let vname = &edecl.variants[*variant_idx].0;
+                        format!(
+                            "duplicate or overlapping `via` arm for variant '{}::{vname}'",
+                            edecl.name
+                        )
+                    }
+                    TypedPattern::BoolLit(b, _) => format!("duplicate `via` arm for `{b}`"),
+                    TypedPattern::OptionNone(_) => "duplicate `via` arm for `None`".to_string(),
+                    _ => "duplicate or unreachable `via` arm".to_string(),
+                };
+                self.diags.push(Diagnostic::new(
+                    DiagCode::E0215InvalidViaClause,
+                    detail,
+                    Some(*arm_span),
+                ));
+                ok = false;
+            }
+        }
+
+        // Check exhaustive pattern coverage (ignoring guards, since guards contribute to AdapterOk).
+        let rows: Vec<Vec<TypedPattern>> = arms.iter().map(|(p, _)| vec![p.clone()]).collect();
+        if !self.matrix_exhaustive(std::slice::from_ref(ret_ty), &rows) {
+            let msg = if let ValType::Enum(eid, ename) = ret_ty {
+                let edecl = &self.enum_decls[eid];
+                let missing: Vec<&str> = edecl
+                    .variants
+                    .iter()
+                    .enumerate()
+                    .filter(|(vidx, (_, pty))| {
+                        let sub_rows: Vec<Vec<TypedPattern>> = arms
+                            .iter()
+                            .filter_map(|(p, _)| match p {
+                                TypedPattern::EnumVariant {
+                                    enum_id,
+                                    variant_idx,
+                                    payload,
+                                    ..
+                                } if enum_id == eid && variant_idx == vidx => match payload {
+                                    Some(sub) => Some(vec![(**sub).clone()]),
+                                    None => Some(vec![]),
+                                },
+                                _ => None,
+                            })
+                            .collect();
+                        match pty {
+                            None => sub_rows.is_empty(),
+                            Some(inner) => {
+                                !self.matrix_exhaustive(std::slice::from_ref(inner), &sub_rows)
+                            }
+                        }
+                    })
+                    .map(|(_, (vname, _))| vname.as_str())
+                    .collect();
+                if missing.is_empty() {
+                    format!("`via` clause is not exhaustive for enum '{ename}'")
+                } else {
+                    format!(
+                        "`via` clause for enum '{ename}' does not cover variant(s): {}",
+                        missing.join(", ")
+                    )
+                }
+            } else {
+                format!("`via` clause is not exhaustive for return type '{ret_ty}'")
+            };
+            self.diags.push(Diagnostic::new(
+                DiagCode::E0215InvalidViaClause,
+                msg,
+                Some(via_span),
+            ));
+            ok = false;
+        }
+
+        ok
+    }
+
+    fn pattern_subsumed(&self, earlier: &TypedPattern, later: &TypedPattern) -> bool {
+        if self.is_irrefutable(earlier) {
+            return true;
+        }
+        match (earlier, later) {
+            (TypedPattern::BoolLit(a, _), TypedPattern::BoolLit(b, _)) => a == b,
+            (TypedPattern::IntLit(a, _), TypedPattern::IntLit(b, _)) => a == b,
+            (TypedPattern::U64Lit(a, _), TypedPattern::U64Lit(b, _)) => a == b,
+            (TypedPattern::OptionNone(_), TypedPattern::OptionNone(_)) => true,
+            (TypedPattern::OptionSome(a, _), TypedPattern::OptionSome(b, _)) => {
+                self.pattern_subsumed(a, b)
+            }
+            (
+                TypedPattern::EnumVariant {
+                    enum_id: e1,
+                    variant_idx: v1,
+                    payload: p1,
+                    ..
+                },
+                TypedPattern::EnumVariant {
+                    enum_id: e2,
+                    variant_idx: v2,
+                    payload: p2,
+                    ..
+                },
+            ) => {
+                e1 == e2
+                    && v1 == v2
+                    && match (p1, p2) {
+                        (None, None) => true,
+                        (Some(a), Some(b)) => self.pattern_subsumed(a, b),
+                        _ => false,
+                    }
+            }
+            (TypedPattern::Tuple(a, _), TypedPattern::Tuple(b, _)) => {
+                a.len() == b.len() && a.iter().zip(b).all(|(x, y)| self.pattern_subsumed(x, y))
+            }
+            _ => false,
+        }
+    }
+
+    fn matrix_exhaustive(&self, tys: &[ValType], rows: &[Vec<TypedPattern>]) -> bool {
+        if rows.is_empty() {
+            return false;
+        }
+        if tys.is_empty() {
+            return true;
+        }
+        let head_ty = &tys[0];
+        let tail_tys = &tys[1..];
+        let dummy_span = Span::new(crate::span::FileId(0), 0, 0);
+
+        if rows.iter().all(|r| self.is_irrefutable(&r[0])) {
+            let next_rows: Vec<Vec<TypedPattern>> = rows.iter().map(|r| r[1..].to_vec()).collect();
+            return self.matrix_exhaustive(tail_tys, &next_rows);
+        }
+
+        match head_ty {
+            ValType::Bool => [true, false].into_iter().all(|b| {
+                let next_rows: Vec<Vec<TypedPattern>> = rows
+                    .iter()
+                    .filter_map(|r| match &r[0] {
+                        TypedPattern::BoolLit(v, _) if *v == b => Some(r[1..].to_vec()),
+                        p if self.is_irrefutable(p) => Some(r[1..].to_vec()),
+                        _ => None,
+                    })
+                    .collect();
+                self.matrix_exhaustive(tail_tys, &next_rows)
+            }),
+            ValType::Option(inner) => {
+                let none_rows: Vec<Vec<TypedPattern>> = rows
+                    .iter()
+                    .filter_map(|r| match &r[0] {
+                        TypedPattern::OptionNone(_) => Some(r[1..].to_vec()),
+                        p if self.is_irrefutable(p) => Some(r[1..].to_vec()),
+                        _ => None,
+                    })
+                    .collect();
+                if !self.matrix_exhaustive(tail_tys, &none_rows) {
+                    return false;
+                }
+                let some_rows: Vec<Vec<TypedPattern>> = rows
+                    .iter()
+                    .filter_map(|r| match &r[0] {
+                        TypedPattern::OptionSome(sub, _) => {
+                            let mut nr = Vec::with_capacity(r.len());
+                            nr.push((**sub).clone());
+                            nr.extend_from_slice(&r[1..]);
+                            Some(nr)
+                        }
+                        p if self.is_irrefutable(p) => {
+                            let mut nr = Vec::with_capacity(r.len());
+                            nr.push(TypedPattern::Wildcard(dummy_span));
+                            nr.extend_from_slice(&r[1..]);
+                            Some(nr)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                let mut some_tys = Vec::with_capacity(tys.len());
+                some_tys.push((**inner).clone());
+                some_tys.extend_from_slice(tail_tys);
+                self.matrix_exhaustive(&some_tys, &some_rows)
+            }
+            ValType::Enum(eid, _) => {
+                let edecl = &self.enum_decls[eid];
+                edecl
+                    .variants
+                    .iter()
+                    .enumerate()
+                    .all(|(vidx, (_, pty))| match pty {
+                        None => {
+                            let next_rows: Vec<Vec<TypedPattern>> = rows
+                                .iter()
+                                .filter_map(|r| match &r[0] {
+                                    TypedPattern::EnumVariant {
+                                        enum_id,
+                                        variant_idx,
+                                        payload: None,
+                                        ..
+                                    } if enum_id == eid && *variant_idx == vidx => {
+                                        Some(r[1..].to_vec())
+                                    }
+                                    p if self.is_irrefutable(p) => Some(r[1..].to_vec()),
+                                    _ => None,
+                                })
+                                .collect();
+                            self.matrix_exhaustive(tail_tys, &next_rows)
+                        }
+                        Some(inner) => {
+                            let next_rows: Vec<Vec<TypedPattern>> = rows
+                                .iter()
+                                .filter_map(|r| match &r[0] {
+                                    TypedPattern::EnumVariant {
+                                        enum_id,
+                                        variant_idx,
+                                        payload: Some(sub),
+                                        ..
+                                    } if enum_id == eid && *variant_idx == vidx => {
+                                        let mut nr = Vec::with_capacity(r.len());
+                                        nr.push((**sub).clone());
+                                        nr.extend_from_slice(&r[1..]);
+                                        Some(nr)
+                                    }
+                                    p if self.is_irrefutable(p) => {
+                                        let mut nr = Vec::with_capacity(r.len());
+                                        nr.push(TypedPattern::Wildcard(dummy_span));
+                                        nr.extend_from_slice(&r[1..]);
+                                        Some(nr)
+                                    }
+                                    _ => None,
+                                })
+                                .collect();
+                            let mut next_tys = Vec::with_capacity(tys.len());
+                            next_tys.push(inner.clone());
+                            next_tys.extend_from_slice(tail_tys);
+                            self.matrix_exhaustive(&next_tys, &next_rows)
+                        }
+                    })
+            }
+            ValType::Tuple(elem_tys) => {
+                let next_rows: Vec<Vec<TypedPattern>> = rows
+                    .iter()
+                    .filter_map(|r| match &r[0] {
+                        TypedPattern::Tuple(sub, _) if sub.len() == elem_tys.len() => {
+                            let mut nr = Vec::with_capacity(sub.len() + r.len() - 1);
+                            nr.extend(sub.iter().cloned());
+                            nr.extend_from_slice(&r[1..]);
+                            Some(nr)
+                        }
+                        p if self.is_irrefutable(p) => {
+                            let mut nr = Vec::with_capacity(elem_tys.len() + r.len() - 1);
+                            for _ in 0..elem_tys.len() {
+                                nr.push(TypedPattern::Wildcard(dummy_span));
+                            }
+                            nr.extend_from_slice(&r[1..]);
+                            Some(nr)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                let mut next_tys = Vec::with_capacity(elem_tys.len() + tail_tys.len());
+                next_tys.extend(elem_tys.iter().cloned());
+                next_tys.extend_from_slice(tail_tys);
+                self.matrix_exhaustive(&next_tys, &next_rows)
+            }
+            _ => {
+                let next_rows: Vec<Vec<TypedPattern>> = rows
+                    .iter()
+                    .filter(|r| self.is_irrefutable(&r[0]))
+                    .map(|r| r[1..].to_vec())
+                    .collect();
+                self.matrix_exhaustive(tail_tys, &next_rows)
+            }
+        }
     }
 
     fn check_law(&mut self, l: &LawAst) {
@@ -1164,6 +1991,7 @@ impl Checker {
             ret_ty: None,
             law_target: Some(csig.id),
             closure_depth: 0,
+            old_ctx: OldContext::Disallowed,
         };
         let mut requires = Vec::new();
         for req in &l.requires {
@@ -1221,6 +2049,7 @@ impl Checker {
             ret_ty: None,
             law_target: None,
             closure_depth: 0,
+            old_ctx: OldContext::Disallowed,
         };
         let mut typed_inputs = Vec::new();
         for (inp, pty) in d.inputs.iter().zip(&csig.param_tys) {
@@ -1763,6 +2592,57 @@ impl Checker {
                 ));
                 None
             }
+            ExprAst::Old { expr: inner, span } => match ctx.old_ctx {
+                OldContext::ViaGuard(old_map) => {
+                    let ExprAst::Var {
+                        name,
+                        span: inner_span,
+                    } = inner.as_ref()
+                    else {
+                        self.diags.push(Diagnostic::new(
+                            DiagCode::E0215InvalidViaClause,
+                            "`old(...)` may only wrap an `inout` parameter identifier",
+                            Some(*span),
+                        ));
+                        return None;
+                    };
+                    let Some((old_id, ty)) = old_map.get(name) else {
+                        self.diags.push(Diagnostic::new(
+                            DiagCode::E0215InvalidViaClause,
+                            format!(
+                                "`old({name})` is only valid for `inout` parameters of this function"
+                            ),
+                            Some(*inner_span),
+                        ));
+                        return None;
+                    };
+                    Some(TypedExpr {
+                        kind: TypedExprKind::Local {
+                            id: *old_id,
+                            name: format!("old({name})"),
+                        },
+                        ty: Some(ty.clone()),
+                        diverges: false,
+                        span: *span,
+                    })
+                }
+                OldContext::ViaBody => {
+                    self.diags.push(Diagnostic::new(
+                        DiagCode::E0215InvalidViaClause,
+                        "`old(...)` is not allowed in a `via` arm body; carry the post-call `inout` state directly or omit it for automatic preservation",
+                        Some(*span),
+                    ));
+                    None
+                }
+                OldContext::Disallowed => {
+                    self.diags.push(Diagnostic::new(
+                        DiagCode::E0215InvalidViaClause,
+                        "`old(...)` is only allowed in `implements` bindings and `via` arm guards",
+                        Some(*span),
+                    ));
+                    None
+                }
+            },
             ExprAst::PathUnit {
                 qualifier,
                 name,
@@ -2022,6 +2902,7 @@ impl Checker {
                     ret_ty: None,
                     law_target: ctx.law_target,
                     closure_depth: inner_depth,
+                    old_ctx: ctx.old_ctx,
                 };
                 let tbody = self.check_expr_expect(body, &q_scope, inner_ctx, &ValType::Bool)?;
                 Some(TypedExpr {
@@ -2091,15 +2972,36 @@ impl Checker {
                     })
                 }
                 BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
-                    let tl = self.check_expr_expect(lhs, scope, ctx, &ValType::Int)?;
-                    let tr = self.check_expr_expect(rhs, scope, ctx, &ValType::Int)?;
+                    let hint = match expected {
+                        Some(ValType::U64) => Some(&ValType::U64),
+                        Some(ValType::Int) => Some(&ValType::Int),
+                        _ => None,
+                    };
+                    let tl = self.check_expr(lhs, scope, ctx, hint)?;
+                    let Some(lt) = tl.ty.clone() else {
+                        self.diags.push(Diagnostic::new(
+                            DiagCode::E0203TypeMismatch,
+                            "arithmetic operand must produce a value",
+                            Some(lhs.span()),
+                        ));
+                        return None;
+                    };
+                    if lt != ValType::Int && lt != ValType::U64 {
+                        self.diags.push(Diagnostic::new(
+                            DiagCode::E0203TypeMismatch,
+                            format!("arithmetic requires `Int` or `u64` operands, got {lt}"),
+                            Some(lhs.span()),
+                        ));
+                        return None;
+                    }
+                    let tr = self.check_expr_expect(rhs, scope, ctx, &lt)?;
                     Some(TypedExpr {
                         kind: TypedExprKind::Binary {
                             op: *op,
                             lhs: Box::new(tl),
                             rhs: Box::new(tr),
                         },
-                        ty: Some(ValType::Int),
+                        ty: Some(lt),
                         diverges: false,
                         span: *span,
                     })
@@ -2255,6 +3157,7 @@ impl Checker {
                 let mut tarms = Vec::with_capacity(arms.len());
                 let mut arm_ty: Option<ValType> = expected.cloned();
                 let mut all_diverge = !arms.is_empty();
+                let mut saw_void_arm = false;
 
                 for arm in arms {
                     let mut arm_scope = scope.clone();
@@ -2287,6 +3190,14 @@ impl Checker {
                                 return None;
                             }
                             (None, Some(act_t)) => {
+                                if saw_void_arm {
+                                    self.diags.push(Diagnostic::new(
+                                        DiagCode::E0203TypeMismatch,
+                                        format!("match arm produces {act_t}, expected no value"),
+                                        Some(arm.body.span()),
+                                    ));
+                                    return None;
+                                }
                                 arm_ty = Some(act_t.clone());
                             }
                             (Some(exp_t), None) => {
@@ -2296,6 +3207,9 @@ impl Checker {
                                     Some(arm.body.span()),
                                 ));
                                 return None;
+                            }
+                            (None, None) => {
+                                saw_void_arm = true;
                             }
                             _ => {}
                         }
@@ -2531,7 +3445,8 @@ impl Checker {
                     expr: e,
                     span: sspan,
                 } => {
-                    // Desugar MVS `l.set(k, v);` on a mutable local `Map<K, V>` directly to `l = MapInsert(l, k, v);`!
+                    // Desugar MVS in-place mutations (`m.set(k, v);`, `m.remove(k);`, `xs.push(v);`)
+                    // on a mutable local (`let mut` or `inout`) into `TypedStmt::Assign`.
                     if let ExprAst::MethodCall {
                         receiver,
                         method,
@@ -2539,8 +3454,14 @@ impl Checker {
                         span: mspan,
                         ..
                     } = e
-                        && method == "set"
+                        && matches!(method.as_str(), "set" | "remove" | "push")
                     {
+                        let op_label = match method.as_str() {
+                            "set" => "Map::set",
+                            "remove" => "Map::remove",
+                            "push" => "List::push",
+                            _ => unreachable!(),
+                        };
                         let ExprAst::Var {
                             name: rname,
                             span: rspan,
@@ -2548,7 +3469,9 @@ impl Checker {
                         else {
                             self.diags.push(Diagnostic::new(
                                 DiagCode::E0211ImmutableAssignment,
-                                "`Map::set` requires a mutable local variable receiver",
+                                format!(
+                                    "`{op_label}` in statement position requires a mutable variable receiver (`let mut` or `inout`)"
+                                ),
                                 Some(receiver.span()),
                             ));
                             return None;
@@ -2565,33 +3488,12 @@ impl Checker {
                             self.diags.push(Diagnostic::new(
                                 DiagCode::E0211ImmutableAssignment,
                                 format!(
-                                    "`Map::set` requires mutable local variable '{rname}' (`let mut {rname}`)"
+                                    "`{op_label}` requires mutable variable '{rname}' (`let mut` or `inout`) at the current scope"
                                 ),
                                 Some(*rspan),
                             ));
                             return None;
                         }
-                        let ValType::Map(kty, vty) = &binding.ty else {
-                            self.diags.push(Diagnostic::new(
-                                DiagCode::E0203TypeMismatch,
-                                format!("`set` is only defined on `Map<K, V>`, got {}", binding.ty),
-                                Some(*mspan),
-                            ));
-                            return None;
-                        };
-                        if args.len() != 2 {
-                            self.diags.push(Diagnostic::new(
-                                DiagCode::E0204ArityMismatch,
-                                format!(
-                                    "`Map::set` expects 2 arguments (key, value), got {}",
-                                    args.len()
-                                ),
-                                Some(*mspan),
-                            ));
-                            return None;
-                        }
-                        let tkey = self.check_expr_expect(&args[0], &local_scope, ctx, kty)?;
-                        let tval = self.check_expr_expect(&args[1], &local_scope, ctx, vty)?;
                         let recv_expr = TypedExpr {
                             kind: TypedExprKind::Local {
                                 id: binding.id,
@@ -2601,20 +3503,121 @@ impl Checker {
                             diverges: false,
                             span: *rspan,
                         };
-                        let updated_map = TypedExpr {
-                            kind: TypedExprKind::ContainerOp(TypedContainerOp::MapInsert {
-                                map: Box::new(recv_expr),
-                                key: Box::new(tkey),
-                                val: Box::new(tval),
-                            }),
-                            ty: Some(binding.ty.clone()),
-                            diverges: false,
-                            span: *mspan,
+                        let updated = match method.as_str() {
+                            "set" => {
+                                let ValType::Map(kty, vty) = &binding.ty else {
+                                    self.diags.push(Diagnostic::new(
+                                        DiagCode::E0203TypeMismatch,
+                                        format!(
+                                            "`set` is only defined on `Map<K, V>`, got {}",
+                                            binding.ty
+                                        ),
+                                        Some(*mspan),
+                                    ));
+                                    return None;
+                                };
+                                if args.len() != 2 {
+                                    self.diags.push(Diagnostic::new(
+                                        DiagCode::E0204ArityMismatch,
+                                        format!(
+                                            "`Map::set` expects 2 arguments (key, value), got {}",
+                                            args.len()
+                                        ),
+                                        Some(*mspan),
+                                    ));
+                                    return None;
+                                }
+                                let tkey =
+                                    self.check_expr_expect(&args[0], &local_scope, ctx, kty)?;
+                                let tval =
+                                    self.check_expr_expect(&args[1], &local_scope, ctx, vty)?;
+                                TypedExpr {
+                                    kind: TypedExprKind::ContainerOp(TypedContainerOp::MapInsert {
+                                        map: Box::new(recv_expr),
+                                        key: Box::new(tkey),
+                                        val: Box::new(tval),
+                                    }),
+                                    ty: Some(binding.ty.clone()),
+                                    diverges: false,
+                                    span: *mspan,
+                                }
+                            }
+                            "remove" => {
+                                let ValType::Map(kty, _) = &binding.ty else {
+                                    self.diags.push(Diagnostic::new(
+                                        DiagCode::E0203TypeMismatch,
+                                        format!(
+                                            "`remove` is only defined on `Map<K, V>`, got {}",
+                                            binding.ty
+                                        ),
+                                        Some(*mspan),
+                                    ));
+                                    return None;
+                                };
+                                if args.len() != 1 {
+                                    self.diags.push(Diagnostic::new(
+                                        DiagCode::E0204ArityMismatch,
+                                        format!(
+                                            "`Map::remove` expects 1 argument (key), got {}",
+                                            args.len()
+                                        ),
+                                        Some(*mspan),
+                                    ));
+                                    return None;
+                                }
+                                let tkey =
+                                    self.check_expr_expect(&args[0], &local_scope, ctx, kty)?;
+                                TypedExpr {
+                                    kind: TypedExprKind::ContainerOp(TypedContainerOp::MapRemove {
+                                        map: Box::new(recv_expr),
+                                        key: Box::new(tkey),
+                                    }),
+                                    ty: Some(binding.ty.clone()),
+                                    diverges: false,
+                                    span: *mspan,
+                                }
+                            }
+                            "push" => {
+                                let ValType::List(elem_ty) = &binding.ty else {
+                                    self.diags.push(Diagnostic::new(
+                                        DiagCode::E0203TypeMismatch,
+                                        format!(
+                                            "`push` is only defined on `List<T>`, got {}",
+                                            binding.ty
+                                        ),
+                                        Some(*mspan),
+                                    ));
+                                    return None;
+                                };
+                                if args.len() != 1 {
+                                    self.diags.push(Diagnostic::new(
+                                        DiagCode::E0204ArityMismatch,
+                                        format!(
+                                            "`List::push` expects 1 argument (element), got {}",
+                                            args.len()
+                                        ),
+                                        Some(*mspan),
+                                    ));
+                                    return None;
+                                }
+                                let telem =
+                                    self.check_expr_expect(&args[0], &local_scope, ctx, elem_ty)?;
+                                TypedExpr {
+                                    kind: TypedExprKind::ContainerOp(TypedContainerOp::ListPush {
+                                        list: Box::new(recv_expr),
+                                        elem: Box::new(telem),
+                                    }),
+                                    ty: Some(binding.ty.clone()),
+                                    diverges: false,
+                                    span: *mspan,
+                                }
+                            }
+                            _ => unreachable!(),
                         };
                         tstmts.push(TypedStmt::Assign {
                             id: binding.id,
                             name: rname.clone(),
-                            value: updated_map,
+                            value: updated,
                             span: *sspan,
                         });
                         continue;
@@ -2641,14 +3644,32 @@ impl Checker {
         qualifier: Option<&str>,
         name: &str,
         name_span: Span,
-        args: &[ExprAst],
+        args: &[CallArgAst],
         span: Span,
         scope: &BTreeMap<String, LocalBinding>,
         ctx: CheckCtx<'_>,
         expected: Option<&ValType>,
     ) -> Option<TypedExpr> {
+        let reject_inout_args = |diags: &mut Vec<Diagnostic>, kind_label: &str| -> bool {
+            let mut ok = true;
+            for a in args {
+                if a.is_inout {
+                    diags.push(Diagnostic::new(
+                        DiagCode::E0214InvalidInOut,
+                        format!("`inout` argument is not allowed in {kind_label} '{name}'"),
+                        Some(a.span),
+                    ));
+                    ok = false;
+                }
+            }
+            ok
+        };
+
         // 1. Built-in `Some(v)` / `Option::Some(v)`
         if (qualifier == Some("Option") || qualifier.is_none()) && name == "Some" {
+            if !reject_inout_args(&mut self.diags, "constructor") {
+                return None;
+            }
             if args.len() != 1 {
                 self.diags.push(Diagnostic::new(
                     DiagCode::E0204ArityMismatch,
@@ -2661,7 +3682,7 @@ impl Checker {
                 Some(ValType::Option(t)) => Some(t.as_ref()),
                 _ => None,
             };
-            let tv = self.check_expr(&args[0], scope, ctx, hint)?;
+            let tv = self.check_expr(&args[0].expr, scope, ctx, hint)?;
             let elem_ty = tv.ty.clone()?;
             return Some(TypedExpr {
                 kind: TypedExprKind::OptionSome {
@@ -2680,6 +3701,9 @@ impl Checker {
                 && !self.contract_sigs.contains_key(name)
                 && self.variant_index.contains_key(name))
         {
+            if !reject_inout_args(&mut self.diags, "variant constructor") {
+                return None;
+            }
             let (eid, vidx, pty) =
                 self.resolve_enum_variant(qualifier, name, expected, name_span)?;
             let Some(pty) = pty else {
@@ -2691,13 +3715,13 @@ impl Checker {
                 return None;
             };
             let payload_expr = if args.len() == 1 {
-                self.check_expr_expect(&args[0], scope, ctx, &pty)?
+                self.check_expr_expect(&args[0].expr, scope, ctx, &pty)?
             } else if let ValType::Tuple(ts) = &pty
                 && ts.len() == args.len()
             {
                 let mut titems = Vec::with_capacity(args.len());
                 for (a, et) in args.iter().zip(ts) {
-                    titems.push(self.check_expr_expect(a, scope, ctx, et)?);
+                    titems.push(self.check_expr_expect(&a.expr, scope, ctx, et)?);
                 }
                 TypedExpr {
                     kind: TypedExprKind::TupleLit(titems),
@@ -2732,6 +3756,9 @@ impl Checker {
             && let Some(csig) = self.contract_sigs_by_id.get(&law_cid).cloned()
             && csig.name == name
         {
+            if !reject_inout_args(&mut self.diags, "contract call") {
+                return None;
+            }
             if args.len() != csig.param_tys.len() {
                 self.diags.push(Diagnostic::new(
                     DiagCode::E0204ArityMismatch,
@@ -2745,9 +3772,14 @@ impl Checker {
                 ));
                 return None;
             }
-            let mut targs = Vec::new();
+            let mut targs = Vec::with_capacity(args.len());
             for (a, pty) in args.iter().zip(&csig.param_tys) {
-                targs.push(self.check_expr_expect(a, scope, ctx, pty)?);
+                let te = self.check_expr_expect(&a.expr, scope, ctx, pty)?;
+                targs.push(TypedCallArg {
+                    is_inout: false,
+                    expr: te,
+                    span: a.span,
+                });
             }
             return Some(TypedExpr {
                 kind: TypedExprKind::Call {
@@ -2762,7 +3794,7 @@ impl Checker {
             });
         }
 
-        // 4. Function call
+        // 4. Function call (with `inout` mode & exclusivity/no-aliasing checks)
         if let Some(fsig) = self.fn_sigs.get(name).cloned() {
             if args.len() != fsig.param_tys.len() {
                 self.diags.push(Diagnostic::new(
@@ -2777,10 +3809,158 @@ impl Checker {
                 ));
                 return None;
             }
-            let mut targs = Vec::new();
-            for (a, pty) in args.iter().zip(&fsig.param_tys) {
-                targs.push(self.check_expr_expect(a, scope, ctx, pty)?);
+
+            let mut targs = Vec::with_capacity(args.len());
+            let mut inout_ids = BTreeSet::new();
+            let mut had_error = false;
+
+            for (idx, ((a, &mode), pty)) in args
+                .iter()
+                .zip(&fsig.param_modes)
+                .zip(&fsig.param_tys)
+                .enumerate()
+            {
+                match (mode, a.is_inout) {
+                    (ParamMode::InOut, false) => {
+                        self.diags.push(Diagnostic::new(
+                            DiagCode::E0214InvalidInOut,
+                            format!(
+                                "argument #{} to '{}' must be passed with `inout`",
+                                idx, name
+                            ),
+                            Some(a.span),
+                        ));
+                        had_error = true;
+                    }
+                    (ParamMode::In, true) => {
+                        self.diags.push(Diagnostic::new(
+                            DiagCode::E0214InvalidInOut,
+                            format!(
+                                "argument #{} to '{}' is read-only and does not accept `inout`",
+                                idx, name
+                            ),
+                            Some(a.span),
+                        ));
+                        had_error = true;
+                    }
+                    (ParamMode::InOut, true) => {
+                        let ExprAst::Var {
+                            name: vname,
+                            span: vspan,
+                        } = &a.expr
+                        else {
+                            self.diags.push(Diagnostic::new(
+                                DiagCode::E0214InvalidInOut,
+                                "`inout` argument must be a mutable local variable identifier",
+                                Some(a.expr.span()),
+                            ));
+                            had_error = true;
+                            continue;
+                        };
+                        let Some(binding) = scope.get(vname).cloned() else {
+                            self.diags.push(Diagnostic::new(
+                                DiagCode::E0202UnknownSymbol,
+                                format!("unknown variable '{vname}' in `inout` argument"),
+                                Some(*vspan),
+                            ));
+                            had_error = true;
+                            continue;
+                        };
+                        if !binding.mutable {
+                            self.diags.push(Diagnostic::new(
+                                DiagCode::E0214InvalidInOut,
+                                format!(
+                                    "cannot pass immutable variable '{vname}' as `inout` to '{name}'"
+                                ),
+                                Some(*vspan),
+                            ));
+                            had_error = true;
+                            continue;
+                        }
+                        if binding.closure_depth < ctx.closure_depth {
+                            self.diags.push(Diagnostic::new(
+                                DiagCode::E0214InvalidInOut,
+                                format!(
+                                    "closure or quantifier cannot pass outer variable '{vname}' as `inout`"
+                                ),
+                                Some(*vspan),
+                            ));
+                            had_error = true;
+                            continue;
+                        }
+                        if binding.ty != *pty {
+                            self.diags.push(Diagnostic::new(
+                                DiagCode::E0203TypeMismatch,
+                                format!(
+                                    "type mismatch for `inout` argument '{vname}': expected {pty}, got {}",
+                                    binding.ty
+                                ),
+                                Some(a.span),
+                            ));
+                            had_error = true;
+                            continue;
+                        }
+                        if !inout_ids.insert(binding.id) {
+                            self.diags.push(Diagnostic::new(
+                                DiagCode::E0213InOutAliasing,
+                                format!(
+                                    "aliasing violation: variable '{vname}' is passed more than once as `inout` in call to '{name}'"
+                                ),
+                                Some(a.span),
+                            ));
+                            had_error = true;
+                            continue;
+                        }
+                        targs.push(TypedCallArg {
+                            is_inout: true,
+                            expr: TypedExpr {
+                                kind: TypedExprKind::Local {
+                                    id: binding.id,
+                                    name: vname.clone(),
+                                },
+                                ty: Some(binding.ty),
+                                diverges: false,
+                                span: *vspan,
+                            },
+                            span: a.span,
+                        });
+                    }
+                    (ParamMode::In, false) => {
+                        if let Some(te) = self.check_expr_expect(&a.expr, scope, ctx, pty) {
+                            targs.push(TypedCallArg {
+                                is_inout: false,
+                                expr: te,
+                                span: a.span,
+                            });
+                        } else {
+                            had_error = true;
+                        }
+                    }
+                }
             }
+
+            if !inout_ids.is_empty() {
+                for ta in &targs {
+                    if !ta.is_inout
+                        && let Some((_, ref_name, use_span)) =
+                            find_any_local_in_expr(&ta.expr, &inout_ids)
+                    {
+                        self.diags.push(Diagnostic::new(
+                            DiagCode::E0213InOutAliasing,
+                            format!(
+                                "aliasing violation: variable '{ref_name}' is passed as `inout` and also referenced in another argument of call to '{name}'"
+                            ),
+                            Some(use_span),
+                        ));
+                        had_error = true;
+                    }
+                }
+            }
+
+            if had_error {
+                return None;
+            }
+
             Some(TypedExpr {
                 kind: TypedExprKind::Call {
                     event_id,
@@ -2822,8 +4002,15 @@ impl Checker {
         ctx: CheckCtx<'_>,
         expected: Option<&ValType>,
     ) -> Option<TypedExpr> {
-        // Case 1: `StructName { field: val, ... }`
-        if let Some(&sid) = self.struct_ids.get(type_name) {
+        // Case 1: `StructName { field: val, ... }` (or alias to a struct)
+        let struct_id_opt = self.struct_ids.get(type_name).copied().or_else(|| {
+            if let Some(ValType::Struct(sid, _)) = self.resolved_aliases.get(type_name) {
+                Some(*sid)
+            } else {
+                None
+            }
+        });
+        if let Some(sid) = struct_id_opt {
             let sdecl = self.struct_decls[&sid].clone();
             let mut provided: BTreeMap<String, TypedExpr> = BTreeMap::new();
             for (kexpr, vexpr) in entries {
@@ -3018,6 +4205,19 @@ impl Checker {
                             span,
                         })
                     }
+                    "push" => {
+                        self.expect_method_arity("List::push", args, 1, span)?;
+                        let telem = self.check_expr_expect(&args[0], scope, ctx, &elem_ty)?;
+                        Some(TypedExpr {
+                            kind: TypedExprKind::ContainerOp(TypedContainerOp::ListPush {
+                                list: Box::new(trecv),
+                                elem: Box::new(telem),
+                            }),
+                            ty: Some(ValType::List(Box::new(elem_ty))),
+                            diverges: false,
+                            span,
+                        })
+                    }
                     "sum" => {
                         self.expect_method_arity("List::sum", args, 0, span)?;
                         if elem_ty != ValType::Int {
@@ -3174,10 +4374,23 @@ impl Checker {
                             span,
                         })
                     }
+                    "remove" => {
+                        self.expect_method_arity("Map::remove", args, 1, span)?;
+                        let tk = self.check_expr_expect(&args[0], scope, ctx, &kty)?;
+                        Some(TypedExpr {
+                            kind: TypedExprKind::ContainerOp(TypedContainerOp::MapRemove {
+                                map: Box::new(trecv),
+                                key: Box::new(tk),
+                            }),
+                            ty: Some(ValType::Map(Box::new(kty), Box::new(vty))),
+                            diverges: false,
+                            span,
+                        })
+                    }
                     "set" => {
                         self.diags.push(Diagnostic::new(
                             DiagCode::E0211ImmutableAssignment,
-                            "`Map::set` is an in-place statement on a `let mut` variable; use `Map::insert` for a pure expression",
+                            "`Map::set` is an in-place statement on a mutable variable (`let mut` or `inout`); use `Map::insert` for a pure expression",
                             Some(method_span),
                         ));
                         None
@@ -3331,6 +4544,7 @@ impl Checker {
             }
             tparams.push(TypedParam {
                 id,
+                mode: ParamMode::In,
                 name: p.name.clone(),
                 ty: pty.clone(),
                 span: p.span,
@@ -3341,6 +4555,7 @@ impl Checker {
             ret_ty: None,
             law_target: ctx.law_target,
             closure_depth: inner_depth,
+            old_ctx: ctx.old_ctx,
         };
         let tbody = if let Some(exp) = expected_ret {
             self.check_expr_expect(body, &cscope, inner_ctx, exp)?
@@ -3359,4 +4574,189 @@ impl Checker {
 
         Some((tparams, tbody))
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InOutUsage {
+    Absent,
+    InjectiveCarried,
+    Lossy(Span),
+}
+
+impl InOutUsage {
+    fn combine(self, other: Self) -> Self {
+        match (self, other) {
+            (InOutUsage::Lossy(s), _) | (_, InOutUsage::Lossy(s)) => InOutUsage::Lossy(s),
+            (InOutUsage::InjectiveCarried, _) | (_, InOutUsage::InjectiveCarried) => {
+                InOutUsage::InjectiveCarried
+            }
+            (InOutUsage::Absent, InOutUsage::Absent) => InOutUsage::Absent,
+        }
+    }
+}
+
+fn analyze_via_body_inout_usage(expr: &TypedExpr, target: LocalId) -> InOutUsage {
+    match &expr.kind {
+        TypedExprKind::Local { id, .. } => {
+            if *id == target {
+                InOutUsage::InjectiveCarried
+            } else {
+                InOutUsage::Absent
+            }
+        }
+        TypedExprKind::IntLit(_)
+        | TypedExprKind::U64Lit(_)
+        | TypedExprKind::BoolLit(_)
+        | TypedExprKind::OptionNone { .. } => InOutUsage::Absent,
+        TypedExprKind::EnumLit { payload, .. } => match payload {
+            Some(p) => analyze_via_body_inout_usage(p, target),
+            None => InOutUsage::Absent,
+        },
+        TypedExprKind::OptionSome { value, .. } => analyze_via_body_inout_usage(value, target),
+        TypedExprKind::TupleLit(items) | TypedExprKind::StructLit { fields: items, .. } => {
+            items.iter().fold(InOutUsage::Absent, |acc, item| {
+                acc.combine(analyze_via_body_inout_usage(item, target))
+            })
+        }
+        TypedExprKind::Block { stmts, tail } if stmts.is_empty() => match tail {
+            Some(t) => analyze_via_body_inout_usage(t, target),
+            None => InOutUsage::Absent,
+        },
+        _ => {
+            let mut set = BTreeSet::new();
+            set.insert(target);
+            match find_any_local_in_expr(expr, &set) {
+                Some((_, _, use_span)) => InOutUsage::Lossy(use_span),
+                None => InOutUsage::Absent,
+            }
+        }
+    }
+}
+
+fn find_any_local_in_expr(
+    expr: &TypedExpr,
+    targets: &BTreeSet<LocalId>,
+) -> Option<(LocalId, String, Span)> {
+    match &expr.kind {
+        TypedExprKind::IntLit(_)
+        | TypedExprKind::U64Lit(_)
+        | TypedExprKind::BoolLit(_)
+        | TypedExprKind::OptionNone { .. } => None,
+        TypedExprKind::Local { id, name } => {
+            if targets.contains(id) {
+                Some((*id, name.clone(), expr.span))
+            } else {
+                None
+            }
+        }
+        TypedExprKind::TupleLit(items)
+        | TypedExprKind::ListLit { items, .. }
+        | TypedExprKind::StructLit { fields: items, .. } => items
+            .iter()
+            .find_map(|item| find_any_local_in_expr(item, targets)),
+        TypedExprKind::MapLit { entries, .. } => entries.iter().find_map(|(k, v)| {
+            find_any_local_in_expr(k, targets).or_else(|| find_any_local_in_expr(v, targets))
+        }),
+        TypedExprKind::TupleProj { tuple: inner, .. }
+        | TypedExprKind::OptionSome { value: inner, .. }
+        | TypedExprKind::FieldProj { base: inner, .. }
+        | TypedExprKind::Unary { expr: inner, .. }
+        | TypedExprKind::Return { value: inner } => find_any_local_in_expr(inner, targets),
+        TypedExprKind::EnumLit { payload, .. } => payload
+            .as_ref()
+            .and_then(|p| find_any_local_in_expr(p, targets)),
+        TypedExprKind::Binary { lhs, rhs, .. } => {
+            find_any_local_in_expr(lhs, targets).or_else(|| find_any_local_in_expr(rhs, targets))
+        }
+        TypedExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => find_any_local_in_expr(cond, targets)
+            .or_else(|| find_any_local_in_expr(then_branch, targets))
+            .or_else(|| {
+                else_branch
+                    .as_ref()
+                    .and_then(|eb| find_any_local_in_expr(eb, targets))
+            }),
+        TypedExprKind::Match { scrutinee, arms } => find_any_local_in_expr(scrutinee, targets)
+            .or_else(|| {
+                arms.iter().find_map(|a| {
+                    a.guard
+                        .as_ref()
+                        .and_then(|g| find_any_local_in_expr(g, targets))
+                        .or_else(|| find_any_local_in_expr(&a.body, targets))
+                })
+            }),
+        TypedExprKind::Call { args, .. } => args
+            .iter()
+            .find_map(|a| find_any_local_in_expr(&a.expr, targets)),
+        TypedExprKind::ContainerOp(cop) => match cop {
+            TypedContainerOp::ListLen(a)
+            | TypedContainerOp::ListIsEmpty(a)
+            | TypedContainerOp::ListSumInt(a)
+            | TypedContainerOp::MapLen(a)
+            | TypedContainerOp::MapKeys(a)
+            | TypedContainerOp::MapValues(a) => find_any_local_in_expr(a, targets),
+            TypedContainerOp::ListGet { list: a, index: b }
+            | TypedContainerOp::ListContains { list: a, elem: b }
+            | TypedContainerOp::ListPush { list: a, elem: b }
+            | TypedContainerOp::MapContains { map: a, key: b }
+            | TypedContainerOp::MapGet { map: a, key: b }
+            | TypedContainerOp::MapRemove { map: a, key: b } => {
+                find_any_local_in_expr(a, targets).or_else(|| find_any_local_in_expr(b, targets))
+            }
+            TypedContainerOp::MapInsert { map, key, val } => find_any_local_in_expr(map, targets)
+                .or_else(|| find_any_local_in_expr(key, targets))
+                .or_else(|| find_any_local_in_expr(val, targets)),
+            TypedContainerOp::ListMap { list, body, .. }
+            | TypedContainerOp::ListFilter { list, body, .. } => {
+                find_any_local_in_expr(list, targets)
+                    .or_else(|| find_any_local_in_expr(body, targets))
+            }
+            TypedContainerOp::ListFold {
+                list, init, body, ..
+            } => find_any_local_in_expr(list, targets)
+                .or_else(|| find_any_local_in_expr(init, targets))
+                .or_else(|| find_any_local_in_expr(body, targets)),
+            TypedContainerOp::MapMapValues { map, body, .. } => {
+                find_any_local_in_expr(map, targets)
+                    .or_else(|| find_any_local_in_expr(body, targets))
+            }
+        },
+        TypedExprKind::Quantifier { coll, body, .. } => {
+            find_any_local_in_expr(coll, targets).or_else(|| find_any_local_in_expr(body, targets))
+        }
+        TypedExprKind::Block { stmts, tail } => {
+            find_any_local_in_stmts(stmts, targets).or_else(|| {
+                tail.as_ref()
+                    .and_then(|t| find_any_local_in_expr(t, targets))
+            })
+        }
+    }
+}
+
+fn find_any_local_in_stmts(
+    stmts: &[TypedStmt],
+    targets: &BTreeSet<LocalId>,
+) -> Option<(LocalId, String, Span)> {
+    stmts.iter().find_map(|s| match s {
+        TypedStmt::Let { value, .. } => find_any_local_in_expr(value, targets),
+        TypedStmt::Assign {
+            id,
+            name,
+            value,
+            span,
+        } => {
+            if targets.contains(id) {
+                Some((*id, name.clone(), *span))
+            } else {
+                find_any_local_in_expr(value, targets)
+            }
+        }
+        TypedStmt::For { iter, body, .. } => {
+            find_any_local_in_expr(iter, targets).or_else(|| find_any_local_in_stmts(body, targets))
+        }
+        TypedStmt::Expr { expr, .. } => find_any_local_in_expr(expr, targets),
+    })
 }

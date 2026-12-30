@@ -418,11 +418,23 @@ dependencies = [
  "serde",
  "serde_json",
  "toml",
+ "vouch-codegen-rust",
  "vouch-explore",
  "vouch-front",
  "vouch-kernel",
  "vouch-lower",
+ "vouch-rt",
  "vouch-sir",
+ "vouch-vir",
+]
+
+[[package]]
+name = "vouch-codegen-rust"
+version = "0.1.0"
+dependencies = [
+ "num-bigint",
+ "vouch-rt",
+ "vouch-vir",
 ]
 
 [[package]]
@@ -452,6 +464,7 @@ dependencies = [
  "num-bigint",
  "num-traits",
  "serde",
+ "serde_json",
  "sha2",
 ]
 
@@ -467,6 +480,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "vouch-rt"
+version = "0.1.0"
+dependencies = [
+ "num-bigint",
+ "num-traits",
+]
+
+[[package]]
 name = "vouch-sir"
 version = "0.1.0"
 dependencies = [
@@ -475,6 +496,17 @@ dependencies = [
  "serde",
  "sha2",
  "vouch-front",
+]
+
+[[package]]
+name = "vouch-vir"
+version = "0.1.0"
+dependencies = [
+ "num-bigint",
+ "serde",
+ "sha2",
+ "vouch-front",
+ "vouch-sir",
 ]
 
 [[package]]
