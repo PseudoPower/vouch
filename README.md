@@ -6,6 +6,8 @@ Vouch 面向需要明确行为保证的业务核心。人类审查允许的结�
 
 **Design v5 · S0/K0 + S1/K1** · 当前仓库已包含完整的设计评审文档与可运行的 11-crate Rust 工作区（`vouch-front`、`vouch-sir`、`vouch-smt`、`vouch-explore`、`vouch-lower`、`vouch-kernel`、`vouch-proof`、`vouch-vir`、`vouch-codegen-rust`、`vouch-rt`、`vouch-cli`）。
 
+> **K1.1 可靠性提示**　当前小核可接受错误证明，审计也可能把同名定理记为已证 Law。K1.2 修复完成前，请勿用 `UniversalProved` 单独验收业务规则。详见[评审与复现方法](docs/k1.1-kernel-review.md)。
+
 ## 快速运行
 
 ```sh
@@ -41,6 +43,8 @@ spec sum(xs: List<Int>) -> Int {
 
 ## 文档
 
+- [K1.1 证明小核可靠性评审](docs/k1.1-kernel-review.md) — 两条错误推导、守恒 Law 变异与 [T26–T34 回归测试](crates/vouch-cli/tests/kernel_soundness_review.rs)
+- [K1.2 实施计划](docs/k1.2-implementation-plan.md) — 值与变量检查、定义域一致性、独立生成证明义务和证书迁移
 - [MVP 架构设计 v5 · Contract-first](docs/mvp-architecture.md) — 对外语义、观察完整性与证据边界
 - [S1.2/K1.1 实施计划 · 反例缩减、有限行为表求解与 `.vpf` 证明小核](docs/s1-k1-part2-implementation-plan.md) — `vouch falsify`、纯 Rust CDCL 行为表、契约级精化 `diff`、`vcl-k1-v1` 归纳证明小核与清结算守恒全称证明
 - [S1.1/K1.0 实施计划 · 状态适配、VIR 与安全 Rust 代码生成](docs/s1-k1-implementation-plan.md) — `inout`、`implements ... via`、`AdapterOk` 自动保持、`K1.0` 状态双算与 `VIR → Rust` 三路对拍
