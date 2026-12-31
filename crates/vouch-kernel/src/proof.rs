@@ -4707,128 +4707,169 @@ fn free_vars_term(term: &VclTerm) -> BTreeSet<VarId> {
     out
 }
 
-fn collect_free_vars_term(term: &VclTerm, bound: &BTreeSet<VarId>, out: &mut BTreeSet<VarId>) {
-    match term {
-        VclTerm::Lit { .. } | VclTerm::NoneLit { .. } => {}
-        VclTerm::Var { id, .. } => {
-            if !bound.contains(id) {
-                out.insert(*id);
-            }
-        }
-        VclTerm::Let { var, val, body, .. } => {
-            collect_free_vars_term(val, bound, out);
-            let mut inner = bound.clone();
-            inner.insert(*var);
-            collect_free_vars_term(body, &inner, out);
-        }
-        VclTerm::Unary { expr, .. }
-        | VclTerm::TupleProj { tuple: expr, .. }
-        | VclTerm::SomeLit { value: expr, .. }
-        | VclTerm::FieldProj { base: expr, .. }
-        | VclTerm::StepContinue { state: expr, .. }
-        | VclTerm::StepReturn { value: expr, .. } => collect_free_vars_term(expr, bound, out),
-        VclTerm::Binary { lhs, rhs, .. }
-        | VclTerm::ListCons {
-            head: lhs,
-            tail: rhs,
-            ..
-        } => {
-            collect_free_vars_term(lhs, bound, out);
-            collect_free_vars_term(rhs, bound, out);
-        }
-        VclTerm::If {
-            cond,
-            then_branch,
-            else_branch,
-            ..
-        } => {
-            collect_free_vars_term(cond, bound, out);
-            collect_free_vars_term(then_branch, bound, out);
-            collect_free_vars_term(else_branch, bound, out);
-        }
-        VclTerm::Call { args, .. }
-        | VclTerm::TupleLit { items: args, .. }
-        | VclTerm::ListLit { items: args, .. }
-        | VclTerm::StructLit { fields: args, .. } => {
-            for a in args {
-                collect_free_vars_term(a, bound, out);
-            }
-        }
-        VclTerm::MapLit { entries, .. } => {
-            for (k, v) in entries {
-                collect_free_vars_term(k, bound, out);
-                collect_free_vars_term(v, bound, out);
-            }
-        }
-        VclTerm::EnumLit { payload, .. } => {
-            if let Some(p) = payload {
-                collect_free_vars_term(p, bound, out);
-            }
-        }
-        VclTerm::Match {
-            scrutinee, arms, ..
-        } => {
-            collect_free_vars_term(scrutinee, bound, out);
-            for arm in arms {
-                let mut inner = bound.clone();
-                collect_pattern_vars(&arm.pattern, &mut inner);
-                if let Some(g) = &arm.guard {
-                    collect_free_vars_term(g, &inner, out);
+fn collect_free_vars_term(
+    root: &VclTerm,
+    initial_bound: &BTreeSet<VarId>,
+    out: &mut BTreeSet<VarId>,
+) {
+    enum Work<'a> {
+        Term(&'a VclTerm),
+        InsertBound(Vec<VarId>),
+        RestoreBound(Vec<VarId>),
+    }
+
+    let mut bound = initial_bound.clone();
+    let mut work: Vec<Work<'_>> = vec![Work::Term(root)];
+
+    while let Some(item) = work.pop() {
+        match item {
+            Work::InsertBound(vars) => {
+                for v in vars {
+                    bound.insert(v);
                 }
-                collect_free_vars_term(&arm.body, &inner, out);
             }
-        }
-        VclTerm::Container { op, .. } => match op {
-            VclContainerOp::ListConcat { lhs: a, rhs: b }
-            | VclContainerOp::ListGet { list: a, index: b }
-            | VclContainerOp::ListContains { list: a, elem: b }
-            | VclContainerOp::ListPush { list: a, elem: b }
-            | VclContainerOp::MapContains { map: a, key: b }
-            | VclContainerOp::MapGet { map: a, key: b }
-            | VclContainerOp::MapRemove { map: a, key: b } => {
-                collect_free_vars_term(a, bound, out);
-                collect_free_vars_term(b, bound, out);
+            Work::RestoreBound(added) => {
+                for v in added {
+                    bound.remove(&v);
+                }
             }
-            VclContainerOp::ListLen { list: a }
-            | VclContainerOp::ListSumInt { list: a }
-            | VclContainerOp::MapLen { map: a }
-            | VclContainerOp::MapKeys { map: a }
-            | VclContainerOp::MapValues { map: a } => collect_free_vars_term(a, bound, out),
-            VclContainerOp::MapSet { map, key, val } => {
-                collect_free_vars_term(map, bound, out);
-                collect_free_vars_term(key, bound, out);
-                collect_free_vars_term(val, bound, out);
-            }
-        },
-        VclTerm::FoldUntil {
-            coll,
-            init,
-            env_args,
-            ..
-        }
-        | VclTerm::ListFold {
-            coll,
-            init,
-            env_args,
-            ..
-        } => {
-            collect_free_vars_term(coll, bound, out);
-            collect_free_vars_term(init, bound, out);
-            for a in env_args {
-                collect_free_vars_term(a, bound, out);
-            }
-        }
-        VclTerm::ListMap { list, env_args, .. } | VclTerm::ListFilter { list, env_args, .. } => {
-            collect_free_vars_term(list, bound, out);
-            for a in env_args {
-                collect_free_vars_term(a, bound, out);
-            }
-        }
-        VclTerm::MapMapValues { map, env_args, .. } => {
-            collect_free_vars_term(map, bound, out);
-            for a in env_args {
-                collect_free_vars_term(a, bound, out);
-            }
+            Work::Term(term) => match term {
+                VclTerm::Lit { .. } | VclTerm::NoneLit { .. } => {}
+                VclTerm::Var { id, .. } => {
+                    if !bound.contains(id) {
+                        out.insert(*id);
+                    }
+                }
+                VclTerm::Let { var, val, body, .. } => {
+                    if bound.contains(var) {
+                        work.push(Work::Term(body));
+                        work.push(Work::Term(val));
+                    } else {
+                        work.push(Work::RestoreBound(vec![*var]));
+                        work.push(Work::Term(body));
+                        work.push(Work::InsertBound(vec![*var]));
+                        work.push(Work::Term(val));
+                    }
+                }
+                VclTerm::Unary { expr, .. }
+                | VclTerm::TupleProj { tuple: expr, .. }
+                | VclTerm::SomeLit { value: expr, .. }
+                | VclTerm::FieldProj { base: expr, .. }
+                | VclTerm::StepContinue { state: expr, .. }
+                | VclTerm::StepReturn { value: expr, .. } => work.push(Work::Term(expr)),
+                VclTerm::Binary { lhs, rhs, .. }
+                | VclTerm::ListCons {
+                    head: lhs,
+                    tail: rhs,
+                    ..
+                } => {
+                    work.push(Work::Term(rhs));
+                    work.push(Work::Term(lhs));
+                }
+                VclTerm::If {
+                    cond,
+                    then_branch,
+                    else_branch,
+                    ..
+                } => {
+                    work.push(Work::Term(else_branch));
+                    work.push(Work::Term(then_branch));
+                    work.push(Work::Term(cond));
+                }
+                VclTerm::Call { args, .. }
+                | VclTerm::TupleLit { items: args, .. }
+                | VclTerm::ListLit { items: args, .. }
+                | VclTerm::StructLit { fields: args, .. } => {
+                    for a in args.iter().rev() {
+                        work.push(Work::Term(a));
+                    }
+                }
+                VclTerm::MapLit { entries, .. } => {
+                    for (k, v) in entries.iter().rev() {
+                        work.push(Work::Term(v));
+                        work.push(Work::Term(k));
+                    }
+                }
+                VclTerm::EnumLit { payload, .. } => {
+                    if let Some(p) = payload {
+                        work.push(Work::Term(p));
+                    }
+                }
+                VclTerm::Match {
+                    scrutinee, arms, ..
+                } => {
+                    for arm in arms.iter().rev() {
+                        let mut pvars = BTreeSet::new();
+                        collect_pattern_vars(&arm.pattern, &mut pvars);
+                        let newly_added: Vec<VarId> =
+                            pvars.into_iter().filter(|v| !bound.contains(v)).collect();
+                        if !newly_added.is_empty() {
+                            work.push(Work::RestoreBound(newly_added.clone()));
+                        }
+                        work.push(Work::Term(&arm.body));
+                        if let Some(g) = &arm.guard {
+                            work.push(Work::Term(g));
+                        }
+                        if !newly_added.is_empty() {
+                            work.push(Work::InsertBound(newly_added));
+                        }
+                    }
+                    work.push(Work::Term(scrutinee));
+                }
+                VclTerm::Container { op, .. } => match op {
+                    VclContainerOp::ListConcat { lhs: a, rhs: b }
+                    | VclContainerOp::ListGet { list: a, index: b }
+                    | VclContainerOp::ListContains { list: a, elem: b }
+                    | VclContainerOp::ListPush { list: a, elem: b }
+                    | VclContainerOp::MapContains { map: a, key: b }
+                    | VclContainerOp::MapGet { map: a, key: b }
+                    | VclContainerOp::MapRemove { map: a, key: b } => {
+                        work.push(Work::Term(b));
+                        work.push(Work::Term(a));
+                    }
+                    VclContainerOp::ListLen { list: a }
+                    | VclContainerOp::ListSumInt { list: a }
+                    | VclContainerOp::MapLen { map: a }
+                    | VclContainerOp::MapKeys { map: a }
+                    | VclContainerOp::MapValues { map: a } => work.push(Work::Term(a)),
+                    VclContainerOp::MapSet { map, key, val } => {
+                        work.push(Work::Term(val));
+                        work.push(Work::Term(key));
+                        work.push(Work::Term(map));
+                    }
+                },
+                VclTerm::FoldUntil {
+                    coll,
+                    init,
+                    env_args,
+                    ..
+                }
+                | VclTerm::ListFold {
+                    coll,
+                    init,
+                    env_args,
+                    ..
+                } => {
+                    for a in env_args.iter().rev() {
+                        work.push(Work::Term(a));
+                    }
+                    work.push(Work::Term(init));
+                    work.push(Work::Term(coll));
+                }
+                VclTerm::ListMap { list, env_args, .. }
+                | VclTerm::ListFilter { list, env_args, .. } => {
+                    for a in env_args.iter().rev() {
+                        work.push(Work::Term(a));
+                    }
+                    work.push(Work::Term(list));
+                }
+                VclTerm::MapMapValues { map, env_args, .. } => {
+                    for a in env_args.iter().rev() {
+                        work.push(Work::Term(a));
+                    }
+                    work.push(Work::Term(map));
+                }
+            },
         }
     }
 }
@@ -5481,123 +5522,127 @@ fn collect_context_vars(
     }
 }
 
-fn collect_all_vars_term(term: &VclTerm, out: &mut BTreeSet<VarId>) {
-    match term {
-        VclTerm::Lit { .. } | VclTerm::NoneLit { .. } => {}
-        VclTerm::Var { id, .. } => {
-            out.insert(*id);
-        }
-        VclTerm::Let { var, val, body, .. } => {
-            out.insert(*var);
-            collect_all_vars_term(val, out);
-            collect_all_vars_term(body, out);
-        }
-        VclTerm::Unary { expr, .. }
-        | VclTerm::TupleProj { tuple: expr, .. }
-        | VclTerm::SomeLit { value: expr, .. }
-        | VclTerm::FieldProj { base: expr, .. }
-        | VclTerm::StepContinue { state: expr, .. }
-        | VclTerm::StepReturn { value: expr, .. } => collect_all_vars_term(expr, out),
-        VclTerm::Binary { lhs, rhs, .. }
-        | VclTerm::ListCons {
-            head: lhs,
-            tail: rhs,
-            ..
-        } => {
-            collect_all_vars_term(lhs, out);
-            collect_all_vars_term(rhs, out);
-        }
-        VclTerm::If {
-            cond,
-            then_branch,
-            else_branch,
-            ..
-        } => {
-            collect_all_vars_term(cond, out);
-            collect_all_vars_term(then_branch, out);
-            collect_all_vars_term(else_branch, out);
-        }
-        VclTerm::Call { args, .. }
-        | VclTerm::TupleLit { items: args, .. }
-        | VclTerm::ListLit { items: args, .. }
-        | VclTerm::StructLit { fields: args, .. } => {
-            for a in args {
-                collect_all_vars_term(a, out);
+fn collect_all_vars_term(root: &VclTerm, out: &mut BTreeSet<VarId>) {
+    let mut stack = vec![root];
+    while let Some(term) = stack.pop() {
+        match term {
+            VclTerm::Lit { .. } | VclTerm::NoneLit { .. } => {}
+            VclTerm::Var { id, .. } => {
+                out.insert(*id);
             }
-        }
-        VclTerm::MapLit { entries, .. } => {
-            for (k, v) in entries {
-                collect_all_vars_term(k, out);
-                collect_all_vars_term(v, out);
+            VclTerm::Let { var, val, body, .. } => {
+                out.insert(*var);
+                stack.push(val);
+                stack.push(body);
             }
-        }
-        VclTerm::EnumLit { payload, .. } => {
-            if let Some(p) = payload {
-                collect_all_vars_term(p, out);
+            VclTerm::Unary { expr, .. }
+            | VclTerm::TupleProj { tuple: expr, .. }
+            | VclTerm::SomeLit { value: expr, .. }
+            | VclTerm::FieldProj { base: expr, .. }
+            | VclTerm::StepContinue { state: expr, .. }
+            | VclTerm::StepReturn { value: expr, .. } => stack.push(expr),
+            VclTerm::Binary { lhs, rhs, .. }
+            | VclTerm::ListCons {
+                head: lhs,
+                tail: rhs,
+                ..
+            } => {
+                stack.push(lhs);
+                stack.push(rhs);
             }
-        }
-        VclTerm::Match {
-            scrutinee, arms, ..
-        } => {
-            collect_all_vars_term(scrutinee, out);
-            for arm in arms {
-                collect_pattern_vars(&arm.pattern, out);
-                if let Some(g) = &arm.guard {
-                    collect_all_vars_term(g, out);
+            VclTerm::If {
+                cond,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                stack.push(cond);
+                stack.push(then_branch);
+                stack.push(else_branch);
+            }
+            VclTerm::Call { args, .. }
+            | VclTerm::TupleLit { items: args, .. }
+            | VclTerm::ListLit { items: args, .. }
+            | VclTerm::StructLit { fields: args, .. } => {
+                for a in args {
+                    stack.push(a);
                 }
-                collect_all_vars_term(&arm.body, out);
             }
-        }
-        VclTerm::Container { op, .. } => match op {
-            VclContainerOp::ListConcat { lhs: a, rhs: b }
-            | VclContainerOp::ListGet { list: a, index: b }
-            | VclContainerOp::ListContains { list: a, elem: b }
-            | VclContainerOp::ListPush { list: a, elem: b }
-            | VclContainerOp::MapContains { map: a, key: b }
-            | VclContainerOp::MapGet { map: a, key: b }
-            | VclContainerOp::MapRemove { map: a, key: b } => {
-                collect_all_vars_term(a, out);
-                collect_all_vars_term(b, out);
+            VclTerm::MapLit { entries, .. } => {
+                for (k, v) in entries {
+                    stack.push(k);
+                    stack.push(v);
+                }
             }
-            VclContainerOp::ListLen { list: a }
-            | VclContainerOp::ListSumInt { list: a }
-            | VclContainerOp::MapLen { map: a }
-            | VclContainerOp::MapKeys { map: a }
-            | VclContainerOp::MapValues { map: a } => collect_all_vars_term(a, out),
-            VclContainerOp::MapSet { map, key, val } => {
-                collect_all_vars_term(map, out);
-                collect_all_vars_term(key, out);
-                collect_all_vars_term(val, out);
+            VclTerm::EnumLit { payload, .. } => {
+                if let Some(p) = payload {
+                    stack.push(p);
+                }
             }
-        },
-        VclTerm::FoldUntil {
-            coll,
-            init,
-            env_args,
-            ..
-        }
-        | VclTerm::ListFold {
-            coll,
-            init,
-            env_args,
-            ..
-        } => {
-            collect_all_vars_term(coll, out);
-            collect_all_vars_term(init, out);
-            for a in env_args {
-                collect_all_vars_term(a, out);
+            VclTerm::Match {
+                scrutinee, arms, ..
+            } => {
+                stack.push(scrutinee);
+                for arm in arms {
+                    collect_pattern_vars(&arm.pattern, out);
+                    if let Some(g) = &arm.guard {
+                        stack.push(g);
+                    }
+                    stack.push(&arm.body);
+                }
             }
-        }
-        VclTerm::ListMap { list, env_args, .. } | VclTerm::ListFilter { list, env_args, .. } => {
-            collect_all_vars_term(list, out);
-            for a in env_args {
-                collect_all_vars_term(a, out);
+            VclTerm::Container { op, .. } => match op {
+                VclContainerOp::ListConcat { lhs: a, rhs: b }
+                | VclContainerOp::ListGet { list: a, index: b }
+                | VclContainerOp::ListContains { list: a, elem: b }
+                | VclContainerOp::ListPush { list: a, elem: b }
+                | VclContainerOp::MapContains { map: a, key: b }
+                | VclContainerOp::MapGet { map: a, key: b }
+                | VclContainerOp::MapRemove { map: a, key: b } => {
+                    stack.push(a);
+                    stack.push(b);
+                }
+                VclContainerOp::ListLen { list: a }
+                | VclContainerOp::ListSumInt { list: a }
+                | VclContainerOp::MapLen { map: a }
+                | VclContainerOp::MapKeys { map: a }
+                | VclContainerOp::MapValues { map: a } => stack.push(a),
+                VclContainerOp::MapSet { map, key, val } => {
+                    stack.push(map);
+                    stack.push(key);
+                    stack.push(val);
+                }
+            },
+            VclTerm::FoldUntil {
+                coll,
+                init,
+                env_args,
+                ..
             }
-        }
-        VclTerm::MapMapValues { map, env_args, .. } => {
-            collect_all_vars_term(map, out);
-            for a in env_args {
-                collect_all_vars_term(a, out);
+            | VclTerm::ListFold {
+                coll,
+                init,
+                env_args,
+                ..
+            } => {
+                stack.push(coll);
+                stack.push(init);
+                for a in env_args {
+                    stack.push(a);
+                }
+            }
+            VclTerm::ListMap { list, env_args, .. }
+            | VclTerm::ListFilter { list, env_args, .. } => {
+                stack.push(list);
+                for a in env_args {
+                    stack.push(a);
+                }
+            }
+            VclTerm::MapMapValues { map, env_args, .. } => {
+                stack.push(map);
+                for a in env_args {
+                    stack.push(a);
+                }
             }
         }
     }

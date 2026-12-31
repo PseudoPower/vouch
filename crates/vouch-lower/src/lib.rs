@@ -727,9 +727,20 @@ fn lower_decision_goal_inner(
     via_dec_eval_def: Option<DefId>,
     limits: IdLimits,
 ) -> Result<VclGoal, LowerError> {
-    let max_def = env.defs.iter().map(|d| d.id.0).max().unwrap_or(1000);
-    let used_defs: BTreeSet<u32> = env.defs.iter().map(|d| d.id.0).collect();
-    let used_vars = collect_all_vcl_vars(&env.defs);
+    // Reserve EVERY `FnId` in `module.functions` as well as every `DefId` already in `env.defs`,
+    // so DEC-lifted closures can never collide with module functions referenced by `input`/`expect`.
+    let mut used_defs: BTreeSet<u32> = env.defs.iter().map(|d| d.id.0).collect();
+    used_defs.extend(module.functions.iter().map(|f| f.id.0));
+    let max_def = used_defs.iter().copied().max().unwrap_or(1000);
+
+    let mut used_vars = collect_all_vcl_vars(&env.defs);
+    used_vars.extend(
+        module
+            .functions
+            .iter()
+            .flat_map(|f| f.params.iter().map(|p| p.id.0)),
+    );
+    let max_var = used_vars.iter().copied().max().unwrap_or(0);
     let used_locals = collect_all_module_local_ids(module);
     let mut ctx = LowerBuilder {
         module,
@@ -742,7 +753,12 @@ fn lower_decision_goal_inner(
             max_def.checked_add(100).unwrap_or(1000),
             limits.max_def_id,
         ),
-        var_alloc: IdAllocator::new("VarId", used_vars, 500_000, limits.max_var_id),
+        var_alloc: IdAllocator::new(
+            "VarId",
+            used_vars,
+            max_var.max(500_000).checked_add(1).unwrap_or(500_001),
+            limits.max_var_id,
+        ),
         synth_local_alloc: IdAllocator::new(
             "LocalId",
             used_locals,
@@ -755,6 +771,45 @@ fn lower_decision_goal_inner(
         lifted_prefix: "dec_lifted",
         lifted_defs: Vec::new(),
     };
+
+    // Recursively collect and lower any helper functions (and their `requires`/body callees)
+    // referenced by `decision.inputs` or `decision.expect` that are not yet present in `env.defs`.
+    let existing_def_ids: BTreeSet<DefId> = env.defs.iter().map(|d| d.id).collect();
+    let mut queue = Vec::new();
+    for inp in &decision.inputs {
+        collect_fn_callees(inp, &mut queue);
+    }
+    collect_fn_callees(&decision.expect, &mut queue);
+
+    let mut missing_fns = BTreeSet::new();
+    while let Some(fid) = queue.pop() {
+        if existing_def_ids.contains(&DefId(fid.0)) || !missing_fns.insert(fid) {
+            continue;
+        }
+        let func =
+            module
+                .function(fid)
+                .ok_or_else(|| LowerError::UnsupportedImperativeControlFlow {
+                    reason: format!(
+                        "decision '{}' references unknown function FnId({})",
+                        decision.name, fid.0
+                    ),
+                    span: decision.span,
+                })?;
+        for r in &func.requires {
+            collect_fn_callees(&r.expr, &mut queue);
+        }
+        collect_fn_callees(&func.body, &mut queue);
+    }
+
+    let mut extra_defs = Vec::with_capacity(missing_fns.len());
+    for fid in missing_fns {
+        let func = module
+            .function(fid)
+            .expect("collected decision helper FnId must exist in SirModule");
+        extra_defs.push(ctx.lower_single_fn(func)?);
+    }
+
     let empty_map = BTreeMap::new();
     let empty_muts = BTreeSet::new();
     let mut args = Vec::with_capacity(decision.inputs.len());
@@ -768,6 +823,7 @@ fn lower_decision_goal_inner(
         ctx.lower_expr_effects(&decision.expect, &mut m, &empty_muts, None)?;
     let expect_vcl = wrap_lets(exp_lets, exp_term);
     env.defs.extend(ctx.lifted_defs);
+    env.defs.extend(extra_defs);
 
     if let Some(dec_eval_def) = via_dec_eval_def {
         let lhs = VclTerm::Call {
@@ -6174,123 +6230,126 @@ fn collect_vcl_vars_in_pattern(pat: &VclPattern, out: &mut BTreeSet<u32>) {
     }
 }
 
-fn collect_vcl_vars_in_term(term: &VclTerm, out: &mut BTreeSet<u32>) {
-    match term {
-        VclTerm::Lit { .. } | VclTerm::NoneLit { .. } => {}
-        VclTerm::Var { id, .. } => {
-            out.insert(id.0);
-        }
-        VclTerm::Unary { expr, .. }
-        | VclTerm::TupleProj { tuple: expr, .. }
-        | VclTerm::FieldProj { base: expr, .. }
-        | VclTerm::SomeLit { value: expr, .. }
-        | VclTerm::StepReturn { value: expr, .. }
-        | VclTerm::StepContinue { state: expr, .. } => collect_vcl_vars_in_term(expr, out),
-        VclTerm::Binary { lhs, rhs, .. }
-        | VclTerm::ListCons {
-            head: lhs,
-            tail: rhs,
-            ..
-        } => {
-            collect_vcl_vars_in_term(lhs, out);
-            collect_vcl_vars_in_term(rhs, out);
-        }
-        VclTerm::If {
-            cond,
-            then_branch,
-            else_branch,
-            ..
-        } => {
-            collect_vcl_vars_in_term(cond, out);
-            collect_vcl_vars_in_term(then_branch, out);
-            collect_vcl_vars_in_term(else_branch, out);
-        }
-        VclTerm::Let { var, val, body, .. } => {
-            out.insert(var.0);
-            collect_vcl_vars_in_term(val, out);
-            collect_vcl_vars_in_term(body, out);
-        }
-        VclTerm::TupleLit { items, .. }
-        | VclTerm::ListLit { items, .. }
-        | VclTerm::StructLit { fields: items, .. }
-        | VclTerm::Call { args: items, .. } => {
-            for t in items {
-                collect_vcl_vars_in_term(t, out);
+fn collect_vcl_vars_in_term(root: &VclTerm, out: &mut BTreeSet<u32>) {
+    let mut stack = vec![root];
+    while let Some(term) = stack.pop() {
+        match term {
+            VclTerm::Lit { .. } | VclTerm::NoneLit { .. } => {}
+            VclTerm::Var { id, .. } => {
+                out.insert(id.0);
             }
-        }
-        VclTerm::MapLit { entries, .. } => {
-            for (k, v) in entries {
-                collect_vcl_vars_in_term(k, out);
-                collect_vcl_vars_in_term(v, out);
+            VclTerm::Unary { expr, .. }
+            | VclTerm::TupleProj { tuple: expr, .. }
+            | VclTerm::FieldProj { base: expr, .. }
+            | VclTerm::SomeLit { value: expr, .. }
+            | VclTerm::StepReturn { value: expr, .. }
+            | VclTerm::StepContinue { state: expr, .. } => stack.push(expr),
+            VclTerm::Binary { lhs, rhs, .. }
+            | VclTerm::ListCons {
+                head: lhs,
+                tail: rhs,
+                ..
+            } => {
+                stack.push(lhs);
+                stack.push(rhs);
             }
-        }
-        VclTerm::EnumLit { payload, .. } => {
-            if let Some(p) = payload {
-                collect_vcl_vars_in_term(p, out);
+            VclTerm::If {
+                cond,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                stack.push(cond);
+                stack.push(then_branch);
+                stack.push(else_branch);
             }
-        }
-        VclTerm::Match {
-            scrutinee, arms, ..
-        } => {
-            collect_vcl_vars_in_term(scrutinee, out);
-            for a in arms {
-                collect_vcl_vars_in_pattern(&a.pattern, out);
-                if let Some(g) = &a.guard {
-                    collect_vcl_vars_in_term(g, out);
+            VclTerm::Let { var, val, body, .. } => {
+                out.insert(var.0);
+                stack.push(val);
+                stack.push(body);
+            }
+            VclTerm::TupleLit { items, .. }
+            | VclTerm::ListLit { items, .. }
+            | VclTerm::StructLit { fields: items, .. }
+            | VclTerm::Call { args: items, .. } => {
+                for t in items {
+                    stack.push(t);
                 }
-                collect_vcl_vars_in_term(&a.body, out);
             }
-        }
-        VclTerm::Container { op, .. } => match op {
-            VclContainerOp::ListLen { list: a }
-            | VclContainerOp::ListSumInt { list: a }
-            | VclContainerOp::MapLen { map: a }
-            | VclContainerOp::MapKeys { map: a }
-            | VclContainerOp::MapValues { map: a } => collect_vcl_vars_in_term(a, out),
-            VclContainerOp::ListGet { list: a, index: b }
-            | VclContainerOp::ListContains { list: a, elem: b }
-            | VclContainerOp::ListPush { list: a, elem: b }
-            | VclContainerOp::ListConcat { lhs: a, rhs: b }
-            | VclContainerOp::MapContains { map: a, key: b }
-            | VclContainerOp::MapGet { map: a, key: b }
-            | VclContainerOp::MapRemove { map: a, key: b } => {
-                collect_vcl_vars_in_term(a, out);
-                collect_vcl_vars_in_term(b, out);
+            VclTerm::MapLit { entries, .. } => {
+                for (k, v) in entries {
+                    stack.push(k);
+                    stack.push(v);
+                }
             }
-            VclContainerOp::MapSet { map, key, val } => {
-                collect_vcl_vars_in_term(map, out);
-                collect_vcl_vars_in_term(key, out);
-                collect_vcl_vars_in_term(val, out);
+            VclTerm::EnumLit { payload, .. } => {
+                if let Some(p) = payload {
+                    stack.push(p);
+                }
             }
-        },
-        VclTerm::ListMap { list, env_args, .. }
-        | VclTerm::ListFilter { list, env_args, .. }
-        | VclTerm::MapMapValues {
-            map: list,
-            env_args,
-            ..
-        } => {
-            collect_vcl_vars_in_term(list, out);
-            for a in env_args {
-                collect_vcl_vars_in_term(a, out);
+            VclTerm::Match {
+                scrutinee, arms, ..
+            } => {
+                stack.push(scrutinee);
+                for a in arms {
+                    collect_vcl_vars_in_pattern(&a.pattern, out);
+                    if let Some(g) = &a.guard {
+                        stack.push(g);
+                    }
+                    stack.push(&a.body);
+                }
             }
-        }
-        VclTerm::ListFold {
-            coll,
-            init,
-            env_args,
-            ..
-        }
-        | VclTerm::FoldUntil {
-            coll,
-            init,
-            env_args,
-            ..
-        } => {
-            collect_vcl_vars_in_term(coll, out);
-            collect_vcl_vars_in_term(init, out);
-            for a in env_args {
-                collect_vcl_vars_in_term(a, out);
+            VclTerm::Container { op, .. } => match op {
+                VclContainerOp::ListLen { list: a }
+                | VclContainerOp::ListSumInt { list: a }
+                | VclContainerOp::MapLen { map: a }
+                | VclContainerOp::MapKeys { map: a }
+                | VclContainerOp::MapValues { map: a } => stack.push(a),
+                VclContainerOp::ListGet { list: a, index: b }
+                | VclContainerOp::ListContains { list: a, elem: b }
+                | VclContainerOp::ListPush { list: a, elem: b }
+                | VclContainerOp::ListConcat { lhs: a, rhs: b }
+                | VclContainerOp::MapContains { map: a, key: b }
+                | VclContainerOp::MapGet { map: a, key: b }
+                | VclContainerOp::MapRemove { map: a, key: b } => {
+                    stack.push(a);
+                    stack.push(b);
+                }
+                VclContainerOp::MapSet { map, key, val } => {
+                    stack.push(map);
+                    stack.push(key);
+                    stack.push(val);
+                }
+            },
+            VclTerm::ListMap { list, env_args, .. }
+            | VclTerm::ListFilter { list, env_args, .. }
+            | VclTerm::MapMapValues {
+                map: list,
+                env_args,
+                ..
+            } => {
+                stack.push(list);
+                for a in env_args {
+                    stack.push(a);
+                }
+            }
+            VclTerm::ListFold {
+                coll,
+                init,
+                env_args,
+                ..
+            }
+            | VclTerm::FoldUntil {
+                coll,
+                init,
+                env_args,
+                ..
+            } => {
+                stack.push(coll);
+                stack.push(init);
+                for a in env_args {
+                    stack.push(a);
+                }
             }
         }
     }
@@ -8445,5 +8504,85 @@ pub total fn tail_inout_call(inout a: Int, delta: Int) -> Bool {
             let adm = admit_env(&low.env).unwrap();
             check_eval_eq(&adm, &goal, 10_000).unwrap();
         }
+    }
+
+    #[test]
+    fn k1_2_2_t45_t46_dec_helper_lowering_and_id_reservation() {
+        // 1. Padding 99 functions places `expected` at FnId(100) and `leaf` at FnId(101).
+        //    DEC input uses a closure (`[1].map(|i| i + 2)`), DEC expect calls `expected(1)`,
+        //    and `expected` calls both a transitive helper `leaf` and a closure inside `expected`.
+        let mut src = String::from(
+            "contract demo(xs: List<Int>) -> Int\n\
+             total fn g(xs: List<Int>) -> Int implements demo { xs.sum() }\n",
+        );
+        for i in 0..99 {
+            src.push_str(&format!("total fn pad{i}(v: Int) -> Int {{ v }}\n"));
+        }
+        src.push_str(
+            r#"
+            total fn expected(x: Int) -> Int { [x].map(|a| a + 1).sum() + leaf(x) }
+            total fn leaf(x: Int) -> Int { x }
+            decision DEC_OK for demo@v1 {
+                input: ([1].map(|i| i + 2)),
+                expect: expected(1),
+                rationale: "expected(1) == 2 + 1 == 3 == [3].sum()",
+            }
+            decision DEC_BAD for demo@v1 {
+                input: ([1].map(|i| i + 2)),
+                expect: expected(2),
+                rationale: "expected(2) == 3 + 2 == 5 != 3",
+            }
+        "#,
+        );
+        let (sm, res) = compile_single("dec_collision.vch", &src);
+        let module = res.unwrap();
+        let g = module.find_function("g").unwrap();
+        let expected_fn = module.find_function("expected").unwrap();
+        assert_eq!(expected_fn.id.0, 100);
+
+        let mut low = lower_function_env(&module, &sm, g.id).unwrap();
+        let orig_lifted = low.lifted_by_kind.clone();
+        let g_ok = lower_decision_goal_for_env(&module, &sm, g, &module.decisions[0], &mut low)
+            .expect("DEC helper + transitive callee must lower without DefId collision");
+        let g_bad = lower_decision_goal_for_env(&module, &sm, g, &module.decisions[1], &mut low)
+            .expect("second DEC goal must also lower cleanly");
+        assert_eq!(low.lifted_by_kind, orig_lifted);
+
+        // Ensure `expected` retained its exact `DefId(100)` and wasn't overwritten by a DEC closure.
+        let def100 = low
+            .env
+            .defs
+            .iter()
+            .find(|d| d.id == DefId(100))
+            .expect("expected DefId(100) must be present");
+        assert_eq!(def100.name, "expected");
+
+        let adm = admit_env(&low.env).expect("env with DEC helpers must admit cleanly");
+        let cert = check_eval_eq(&adm, &g_ok, 10_000).expect("DEC_OK must verify");
+        assert_eq!(cert.canonical_value, VclValue::Int(BigInt::from(3)));
+        assert!(matches!(
+            check_eval_eq(&adm, &g_bad, 10_000),
+            Err(vouch_kernel::KernelError::EvalNotEqual { .. })
+        ));
+
+        // 2. A `plain fn` referenced by a DEC must still fail closed (`PlainFunctionNotAdmissible`).
+        let plain_src = r#"
+            contract demo(x: Int) -> Int
+            total fn g(x: Int) -> Int implements demo { x }
+            fn helper(x: Int) -> Int { x }
+            decision DEC_PLAIN for demo@v1 {
+                input: (1),
+                expect: helper(1),
+                rationale: "plain helper not admissible",
+            }
+        "#;
+        let (sm_p, res_p) = compile_single("dec_plain.vch", plain_src);
+        let mp = res_p.unwrap();
+        let gp = mp.find_function("g").unwrap();
+        let mut low_p = lower_function_env(&mp, &sm_p, gp.id).unwrap();
+        assert!(matches!(
+            lower_decision_goal_for_env(&mp, &sm_p, gp, &mp.decisions[0], &mut low_p),
+            Err(LowerError::PlainFunctionNotAdmissible { .. })
+        ));
     }
 }

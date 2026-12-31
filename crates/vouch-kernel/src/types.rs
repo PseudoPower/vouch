@@ -322,7 +322,7 @@ pub enum VclContainerOp {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Eq, Serialize, Deserialize)]
 pub enum VclTerm {
     Lit {
         value: VclValue,
@@ -560,6 +560,1105 @@ impl VclTerm {
             | VclTerm::ListFilter { origin, .. }
             | VclTerm::MapMapValues { origin, .. } => origin.as_ref(),
         }
+    }
+}
+
+impl Clone for VclTerm {
+    /// Explicit-heap-stack post-order clone so arbitrarily deep `Let`/`Match`/`If` chains
+    /// never overflow the Rust call stack in debug builds.
+    fn clone(&self) -> Self {
+        match self {
+            VclTerm::Lit { value, origin } => {
+                return VclTerm::Lit {
+                    value: value.clone(),
+                    origin: origin.clone(),
+                };
+            }
+            VclTerm::Var { id, origin } => {
+                return VclTerm::Var {
+                    id: *id,
+                    origin: origin.clone(),
+                };
+            }
+            VclTerm::NoneLit { elem_ty, origin } => {
+                return VclTerm::NoneLit {
+                    elem_ty: elem_ty.clone(),
+                    origin: origin.clone(),
+                };
+            }
+            _ => {}
+        }
+
+        enum Task<'a> {
+            Visit(&'a VclTerm),
+            Build(&'a VclTerm),
+        }
+
+        let mut work: Vec<Task<'_>> = vec![Task::Visit(self)];
+        let mut results: Vec<VclTerm> = Vec::new();
+
+        while let Some(task) = work.pop() {
+            match task {
+                Task::Visit(term) => match term {
+                    VclTerm::Lit { value, origin } => results.push(VclTerm::Lit {
+                        value: value.clone(),
+                        origin: origin.clone(),
+                    }),
+                    VclTerm::Var { id, origin } => results.push(VclTerm::Var {
+                        id: *id,
+                        origin: origin.clone(),
+                    }),
+                    VclTerm::NoneLit { elem_ty, origin } => results.push(VclTerm::NoneLit {
+                        elem_ty: elem_ty.clone(),
+                        origin: origin.clone(),
+                    }),
+                    VclTerm::Let { val, body, .. } => {
+                        work.push(Task::Build(term));
+                        work.push(Task::Visit(body));
+                        work.push(Task::Visit(val));
+                    }
+                    VclTerm::Unary { expr, .. }
+                    | VclTerm::TupleProj { tuple: expr, .. }
+                    | VclTerm::SomeLit { value: expr, .. }
+                    | VclTerm::FieldProj { base: expr, .. }
+                    | VclTerm::StepContinue { state: expr, .. }
+                    | VclTerm::StepReturn { value: expr, .. } => {
+                        work.push(Task::Build(term));
+                        work.push(Task::Visit(expr));
+                    }
+                    VclTerm::Binary { lhs, rhs, .. }
+                    | VclTerm::ListCons {
+                        head: lhs,
+                        tail: rhs,
+                        ..
+                    } => {
+                        work.push(Task::Build(term));
+                        work.push(Task::Visit(rhs));
+                        work.push(Task::Visit(lhs));
+                    }
+                    VclTerm::If {
+                        cond,
+                        then_branch,
+                        else_branch,
+                        ..
+                    } => {
+                        work.push(Task::Build(term));
+                        work.push(Task::Visit(else_branch));
+                        work.push(Task::Visit(then_branch));
+                        work.push(Task::Visit(cond));
+                    }
+                    VclTerm::Call { args, .. }
+                    | VclTerm::TupleLit { items: args, .. }
+                    | VclTerm::ListLit { items: args, .. }
+                    | VclTerm::StructLit { fields: args, .. } => {
+                        work.push(Task::Build(term));
+                        for a in args.iter().rev() {
+                            work.push(Task::Visit(a));
+                        }
+                    }
+                    VclTerm::MapLit { entries, .. } => {
+                        work.push(Task::Build(term));
+                        for (k, v) in entries.iter().rev() {
+                            work.push(Task::Visit(v));
+                            work.push(Task::Visit(k));
+                        }
+                    }
+                    VclTerm::EnumLit { payload, .. } => {
+                        work.push(Task::Build(term));
+                        if let Some(p) = payload {
+                            work.push(Task::Visit(p));
+                        }
+                    }
+                    VclTerm::Match {
+                        scrutinee, arms, ..
+                    } => {
+                        work.push(Task::Build(term));
+                        for arm in arms.iter().rev() {
+                            work.push(Task::Visit(&arm.body));
+                            if let Some(g) = &arm.guard {
+                                work.push(Task::Visit(g));
+                            }
+                        }
+                        work.push(Task::Visit(scrutinee));
+                    }
+                    VclTerm::Container { op, .. } => {
+                        work.push(Task::Build(term));
+                        match op {
+                            VclContainerOp::ListLen { list: a }
+                            | VclContainerOp::ListSumInt { list: a }
+                            | VclContainerOp::MapLen { map: a }
+                            | VclContainerOp::MapKeys { map: a }
+                            | VclContainerOp::MapValues { map: a } => work.push(Task::Visit(a)),
+                            VclContainerOp::ListConcat { lhs: a, rhs: b }
+                            | VclContainerOp::ListGet { list: a, index: b }
+                            | VclContainerOp::ListContains { list: a, elem: b }
+                            | VclContainerOp::ListPush { list: a, elem: b }
+                            | VclContainerOp::MapContains { map: a, key: b }
+                            | VclContainerOp::MapGet { map: a, key: b }
+                            | VclContainerOp::MapRemove { map: a, key: b } => {
+                                work.push(Task::Visit(b));
+                                work.push(Task::Visit(a));
+                            }
+                            VclContainerOp::MapSet { map, key, val } => {
+                                work.push(Task::Visit(val));
+                                work.push(Task::Visit(key));
+                                work.push(Task::Visit(map));
+                            }
+                        }
+                    }
+                    VclTerm::FoldUntil {
+                        coll,
+                        init,
+                        env_args,
+                        ..
+                    }
+                    | VclTerm::ListFold {
+                        coll,
+                        init,
+                        env_args,
+                        ..
+                    } => {
+                        work.push(Task::Build(term));
+                        for a in env_args.iter().rev() {
+                            work.push(Task::Visit(a));
+                        }
+                        work.push(Task::Visit(init));
+                        work.push(Task::Visit(coll));
+                    }
+                    VclTerm::ListMap { list, env_args, .. }
+                    | VclTerm::ListFilter { list, env_args, .. } => {
+                        work.push(Task::Build(term));
+                        for a in env_args.iter().rev() {
+                            work.push(Task::Visit(a));
+                        }
+                        work.push(Task::Visit(list));
+                    }
+                    VclTerm::MapMapValues { map, env_args, .. } => {
+                        work.push(Task::Build(term));
+                        for a in env_args.iter().rev() {
+                            work.push(Task::Visit(a));
+                        }
+                        work.push(Task::Visit(map));
+                    }
+                },
+                Task::Build(term) => {
+                    let built = match term {
+                        VclTerm::Lit { .. } | VclTerm::Var { .. } | VclTerm::NoneLit { .. } => {
+                            unreachable!("leaf terms are cloned directly in Task::Visit")
+                        }
+                        VclTerm::Let {
+                            var, ty, origin, ..
+                        } => {
+                            let body = Box::new(results.pop().unwrap());
+                            let val = Box::new(results.pop().unwrap());
+                            VclTerm::Let {
+                                var: *var,
+                                ty: ty.clone(),
+                                val,
+                                body,
+                                origin: origin.clone(),
+                            }
+                        }
+                        VclTerm::Unary { op, origin, .. } => VclTerm::Unary {
+                            op: *op,
+                            expr: Box::new(results.pop().unwrap()),
+                            origin: origin.clone(),
+                        },
+                        VclTerm::Binary { op, origin, .. } => {
+                            let rhs = Box::new(results.pop().unwrap());
+                            let lhs = Box::new(results.pop().unwrap());
+                            VclTerm::Binary {
+                                op: *op,
+                                lhs,
+                                rhs,
+                                origin: origin.clone(),
+                            }
+                        }
+                        VclTerm::If { origin, .. } => {
+                            let else_branch = Box::new(results.pop().unwrap());
+                            let then_branch = Box::new(results.pop().unwrap());
+                            let cond = Box::new(results.pop().unwrap());
+                            VclTerm::If {
+                                cond,
+                                then_branch,
+                                else_branch,
+                                origin: origin.clone(),
+                            }
+                        }
+                        VclTerm::Call {
+                            callee,
+                            args,
+                            origin,
+                        } => {
+                            let start = results.len() - args.len();
+                            let new_args = results.drain(start..).collect();
+                            VclTerm::Call {
+                                callee: *callee,
+                                args: new_args,
+                                origin: origin.clone(),
+                            }
+                        }
+                        VclTerm::TupleLit { items, origin } => {
+                            let start = results.len() - items.len();
+                            let new_items = results.drain(start..).collect();
+                            VclTerm::TupleLit {
+                                items: new_items,
+                                origin: origin.clone(),
+                            }
+                        }
+                        VclTerm::TupleProj { index, origin, .. } => VclTerm::TupleProj {
+                            tuple: Box::new(results.pop().unwrap()),
+                            index: *index,
+                            origin: origin.clone(),
+                        },
+                        VclTerm::SomeLit {
+                            elem_ty, origin, ..
+                        } => VclTerm::SomeLit {
+                            elem_ty: elem_ty.clone(),
+                            value: Box::new(results.pop().unwrap()),
+                            origin: origin.clone(),
+                        },
+                        VclTerm::ListLit {
+                            elem_ty,
+                            items,
+                            origin,
+                        } => {
+                            let start = results.len() - items.len();
+                            let new_items = results.drain(start..).collect();
+                            VclTerm::ListLit {
+                                elem_ty: elem_ty.clone(),
+                                items: new_items,
+                                origin: origin.clone(),
+                            }
+                        }
+                        VclTerm::ListCons { origin, .. } => {
+                            let tail = Box::new(results.pop().unwrap());
+                            let head = Box::new(results.pop().unwrap());
+                            VclTerm::ListCons {
+                                head,
+                                tail,
+                                origin: origin.clone(),
+                            }
+                        }
+                        VclTerm::MapLit {
+                            key_ty,
+                            val_ty,
+                            entries,
+                            origin,
+                        } => {
+                            let start = results.len() - entries.len() * 2;
+                            let mut iter = results.drain(start..);
+                            let mut new_entries = Vec::with_capacity(entries.len());
+                            for _ in 0..entries.len() {
+                                let k = iter.next().unwrap();
+                                let v = iter.next().unwrap();
+                                new_entries.push((k, v));
+                            }
+                            drop(iter);
+                            VclTerm::MapLit {
+                                key_ty: key_ty.clone(),
+                                val_ty: val_ty.clone(),
+                                entries: new_entries,
+                                origin: origin.clone(),
+                            }
+                        }
+                        VclTerm::StructLit { id, fields, origin } => {
+                            let start = results.len() - fields.len();
+                            let new_fields = results.drain(start..).collect();
+                            VclTerm::StructLit {
+                                id: *id,
+                                fields: new_fields,
+                                origin: origin.clone(),
+                            }
+                        }
+                        VclTerm::FieldProj {
+                            field_idx, origin, ..
+                        } => VclTerm::FieldProj {
+                            base: Box::new(results.pop().unwrap()),
+                            field_idx: *field_idx,
+                            origin: origin.clone(),
+                        },
+                        VclTerm::EnumLit {
+                            id,
+                            variant_idx,
+                            payload,
+                            origin,
+                        } => VclTerm::EnumLit {
+                            id: *id,
+                            variant_idx: *variant_idx,
+                            payload: payload.as_ref().map(|_| Box::new(results.pop().unwrap())),
+                            origin: origin.clone(),
+                        },
+                        VclTerm::StepContinue {
+                            ret_ty,
+                            state_ty,
+                            origin,
+                            ..
+                        } => VclTerm::StepContinue {
+                            ret_ty: ret_ty.clone(),
+                            state_ty: state_ty.clone(),
+                            state: Box::new(results.pop().unwrap()),
+                            origin: origin.clone(),
+                        },
+                        VclTerm::StepReturn {
+                            ret_ty,
+                            state_ty,
+                            origin,
+                            ..
+                        } => VclTerm::StepReturn {
+                            ret_ty: ret_ty.clone(),
+                            state_ty: state_ty.clone(),
+                            value: Box::new(results.pop().unwrap()),
+                            origin: origin.clone(),
+                        },
+                        VclTerm::Match { arms, origin, .. } => {
+                            let total: usize = 1 + arms
+                                .iter()
+                                .map(|a| 1 + usize::from(a.guard.is_some()))
+                                .sum::<usize>();
+                            let start = results.len() - total;
+                            let mut iter = results.drain(start..);
+                            let scrutinee = Box::new(iter.next().unwrap());
+                            let mut new_arms = Vec::with_capacity(arms.len());
+                            for arm in arms {
+                                let guard = arm.guard.as_ref().map(|_| iter.next().unwrap());
+                                let body = iter.next().unwrap();
+                                new_arms.push(VclMatchArm {
+                                    pattern: arm.pattern.clone(),
+                                    guard,
+                                    body,
+                                });
+                            }
+                            drop(iter);
+                            VclTerm::Match {
+                                scrutinee,
+                                arms: new_arms,
+                                origin: origin.clone(),
+                            }
+                        }
+                        VclTerm::Container { op, origin } => {
+                            let new_op = match op {
+                                VclContainerOp::ListConcat { .. } => {
+                                    let rhs = Box::new(results.pop().unwrap());
+                                    let lhs = Box::new(results.pop().unwrap());
+                                    VclContainerOp::ListConcat { lhs, rhs }
+                                }
+                                VclContainerOp::ListLen { .. } => VclContainerOp::ListLen {
+                                    list: Box::new(results.pop().unwrap()),
+                                },
+                                VclContainerOp::ListGet { .. } => {
+                                    let index = Box::new(results.pop().unwrap());
+                                    let list = Box::new(results.pop().unwrap());
+                                    VclContainerOp::ListGet { list, index }
+                                }
+                                VclContainerOp::ListContains { .. } => {
+                                    let elem = Box::new(results.pop().unwrap());
+                                    let list = Box::new(results.pop().unwrap());
+                                    VclContainerOp::ListContains { list, elem }
+                                }
+                                VclContainerOp::ListPush { .. } => {
+                                    let elem = Box::new(results.pop().unwrap());
+                                    let list = Box::new(results.pop().unwrap());
+                                    VclContainerOp::ListPush { list, elem }
+                                }
+                                VclContainerOp::ListSumInt { .. } => VclContainerOp::ListSumInt {
+                                    list: Box::new(results.pop().unwrap()),
+                                },
+                                VclContainerOp::MapLen { .. } => VclContainerOp::MapLen {
+                                    map: Box::new(results.pop().unwrap()),
+                                },
+                                VclContainerOp::MapContains { .. } => {
+                                    let key = Box::new(results.pop().unwrap());
+                                    let map = Box::new(results.pop().unwrap());
+                                    VclContainerOp::MapContains { map, key }
+                                }
+                                VclContainerOp::MapGet { .. } => {
+                                    let key = Box::new(results.pop().unwrap());
+                                    let map = Box::new(results.pop().unwrap());
+                                    VclContainerOp::MapGet { map, key }
+                                }
+                                VclContainerOp::MapSet { .. } => {
+                                    let val = Box::new(results.pop().unwrap());
+                                    let key = Box::new(results.pop().unwrap());
+                                    let map = Box::new(results.pop().unwrap());
+                                    VclContainerOp::MapSet { map, key, val }
+                                }
+                                VclContainerOp::MapRemove { .. } => {
+                                    let key = Box::new(results.pop().unwrap());
+                                    let map = Box::new(results.pop().unwrap());
+                                    VclContainerOp::MapRemove { map, key }
+                                }
+                                VclContainerOp::MapKeys { .. } => VclContainerOp::MapKeys {
+                                    map: Box::new(results.pop().unwrap()),
+                                },
+                                VclContainerOp::MapValues { .. } => VclContainerOp::MapValues {
+                                    map: Box::new(results.pop().unwrap()),
+                                },
+                            };
+                            VclTerm::Container {
+                                op: new_op,
+                                origin: origin.clone(),
+                            }
+                        }
+                        VclTerm::FoldUntil {
+                            step_def,
+                            env_args,
+                            origin,
+                            ..
+                        } => {
+                            let start = results.len() - (2 + env_args.len());
+                            let mut iter = results.drain(start..);
+                            let coll = Box::new(iter.next().unwrap());
+                            let init = Box::new(iter.next().unwrap());
+                            let new_env = iter.collect();
+                            VclTerm::FoldUntil {
+                                coll,
+                                init,
+                                step_def: *step_def,
+                                env_args: new_env,
+                                origin: origin.clone(),
+                            }
+                        }
+                        VclTerm::ListFold {
+                            step_def,
+                            env_args,
+                            origin,
+                            ..
+                        } => {
+                            let start = results.len() - (2 + env_args.len());
+                            let mut iter = results.drain(start..);
+                            let coll = Box::new(iter.next().unwrap());
+                            let init = Box::new(iter.next().unwrap());
+                            let new_env = iter.collect();
+                            VclTerm::ListFold {
+                                coll,
+                                init,
+                                step_def: *step_def,
+                                env_args: new_env,
+                                origin: origin.clone(),
+                            }
+                        }
+                        VclTerm::ListMap {
+                            map_def,
+                            env_args,
+                            origin,
+                            ..
+                        } => {
+                            let start = results.len() - (1 + env_args.len());
+                            let mut iter = results.drain(start..);
+                            let list = Box::new(iter.next().unwrap());
+                            let new_env = iter.collect();
+                            VclTerm::ListMap {
+                                list,
+                                map_def: *map_def,
+                                env_args: new_env,
+                                origin: origin.clone(),
+                            }
+                        }
+                        VclTerm::ListFilter {
+                            pred_def,
+                            env_args,
+                            origin,
+                            ..
+                        } => {
+                            let start = results.len() - (1 + env_args.len());
+                            let mut iter = results.drain(start..);
+                            let list = Box::new(iter.next().unwrap());
+                            let new_env = iter.collect();
+                            VclTerm::ListFilter {
+                                list,
+                                pred_def: *pred_def,
+                                env_args: new_env,
+                                origin: origin.clone(),
+                            }
+                        }
+                        VclTerm::MapMapValues {
+                            map_def,
+                            env_args,
+                            origin,
+                            ..
+                        } => {
+                            let start = results.len() - (1 + env_args.len());
+                            let mut iter = results.drain(start..);
+                            let map = Box::new(iter.next().unwrap());
+                            let new_env = iter.collect();
+                            VclTerm::MapMapValues {
+                                map,
+                                map_def: *map_def,
+                                env_args: new_env,
+                                origin: origin.clone(),
+                            }
+                        }
+                    };
+                    results.push(built);
+                }
+            }
+        }
+        debug_assert_eq!(results.len(), 1);
+        results.pop().unwrap()
+    }
+}
+
+impl PartialEq for VclTerm {
+    /// Explicit-heap-stack structural equality so arbitrarily deep terms never overflow the stack.
+    fn eq(&self, other: &Self) -> bool {
+        let mut stack: Vec<(&VclTerm, &VclTerm)> = vec![(self, other)];
+        while let Some((a, b)) = stack.pop() {
+            match (a, b) {
+                (
+                    VclTerm::Lit {
+                        value: v1,
+                        origin: o1,
+                    },
+                    VclTerm::Lit {
+                        value: v2,
+                        origin: o2,
+                    },
+                ) => {
+                    if v1 != v2 || o1 != o2 {
+                        return false;
+                    }
+                }
+                (VclTerm::Var { id: i1, origin: o1 }, VclTerm::Var { id: i2, origin: o2 }) => {
+                    if i1 != i2 || o1 != o2 {
+                        return false;
+                    }
+                }
+                (
+                    VclTerm::Let {
+                        var: v1,
+                        ty: t1,
+                        val: val1,
+                        body: b1,
+                        origin: o1,
+                    },
+                    VclTerm::Let {
+                        var: v2,
+                        ty: t2,
+                        val: val2,
+                        body: b2,
+                        origin: o2,
+                    },
+                ) => {
+                    if v1 != v2 || t1 != t2 || o1 != o2 {
+                        return false;
+                    }
+                    stack.push((b1, b2));
+                    stack.push((val1, val2));
+                }
+                (
+                    VclTerm::Unary {
+                        op: op1,
+                        expr: e1,
+                        origin: o1,
+                    },
+                    VclTerm::Unary {
+                        op: op2,
+                        expr: e2,
+                        origin: o2,
+                    },
+                ) => {
+                    if op1 != op2 || o1 != o2 {
+                        return false;
+                    }
+                    stack.push((e1, e2));
+                }
+                (
+                    VclTerm::Binary {
+                        op: op1,
+                        lhs: l1,
+                        rhs: r1,
+                        origin: o1,
+                    },
+                    VclTerm::Binary {
+                        op: op2,
+                        lhs: l2,
+                        rhs: r2,
+                        origin: o2,
+                    },
+                ) => {
+                    if op1 != op2 || o1 != o2 {
+                        return false;
+                    }
+                    stack.push((r1, r2));
+                    stack.push((l1, l2));
+                }
+                (
+                    VclTerm::If {
+                        cond: c1,
+                        then_branch: t1,
+                        else_branch: e1,
+                        origin: o1,
+                    },
+                    VclTerm::If {
+                        cond: c2,
+                        then_branch: t2,
+                        else_branch: e2,
+                        origin: o2,
+                    },
+                ) => {
+                    if o1 != o2 {
+                        return false;
+                    }
+                    stack.push((e1, e2));
+                    stack.push((t1, t2));
+                    stack.push((c1, c2));
+                }
+                (
+                    VclTerm::Call {
+                        callee: c1,
+                        args: a1,
+                        origin: o1,
+                    },
+                    VclTerm::Call {
+                        callee: c2,
+                        args: a2,
+                        origin: o2,
+                    },
+                ) => {
+                    if c1 != c2 || o1 != o2 || a1.len() != a2.len() {
+                        return false;
+                    }
+                    for (x, y) in a1.iter().zip(a2.iter()).rev() {
+                        stack.push((x, y));
+                    }
+                }
+                (
+                    VclTerm::TupleLit {
+                        items: a1,
+                        origin: o1,
+                    },
+                    VclTerm::TupleLit {
+                        items: a2,
+                        origin: o2,
+                    },
+                ) => {
+                    if o1 != o2 || a1.len() != a2.len() {
+                        return false;
+                    }
+                    for (x, y) in a1.iter().zip(a2.iter()).rev() {
+                        stack.push((x, y));
+                    }
+                }
+                (
+                    VclTerm::TupleProj {
+                        tuple: t1,
+                        index: i1,
+                        origin: o1,
+                    },
+                    VclTerm::TupleProj {
+                        tuple: t2,
+                        index: i2,
+                        origin: o2,
+                    },
+                ) => {
+                    if i1 != i2 || o1 != o2 {
+                        return false;
+                    }
+                    stack.push((t1, t2));
+                }
+                (
+                    VclTerm::SomeLit {
+                        elem_ty: t1,
+                        value: v1,
+                        origin: o1,
+                    },
+                    VclTerm::SomeLit {
+                        elem_ty: t2,
+                        value: v2,
+                        origin: o2,
+                    },
+                ) => {
+                    if t1 != t2 || o1 != o2 {
+                        return false;
+                    }
+                    stack.push((v1, v2));
+                }
+                (
+                    VclTerm::NoneLit {
+                        elem_ty: t1,
+                        origin: o1,
+                    },
+                    VclTerm::NoneLit {
+                        elem_ty: t2,
+                        origin: o2,
+                    },
+                ) => {
+                    if t1 != t2 || o1 != o2 {
+                        return false;
+                    }
+                }
+                (
+                    VclTerm::ListLit {
+                        elem_ty: t1,
+                        items: a1,
+                        origin: o1,
+                    },
+                    VclTerm::ListLit {
+                        elem_ty: t2,
+                        items: a2,
+                        origin: o2,
+                    },
+                ) => {
+                    if t1 != t2 || o1 != o2 || a1.len() != a2.len() {
+                        return false;
+                    }
+                    for (x, y) in a1.iter().zip(a2.iter()).rev() {
+                        stack.push((x, y));
+                    }
+                }
+                (
+                    VclTerm::ListCons {
+                        head: h1,
+                        tail: t1,
+                        origin: o1,
+                    },
+                    VclTerm::ListCons {
+                        head: h2,
+                        tail: t2,
+                        origin: o2,
+                    },
+                ) => {
+                    if o1 != o2 {
+                        return false;
+                    }
+                    stack.push((t1, t2));
+                    stack.push((h1, h2));
+                }
+                (
+                    VclTerm::MapLit {
+                        key_ty: k1,
+                        val_ty: v1,
+                        entries: e1,
+                        origin: o1,
+                    },
+                    VclTerm::MapLit {
+                        key_ty: k2,
+                        val_ty: v2,
+                        entries: e2,
+                        origin: o2,
+                    },
+                ) => {
+                    if k1 != k2 || v1 != v2 || o1 != o2 || e1.len() != e2.len() {
+                        return false;
+                    }
+                    for ((ek1, ev1), (ek2, ev2)) in e1.iter().zip(e2.iter()).rev() {
+                        stack.push((ev1, ev2));
+                        stack.push((ek1, ek2));
+                    }
+                }
+                (
+                    VclTerm::StructLit {
+                        id: id1,
+                        fields: f1,
+                        origin: o1,
+                    },
+                    VclTerm::StructLit {
+                        id: id2,
+                        fields: f2,
+                        origin: o2,
+                    },
+                ) => {
+                    if id1 != id2 || o1 != o2 || f1.len() != f2.len() {
+                        return false;
+                    }
+                    for (x, y) in f1.iter().zip(f2.iter()).rev() {
+                        stack.push((x, y));
+                    }
+                }
+                (
+                    VclTerm::FieldProj {
+                        base: b1,
+                        field_idx: i1,
+                        origin: o1,
+                    },
+                    VclTerm::FieldProj {
+                        base: b2,
+                        field_idx: i2,
+                        origin: o2,
+                    },
+                ) => {
+                    if i1 != i2 || o1 != o2 {
+                        return false;
+                    }
+                    stack.push((b1, b2));
+                }
+                (
+                    VclTerm::EnumLit {
+                        id: id1,
+                        variant_idx: v1,
+                        payload: p1,
+                        origin: o1,
+                    },
+                    VclTerm::EnumLit {
+                        id: id2,
+                        variant_idx: v2,
+                        payload: p2,
+                        origin: o2,
+                    },
+                ) => {
+                    if id1 != id2 || v1 != v2 || o1 != o2 {
+                        return false;
+                    }
+                    match (p1, p2) {
+                        (None, None) => {}
+                        (Some(x), Some(y)) => stack.push((x, y)),
+                        _ => return false,
+                    }
+                }
+                (
+                    VclTerm::StepContinue {
+                        ret_ty: r1,
+                        state_ty: s1,
+                        state: st1,
+                        origin: o1,
+                    },
+                    VclTerm::StepContinue {
+                        ret_ty: r2,
+                        state_ty: s2,
+                        state: st2,
+                        origin: o2,
+                    },
+                ) => {
+                    if r1 != r2 || s1 != s2 || o1 != o2 {
+                        return false;
+                    }
+                    stack.push((st1, st2));
+                }
+                (
+                    VclTerm::StepReturn {
+                        ret_ty: r1,
+                        state_ty: s1,
+                        value: v1,
+                        origin: o1,
+                    },
+                    VclTerm::StepReturn {
+                        ret_ty: r2,
+                        state_ty: s2,
+                        value: v2,
+                        origin: o2,
+                    },
+                ) => {
+                    if r1 != r2 || s1 != s2 || o1 != o2 {
+                        return false;
+                    }
+                    stack.push((v1, v2));
+                }
+                (
+                    VclTerm::Match {
+                        scrutinee: s1,
+                        arms: arms1,
+                        origin: o1,
+                    },
+                    VclTerm::Match {
+                        scrutinee: s2,
+                        arms: arms2,
+                        origin: o2,
+                    },
+                ) => {
+                    if o1 != o2 || arms1.len() != arms2.len() {
+                        return false;
+                    }
+                    for (arm1, arm2) in arms1.iter().zip(arms2.iter()).rev() {
+                        if arm1.pattern != arm2.pattern {
+                            return false;
+                        }
+                        stack.push((&arm1.body, &arm2.body));
+                        match (&arm1.guard, &arm2.guard) {
+                            (None, None) => {}
+                            (Some(g1), Some(g2)) => stack.push((g1, g2)),
+                            _ => return false,
+                        }
+                    }
+                    stack.push((s1, s2));
+                }
+                (
+                    VclTerm::Container {
+                        op: op1,
+                        origin: o1,
+                    },
+                    VclTerm::Container {
+                        op: op2,
+                        origin: o2,
+                    },
+                ) => {
+                    if o1 != o2 {
+                        return false;
+                    }
+                    match (op1, op2) {
+                        (
+                            VclContainerOp::ListConcat { lhs: l1, rhs: r1 },
+                            VclContainerOp::ListConcat { lhs: l2, rhs: r2 },
+                        )
+                        | (
+                            VclContainerOp::ListGet {
+                                list: l1,
+                                index: r1,
+                            },
+                            VclContainerOp::ListGet {
+                                list: l2,
+                                index: r2,
+                            },
+                        )
+                        | (
+                            VclContainerOp::ListContains { list: l1, elem: r1 },
+                            VclContainerOp::ListContains { list: l2, elem: r2 },
+                        )
+                        | (
+                            VclContainerOp::ListPush { list: l1, elem: r1 },
+                            VclContainerOp::ListPush { list: l2, elem: r2 },
+                        )
+                        | (
+                            VclContainerOp::MapContains { map: l1, key: r1 },
+                            VclContainerOp::MapContains { map: l2, key: r2 },
+                        )
+                        | (
+                            VclContainerOp::MapGet { map: l1, key: r1 },
+                            VclContainerOp::MapGet { map: l2, key: r2 },
+                        )
+                        | (
+                            VclContainerOp::MapRemove { map: l1, key: r1 },
+                            VclContainerOp::MapRemove { map: l2, key: r2 },
+                        ) => {
+                            stack.push((r1, r2));
+                            stack.push((l1, l2));
+                        }
+                        (
+                            VclContainerOp::ListLen { list: a1 },
+                            VclContainerOp::ListLen { list: a2 },
+                        )
+                        | (
+                            VclContainerOp::ListSumInt { list: a1 },
+                            VclContainerOp::ListSumInt { list: a2 },
+                        )
+                        | (
+                            VclContainerOp::MapLen { map: a1 },
+                            VclContainerOp::MapLen { map: a2 },
+                        )
+                        | (
+                            VclContainerOp::MapKeys { map: a1 },
+                            VclContainerOp::MapKeys { map: a2 },
+                        )
+                        | (
+                            VclContainerOp::MapValues { map: a1 },
+                            VclContainerOp::MapValues { map: a2 },
+                        ) => {
+                            stack.push((a1, a2));
+                        }
+                        (
+                            VclContainerOp::MapSet {
+                                map: m1,
+                                key: k1,
+                                val: v1,
+                            },
+                            VclContainerOp::MapSet {
+                                map: m2,
+                                key: k2,
+                                val: v2,
+                            },
+                        ) => {
+                            stack.push((v1, v2));
+                            stack.push((k1, k2));
+                            stack.push((m1, m2));
+                        }
+                        _ => return false,
+                    }
+                }
+                (
+                    VclTerm::FoldUntil {
+                        coll: c1,
+                        init: i1,
+                        step_def: d1,
+                        env_args: e1,
+                        origin: o1,
+                    },
+                    VclTerm::FoldUntil {
+                        coll: c2,
+                        init: i2,
+                        step_def: d2,
+                        env_args: e2,
+                        origin: o2,
+                    },
+                )
+                | (
+                    VclTerm::ListFold {
+                        coll: c1,
+                        init: i1,
+                        step_def: d1,
+                        env_args: e1,
+                        origin: o1,
+                    },
+                    VclTerm::ListFold {
+                        coll: c2,
+                        init: i2,
+                        step_def: d2,
+                        env_args: e2,
+                        origin: o2,
+                    },
+                ) => {
+                    if d1 != d2 || o1 != o2 || e1.len() != e2.len() {
+                        return false;
+                    }
+                    for (x, y) in e1.iter().zip(e2.iter()).rev() {
+                        stack.push((x, y));
+                    }
+                    stack.push((i1, i2));
+                    stack.push((c1, c2));
+                }
+                (
+                    VclTerm::ListMap {
+                        list: l1,
+                        map_def: d1,
+                        env_args: e1,
+                        origin: o1,
+                    },
+                    VclTerm::ListMap {
+                        list: l2,
+                        map_def: d2,
+                        env_args: e2,
+                        origin: o2,
+                    },
+                )
+                | (
+                    VclTerm::ListFilter {
+                        list: l1,
+                        pred_def: d1,
+                        env_args: e1,
+                        origin: o1,
+                    },
+                    VclTerm::ListFilter {
+                        list: l2,
+                        pred_def: d2,
+                        env_args: e2,
+                        origin: o2,
+                    },
+                )
+                | (
+                    VclTerm::MapMapValues {
+                        map: l1,
+                        map_def: d1,
+                        env_args: e1,
+                        origin: o1,
+                    },
+                    VclTerm::MapMapValues {
+                        map: l2,
+                        map_def: d2,
+                        env_args: e2,
+                        origin: o2,
+                    },
+                ) => {
+                    if d1 != d2 || o1 != o2 || e1.len() != e2.len() {
+                        return false;
+                    }
+                    for (x, y) in e1.iter().zip(e2.iter()).rev() {
+                        stack.push((x, y));
+                    }
+                    stack.push((l1, l2));
+                }
+                _ => return false,
+            }
+        }
+        true
     }
 }
 

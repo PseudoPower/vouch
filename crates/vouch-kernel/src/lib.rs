@@ -6965,4 +6965,433 @@ mod tests {
         assert_eq!(v1, VclValue::U64(1));
         assert!(admit_env(&make_env(y, true)).is_ok());
     }
+
+    #[test]
+    fn k1_2_2_t47_rhs_transitive_target_reference_rejection() {
+        let x = VarId(0);
+        // DefId(0): target(x: Int) -> Int := x + 3
+        let target = VclDef {
+            id: DefId(0),
+            name: "target".into(),
+            version: None,
+            origin: None,
+            params: vec![(x, "x".into(), VclType::Int)],
+            ret_ty: VclType::Int,
+            requires: None,
+            body: bin(VclBinOp::Add, VclTerm::var(x), VclTerm::int_lit(3)),
+        };
+        // DefId(1): helper_calls_target(x: Int) -> Int := target(x)
+        let helper_calls_target = VclDef {
+            id: DefId(1),
+            name: "helper_calls_target".into(),
+            version: None,
+            origin: None,
+            params: vec![(x, "x".into(), VclType::Int)],
+            ret_ty: VclType::Int,
+            requires: None,
+            body: VclTerm::Call {
+                callee: DefId(0),
+                args: vec![VclTerm::var(x)],
+                origin: None,
+            },
+        };
+        // DefId(2): wrapper_calls_helper(x: Int) -> Int := helper_calls_target(x)
+        let wrapper_calls_helper = VclDef {
+            id: DefId(2),
+            name: "wrapper_calls_helper".into(),
+            version: None,
+            origin: None,
+            params: vec![(x, "x".into(), VclType::Int)],
+            ret_ty: VclType::Int,
+            requires: None,
+            body: VclTerm::Call {
+                callee: DefId(1),
+                args: vec![VclTerm::var(x)],
+                origin: None,
+            },
+        };
+        // DefId(3): req_refs_target(x: Int) -> Int requires target(x) == 4 := 4
+        let req_refs_target = VclDef {
+            id: DefId(3),
+            name: "req_refs_target".into(),
+            version: None,
+            origin: None,
+            params: vec![(x, "x".into(), VclType::Int)],
+            ret_ty: VclType::Int,
+            requires: Some(bin(
+                VclBinOp::Eq,
+                VclTerm::Call {
+                    callee: DefId(0),
+                    args: vec![VclTerm::var(x)],
+                    origin: None,
+                },
+                VclTerm::int_lit(4),
+            )),
+            body: VclTerm::int_lit(4),
+        };
+        // DefId(4): indep(x: Int) -> Int := x + 3 (independent of target)
+        let indep = VclDef {
+            id: DefId(4),
+            name: "indep".into(),
+            version: None,
+            origin: None,
+            params: vec![(x, "x".into(), VclType::Int)],
+            ret_ty: VclType::Int,
+            requires: None,
+            body: bin(VclBinOp::Add, VclTerm::var(x), VclTerm::int_lit(3)),
+        };
+        // Via-style wrapper defs: target$adapter_ok (5), target$obs (6), target$dec_eval (7)
+        let target_adapter_ok = VclDef {
+            id: DefId(5),
+            name: "target$adapter_ok".into(),
+            version: None,
+            origin: None,
+            params: vec![(x, "x".into(), VclType::Int)],
+            ret_ty: VclType::Bool,
+            requires: None,
+            body: VclTerm::bool_lit(true),
+        };
+        let target_obs = VclDef {
+            id: DefId(6),
+            name: "target$obs".into(),
+            version: None,
+            origin: None,
+            params: vec![(x, "x".into(), VclType::Int)],
+            ret_ty: VclType::Int,
+            requires: None,
+            body: VclTerm::Call {
+                callee: DefId(0),
+                args: vec![VclTerm::var(x)],
+                origin: None,
+            },
+        };
+        let target_dec_eval = VclDef {
+            id: DefId(7),
+            name: "target$dec_eval".into(),
+            version: None,
+            origin: None,
+            params: vec![(x, "x".into(), VclType::Int)],
+            ret_ty: VclType::Tuple(vec![VclType::Bool, VclType::Int]),
+            requires: None,
+            body: VclTerm::TupleLit {
+                items: vec![
+                    VclTerm::Call {
+                        callee: DefId(5),
+                        args: vec![VclTerm::var(x)],
+                        origin: None,
+                    },
+                    VclTerm::Call {
+                        callee: DefId(6),
+                        args: vec![VclTerm::var(x)],
+                        origin: None,
+                    },
+                ],
+                origin: None,
+            },
+        };
+
+        let env = admit_env(&VclEnv {
+            defs: vec![
+                target,
+                helper_calls_target,
+                wrapper_calls_helper,
+                req_refs_target,
+                indep,
+                target_adapter_ok,
+                target_obs,
+                target_dec_eval,
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+
+        let mk_goal = |target_def: DefId, rhs: VclTerm| VclGoal {
+            goal_id: "t47".into(),
+            target_def,
+            expected_target_version: None,
+            expected_target_digest: None,
+            lhs: VclTerm::Call {
+                callee: target_def,
+                args: vec![VclTerm::int_lit(1)],
+                origin: None,
+            },
+            rhs,
+        };
+
+        // 1. Direct call to target
+        assert!(matches!(
+            check_eval_eq(
+                &env,
+                &mk_goal(
+                    DefId(0),
+                    VclTerm::Call {
+                        callee: DefId(0),
+                        args: vec![VclTerm::int_lit(1)],
+                        origin: None,
+                    }
+                ),
+                1_000
+            ),
+            Err(KernelError::GoalBindingMismatch { .. })
+        ));
+        // 2. Transitive helper chain (`wrapper_calls_helper -> helper_calls_target -> target`)
+        assert!(matches!(
+            check_eval_eq(
+                &env,
+                &mk_goal(
+                    DefId(0),
+                    VclTerm::Call {
+                        callee: DefId(2),
+                        args: vec![VclTerm::int_lit(1)],
+                        origin: None,
+                    }
+                ),
+                1_000
+            ),
+            Err(KernelError::GoalBindingMismatch { .. })
+        ));
+        // 3. Combinator callback (`ListMap` with `helper_calls_target`)
+        let map_rhs = VclTerm::Container {
+            op: VclContainerOp::ListSumInt {
+                list: Box::new(VclTerm::ListMap {
+                    list: Box::new(VclTerm::ListLit {
+                        elem_ty: VclType::Int,
+                        items: vec![VclTerm::int_lit(1)],
+                        origin: None,
+                    }),
+                    map_def: DefId(1),
+                    env_args: vec![],
+                    origin: None,
+                }),
+            },
+            origin: None,
+        };
+        assert!(matches!(
+            check_eval_eq(&env, &mk_goal(DefId(0), map_rhs), 1_000),
+            Err(KernelError::GoalBindingMismatch { .. })
+        ));
+        // 4. Transitive reference via callee `requires`
+        assert!(matches!(
+            check_eval_eq(
+                &env,
+                &mk_goal(
+                    DefId(0),
+                    VclTerm::Call {
+                        callee: DefId(3),
+                        args: vec![VclTerm::int_lit(1)],
+                        origin: None,
+                    }
+                ),
+                1_000
+            ),
+            Err(KernelError::GoalBindingMismatch { .. })
+        ));
+        // 5. Independent helper is STILL allowed!
+        assert!(
+            check_eval_eq(
+                &env,
+                &mk_goal(
+                    DefId(0),
+                    VclTerm::Call {
+                        callee: DefId(4),
+                        args: vec![VclTerm::int_lit(1)],
+                        origin: None,
+                    }
+                ),
+                1_000
+            )
+            .is_ok()
+        );
+        // 6. Via wrapper (`target$dec_eval`) forbids `target`, `target$adapter_ok`, and `target$obs`.
+        for via_rhs in [
+            VclTerm::TupleLit {
+                items: vec![
+                    VclTerm::bool_lit(true),
+                    VclTerm::Call {
+                        callee: DefId(0),
+                        args: vec![VclTerm::int_lit(1)],
+                        origin: None,
+                    },
+                ],
+                origin: None,
+            },
+            VclTerm::TupleLit {
+                items: vec![
+                    VclTerm::Call {
+                        callee: DefId(5),
+                        args: vec![VclTerm::int_lit(1)],
+                        origin: None,
+                    },
+                    VclTerm::int_lit(4),
+                ],
+                origin: None,
+            },
+            VclTerm::TupleLit {
+                items: vec![
+                    VclTerm::bool_lit(true),
+                    VclTerm::Call {
+                        callee: DefId(6),
+                        args: vec![VclTerm::int_lit(1)],
+                        origin: None,
+                    },
+                ],
+                origin: None,
+            },
+        ] {
+            assert!(matches!(
+                check_eval_eq(&env, &mk_goal(DefId(7), via_rhs), 1_000),
+                Err(KernelError::GoalBindingMismatch { .. })
+            ));
+        }
+        // Independent RHS on via wrapper passes.
+        let ok_via_rhs = VclTerm::TupleLit {
+            items: vec![
+                VclTerm::bool_lit(true),
+                VclTerm::Call {
+                    callee: DefId(4),
+                    args: vec![VclTerm::int_lit(1)],
+                    origin: None,
+                },
+            ],
+            origin: None,
+        };
+        assert!(check_eval_eq(&env, &mk_goal(DefId(7), ok_via_rhs), 1_000).is_ok());
+    }
+
+    #[test]
+    fn k1_2_2_t48_deep_let_and_match_chains_stack_safe() {
+        const DEPTH: u32 = 1_500;
+        let x = VarId(0);
+
+        // 1. Deep `Let` chain of depth 1,500 computing a list of 1,500 elements and returning its len.
+        let mut items = Vec::with_capacity(DEPTH as usize);
+        for i in 1..=DEPTH {
+            items.push(VclTerm::var(VarId(i)));
+        }
+        let mut let_body = VclTerm::Container {
+            op: VclContainerOp::ListLen {
+                list: Box::new(VclTerm::ListLit {
+                    elem_ty: VclType::Int,
+                    items,
+                    origin: None,
+                }),
+            },
+            origin: None,
+        };
+        for i in (1..=DEPTH).rev() {
+            let_body = VclTerm::Let {
+                var: VarId(i),
+                ty: VclType::Int,
+                val: Box::new(bin(VclBinOp::Add, VclTerm::int_lit(1), VclTerm::int_lit(1))),
+                body: Box::new(let_body),
+                origin: None,
+            };
+        }
+
+        // 2. Deep `Match` chain of depth 1,500 over `Step<Int, Int>` branches.
+        let mut match_body = VclTerm::int_lit(i64::from(DEPTH));
+        for i in (1..=DEPTH).rev() {
+            let scrut = VclTerm::If {
+                cond: Box::new(bin(VclBinOp::Eq, VclTerm::var(x), VclTerm::u64_lit(0))),
+                then_branch: Box::new(VclTerm::StepReturn {
+                    ret_ty: VclType::Int,
+                    state_ty: VclType::Int,
+                    value: Box::new(VclTerm::int_lit(7)),
+                    origin: None,
+                }),
+                else_branch: Box::new(VclTerm::StepContinue {
+                    ret_ty: VclType::Int,
+                    state_ty: VclType::Int,
+                    state: Box::new(VclTerm::int_lit(2)),
+                    origin: None,
+                }),
+                origin: None,
+            };
+            match_body = VclTerm::Match {
+                scrutinee: Box::new(scrut),
+                arms: vec![
+                    VclMatchArm {
+                        pattern: VclPattern::StepReturn(Box::new(VclPattern::Bind(VarId(
+                            10_000 + i,
+                        )))),
+                        guard: None,
+                        body: VclTerm::var(VarId(10_000 + i)),
+                    },
+                    VclMatchArm {
+                        pattern: VclPattern::StepContinue(Box::new(VclPattern::Bind(VarId(i)))),
+                        guard: None,
+                        body: match_body,
+                    },
+                ],
+                origin: None,
+            };
+        }
+
+        let env = VclEnv {
+            defs: vec![
+                VclDef {
+                    id: DefId(0),
+                    name: "deep_lets".into(),
+                    version: None,
+                    origin: None,
+                    params: vec![(x, "x".into(), VclType::U64)],
+                    ret_ty: VclType::Int,
+                    requires: None,
+                    body: let_body,
+                },
+                VclDef {
+                    id: DefId(1),
+                    name: "deep_matches".into(),
+                    version: None,
+                    origin: None,
+                    params: vec![(x, "x".into(), VclType::U64)],
+                    ret_ty: VclType::Int,
+                    requires: None,
+                    body: match_body,
+                },
+            ],
+            ..Default::default()
+        };
+
+        // Must admit, format, and evaluate both deep chains cleanly without stack overflow.
+        let adm = admit_env(&env).expect("deep Let and Match chains must admit cleanly");
+        assert!(!format_def(&env.defs[0], &env).is_empty());
+        assert!(!format_def(&env.defs[1], &env).is_empty());
+
+        let (v_let, _) = eval_closed(
+            &adm,
+            &VclTerm::Call {
+                callee: DefId(0),
+                args: vec![VclTerm::u64_lit(1)],
+                origin: None,
+            },
+            50_000,
+        )
+        .unwrap();
+        assert_eq!(v_let, VclValue::Int(BigInt::from(DEPTH)));
+
+        let (v_early, _) = eval_closed(
+            &adm,
+            &VclTerm::Call {
+                callee: DefId(1),
+                args: vec![VclTerm::u64_lit(0)],
+                origin: None,
+            },
+            50_000,
+        )
+        .unwrap();
+        assert_eq!(v_early, VclValue::Int(BigInt::from(7)));
+
+        let (v_norm, _) = eval_closed(
+            &adm,
+            &VclTerm::Call {
+                callee: DefId(1),
+                args: vec![VclTerm::u64_lit(1)],
+                origin: None,
+            },
+            50_000,
+        )
+        .unwrap();
+        assert_eq!(v_norm, VclValue::Int(BigInt::from(DEPTH)));
+    }
 }

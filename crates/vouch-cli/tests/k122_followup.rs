@@ -83,7 +83,6 @@ fn decision(padding: usize, increment: i32) -> String {
 }
 
 #[test]
-#[ignore = "a DEC-only callback can take the DefId of the function used by expect"]
 fn t45_dec_closure_must_not_replace_the_expected_function() {
     let case = Case::new("t45", &decision(99, 3));
     let (code, sir) = case.json(&["check", "g.vch", "--target", "g"]);
@@ -129,7 +128,6 @@ fn t45_dec_closure_must_not_replace_the_expected_function() {
 }
 
 #[test]
-#[ignore = "a helper referenced only by a DEC is missing from the admitted environment"]
 fn t46_dec_only_helper_is_resolved_without_a_collision() {
     let case = Case::new("t46", &decision(0, 2));
     let (code, sir) = case.json(&["check", "g.vch", "--target", "g"]);
@@ -148,7 +146,6 @@ fn t46_dec_only_helper_is_resolved_without_a_collision() {
 }
 
 #[test]
-#[ignore = "check_eval_eq checks direct RHS calls but misses the target inside a lifted callback"]
 fn t47_dec_expect_must_not_depend_on_the_target_through_map() {
     for rhs in ["g(1)", "[1].map(|i| g(i)).sum()"] {
         let case = Case::new(
@@ -181,7 +178,6 @@ fn t47_dec_expect_must_not_depend_on_the_target_through_map() {
 }
 
 #[test]
-#[ignore = "long Let and Match chains still overflow during admission on macOS arm64 debug"]
 fn t48_flat_list_with_computed_prefix_or_many_returning_elements() {
     let branch = "if x == 0u64 { return 7; } else { 2 }";
     let mut failed = vec![];

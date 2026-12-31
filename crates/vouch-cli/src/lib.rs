@@ -1156,68 +1156,74 @@ fn exec_check(
                         ) {
                             return render_divergence(format, &bind_err);
                         }
-                        if let Some(ve) = &via_eval_opt {
-                            let expected_sir_tuple = match (&ve.projected, ve.adapter_ok) {
-                                (Some(proj), true) => Some(VclValue::Tuple(vec![
-                                    VclValue::Bool(true),
-                                    sir_to_vcl_val(proj, c_ret_ty),
-                                ])),
-                                _ => None,
-                            };
-                            if expected_sir_tuple.as_ref() != Some(&cert.canonical_value) {
-                                return render_divergence(
-                                    format,
-                                    &format!(
-                                        "dual-eval divergence on '{}': SIR adapter_ok={} raw={} inout_after={:?}, VCL={}",
-                                        dec.name,
-                                        ve.adapter_ok,
-                                        ve.raw_return,
-                                        ve.inout_after,
-                                        cert.canonical_value
-                                    ),
-                                );
-                            }
+                        let Some(ve) = &via_eval_opt else {
+                            return render_divergence(
+                                format,
+                                &format!(
+                                    "dual-eval divergence on '{}': SIR evaluation unavailable while VCL proved {}",
+                                    dec.name, cert.canonical_value
+                                ),
+                            );
+                        };
+                        let Some(exp_sir) = &dec_expect_sir else {
+                            return render_divergence(
+                                format,
+                                &format!(
+                                    "dual-eval divergence on '{}': SIR expectation unavailable while VCL proved {}",
+                                    dec.name, cert.canonical_value
+                                ),
+                            );
+                        };
+                        let expected_sir_tuple = match (&ve.projected, ve.adapter_ok) {
+                            (Some(proj), true) => Some(VclValue::Tuple(vec![
+                                VclValue::Bool(true),
+                                sir_to_vcl_val(proj, c_ret_ty),
+                            ])),
+                            _ => None,
+                        };
+                        if expected_sir_tuple.as_ref() != Some(&cert.canonical_value) {
+                            return render_divergence(
+                                format,
+                                &format!(
+                                    "dual-eval divergence on '{}': SIR adapter_ok={} raw={} inout_after={:?}, VCL={}",
+                                    dec.name,
+                                    ve.adapter_ok,
+                                    ve.raw_return,
+                                    ve.inout_after,
+                                    cert.canonical_value
+                                ),
+                            );
                         }
-                        if report.finding == CheckFinding::Falsified
-                            && let Some(fail) = &report.failure
-                            && (fail.kind == "DecisionMismatch" || fail.kind == "AdapterOkViolated")
-                            && (fail.condition == format!("decision {}", dec.name)
-                                || fail.adapter_ok == Some(false))
-                        {
-                            // Only treat as divergence if SIR failed this same DEC input!
-                            if via_eval_opt.as_ref().is_some_and(|ve| !ve.adapter_ok) {
-                                return render_divergence(
-                                    format,
-                                    &format!(
-                                        "SIR reported AdapterOkViolated on '{}' while VCL proved it",
-                                        dec.name
-                                    ),
-                                );
-                            }
+                        let expected_rhs_tuple = VclValue::Tuple(vec![
+                            VclValue::Bool(true),
+                            sir_to_vcl_val(exp_sir, c_ret_ty),
+                        ]);
+                        if expected_rhs_tuple != cert.canonical_value {
+                            return render_divergence(
+                                format,
+                                &format!(
+                                    "dual-eval expectation divergence on '{}': SIR expect={}, VCL proved={}",
+                                    dec.name, exp_sir, cert.canonical_value
+                                ),
+                            );
                         }
                         dec_verifications.push(DecisionDualVerification {
                             decision: dec.name.clone(),
                             goal_id: cert.goal_id.clone(),
-                            sir_result: via_eval_opt
+                            sir_result: ve
+                                .projected
                                 .as_ref()
-                                .and_then(|ve| ve.projected.as_ref())
                                 .map(ToString::to_string)
                                 .unwrap_or_else(|| "<unavailable>".to_string()),
                             vcl_result: cert.canonical_value.to_string(),
-                            dec_expect: dec_expect_sir
-                                .as_ref()
-                                .map(ToString::to_string)
-                                .unwrap_or_else(|| "<unavailable>".to_string()),
+                            dec_expect: exp_sir.to_string(),
                             evidence_scope:
                                 "ClosedInputEvalEq (single closed DEC input + AdapterOk only; not universal Proved)"
                                     .to_string(),
-                            raw_return: via_eval_opt.as_ref().map(|ve| ve.raw_return.to_string()),
-                            inout_after: via_eval_opt.as_ref().map(|ve| ve.inout_after.clone()),
-                            adapter_ok: via_eval_opt.as_ref().map(|ve| ve.adapter_ok),
-                            projected_output: via_eval_opt
-                                .as_ref()
-                                .and_then(|ve| ve.projected.as_ref())
-                                .map(ToString::to_string),
+                            raw_return: Some(ve.raw_return.to_string()),
+                            inout_after: Some(ve.inout_after.clone()),
+                            adapter_ok: Some(ve.adapter_ok),
+                            projected_output: ve.projected.as_ref().map(ToString::to_string),
                         });
                         kernel_certs.push(cert);
                     }
@@ -1226,6 +1232,21 @@ fn exec_check(
                         rhs_value,
                         ..
                     }) => {
+                        if let Some(exp_sir) = &dec_expect_sir {
+                            let expected_rhs_tuple = VclValue::Tuple(vec![
+                                VclValue::Bool(true),
+                                sir_to_vcl_val(exp_sir, c_ret_ty),
+                            ]);
+                            if expected_rhs_tuple != *rhs_value {
+                                return render_divergence(
+                                    format,
+                                    &format!(
+                                        "dual-eval expectation divergence on '{}': SIR expect={}, VCL rhs={}",
+                                        dec.name, exp_sir, rhs_value
+                                    ),
+                                );
+                            }
+                        }
                         if let Some(ve) = &via_eval_opt
                             && let VclValue::Tuple(items) = lhs_value.as_ref()
                             && items.len() == 2
@@ -1301,9 +1322,25 @@ fn exec_check(
                     ) {
                         return render_divergence(format, &bind_err);
                     }
-                    if let Some(sir_val) = &sir_eval_opt
-                        && sir_to_vcl_val(sir_val, &target_fn.ret_ty) != cert.canonical_value
-                    {
+                    let Some(sir_val) = &sir_eval_opt else {
+                        return render_divergence(
+                            format,
+                            &format!(
+                                "dual-eval divergence on '{}': SIR evaluation unavailable while VCL proved {}",
+                                dec.name, cert.canonical_value
+                            ),
+                        );
+                    };
+                    let Some(exp_sir) = &dec_expect_sir else {
+                        return render_divergence(
+                            format,
+                            &format!(
+                                "dual-eval divergence on '{}': SIR expectation unavailable while VCL proved {}",
+                                dec.name, cert.canonical_value
+                            ),
+                        );
+                    };
+                    if sir_to_vcl_val(sir_val, &target_fn.ret_ty) != cert.canonical_value {
                         return render_divergence(
                             format,
                             &format!(
@@ -1312,28 +1349,21 @@ fn exec_check(
                             ),
                         );
                     }
-                    if report.finding == CheckFinding::Falsified
-                        && let Some(fail) = &report.failure
-                        && fail.kind == "DecisionMismatch"
-                        && fail.condition == format!("decision {}", dec.name)
-                    {
+                    if sir_to_vcl_val(exp_sir, &target_fn.ret_ty) != cert.canonical_value {
                         return render_divergence(
                             format,
-                            &format!("SIR falsified decision '{}' while VCL proved it", dec.name),
+                            &format!(
+                                "dual-eval expectation divergence on '{}': SIR expect={}, VCL proved={}",
+                                dec.name, exp_sir, cert.canonical_value
+                            ),
                         );
                     }
                     dec_verifications.push(DecisionDualVerification {
                         decision: dec.name.clone(),
                         goal_id: cert.goal_id.clone(),
-                        sir_result: sir_eval_opt
-                            .as_ref()
-                            .map(ToString::to_string)
-                            .unwrap_or_else(|| "<unavailable>".to_string()),
+                        sir_result: sir_val.to_string(),
                         vcl_result: cert.canonical_value.to_string(),
-                        dec_expect: dec_expect_sir
-                            .as_ref()
-                            .map(ToString::to_string)
-                            .unwrap_or_else(|| "<unavailable>".to_string()),
+                        dec_expect: exp_sir.to_string(),
                         evidence_scope:
                             "ClosedInputEvalEq (single closed DEC input only; not universal Proved)"
                                 .to_string(),
@@ -1349,6 +1379,17 @@ fn exec_check(
                     rhs_value,
                     ..
                 }) => {
+                    if let Some(exp_sir) = &dec_expect_sir
+                        && sir_to_vcl_val(exp_sir, &target_fn.ret_ty) != *rhs_value
+                    {
+                        return render_divergence(
+                            format,
+                            &format!(
+                                "dual-eval expectation divergence on '{}': SIR expect={}, VCL rhs={}",
+                                dec.name, exp_sir, rhs_value
+                            ),
+                        );
+                    }
                     if let Some(sir_val) = &sir_eval_opt
                         && sir_to_vcl_val(sir_val, &target_fn.ret_ty) != *lhs_value
                     {
@@ -3062,7 +3103,7 @@ fn exec_audit(
         for &did in &contract.decisions {
             if let Some(dec) = module.decision(did) {
                 match lower_decision_goal(&module, &sm, target_fn, dec, &mut dec_env) {
-                    Ok(g) => dec_goals.push((dec.name.clone(), g)),
+                    Ok(g) => dec_goals.push((dec, g)),
                     Err(e) => {
                         let d = Diagnostic::new(
                             DiagCode::E0301KernelAdmission,
@@ -3096,8 +3137,13 @@ fn exec_audit(
         .lowered
         .via_dec_eval_def
         .unwrap_or(target_lowered_with_ob.lowered.target_def);
+    let audit_contract_ret_ty: Option<&ValType> = target_fn
+        .via
+        .as_ref()
+        .and_then(|v| module.contract(v.contract_id))
+        .map(|c| &c.ret_ty);
     let mut closed_goal_results = Vec::new();
-    for (dec_name, goal) in &dec_goals {
+    for (dec, goal) in &dec_goals {
         match check_eval_eq(&admitted_for_decs, goal, fuel) {
             Ok(cert) => {
                 if let Err(bind_err) = verify_certificate_binding(
@@ -3108,8 +3154,105 @@ fn exec_audit(
                 ) {
                     return render_divergence(format, &bind_err);
                 }
+                // Independently verify SIR input/output/expect agreement per decision before
+                // certifying `ProvedClosedEvalEq` in audit output.
+                let empty = BTreeMap::new();
+                let x_sir: Vec<SirValue> = dec
+                    .inputs
+                    .iter()
+                    .filter_map(|ie| {
+                        vouch_explore::evaluate_expr_with_locals(&module, ie, &empty, fuel, None)
+                            .ok()
+                    })
+                    .collect();
+                let exp_sir = vouch_explore::evaluate_expr_with_locals(
+                    &module,
+                    &dec.expect,
+                    &empty,
+                    fuel,
+                    None,
+                )
+                .ok();
+                if x_sir.len() != dec.inputs.len() {
+                    return render_divergence(
+                        format,
+                        &format!(
+                            "audit dual-eval divergence on '{}': SIR input evaluation unavailable while VCL proved {}",
+                            dec.name, cert.canonical_value
+                        ),
+                    );
+                }
+                let Some(exp_sir) = exp_sir else {
+                    return render_divergence(
+                        format,
+                        &format!(
+                            "audit dual-eval divergence on '{}': SIR expectation unavailable while VCL proved {}",
+                            dec.name, cert.canonical_value
+                        ),
+                    );
+                };
+                if let (Some(_via), Some(c_ret_ty)) = (&target_fn.via, audit_contract_ret_ty) {
+                    let ve = match evaluate_candidate_via(&module, target_fn, &x_sir, fuel) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            return render_divergence(
+                                format,
+                                &format!(
+                                    "audit dual-eval divergence on '{}': SIR via evaluation failed ({e:?}) while VCL proved {}",
+                                    dec.name, cert.canonical_value
+                                ),
+                            );
+                        }
+                    };
+                    let sir_tuple = match (&ve.projected, ve.adapter_ok) {
+                        (Some(proj), true) => Some(VclValue::Tuple(vec![
+                            VclValue::Bool(true),
+                            sir_to_vcl_val(proj, c_ret_ty),
+                        ])),
+                        _ => None,
+                    };
+                    let exp_tuple = VclValue::Tuple(vec![
+                        VclValue::Bool(true),
+                        sir_to_vcl_val(&exp_sir, c_ret_ty),
+                    ]);
+                    if sir_tuple.as_ref() != Some(&cert.canonical_value)
+                        || exp_tuple != cert.canonical_value
+                    {
+                        return render_divergence(
+                            format,
+                            &format!(
+                                "audit dual-eval divergence on '{}': SIR adapter_ok={} expect={}, VCL proved={}",
+                                dec.name, ve.adapter_ok, exp_sir, cert.canonical_value
+                            ),
+                        );
+                    }
+                } else {
+                    let sir_val = match evaluate_function(&module, target_fn.id, &x_sir, fuel) {
+                        Ok((v, _)) => v,
+                        Err(e) => {
+                            return render_divergence(
+                                format,
+                                &format!(
+                                    "audit dual-eval divergence on '{}': SIR evaluation failed ({e:?}) while VCL proved {}",
+                                    dec.name, cert.canonical_value
+                                ),
+                            );
+                        }
+                    };
+                    if sir_to_vcl_val(&sir_val, &target_fn.ret_ty) != cert.canonical_value
+                        || sir_to_vcl_val(&exp_sir, &target_fn.ret_ty) != cert.canonical_value
+                    {
+                        return render_divergence(
+                            format,
+                            &format!(
+                                "audit dual-eval divergence on '{}': SIR output={} expect={}, VCL proved={}",
+                                dec.name, sir_val, exp_sir, cert.canonical_value
+                            ),
+                        );
+                    }
+                }
                 closed_goal_results.push(serde_json::json!({
-                    "decision": dec_name,
+                    "decision": dec.name,
                     "goal_id": cert.goal_id,
                     "status": "ProvedClosedEvalEq",
                     "canonical_value": cert.canonical_value.to_string(),
@@ -3120,7 +3263,7 @@ fn exec_audit(
             }
             Err(e) => {
                 closed_goal_results.push(serde_json::json!({
-                    "decision": dec_name,
+                    "decision": dec.name,
                     "goal_id": goal.goal_id,
                     "status": "Failed",
                     "reason": e.to_string(),

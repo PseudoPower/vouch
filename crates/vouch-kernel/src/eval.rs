@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use num_bigint::BigInt;
 use num_traits::{Signed, ToPrimitive, Zero};
@@ -19,7 +19,8 @@ pub fn eval_closed(
     };
     let _ = typecheck_term(term, &BTreeMap::new(), &reg, "closed term")?;
     let mut fuel = max_steps;
-    let val = eval_term(env, term, &BTreeMap::new(), &mut fuel, max_steps)?;
+    let mut empty = BTreeMap::new();
+    let val = eval_term_mut(env, term, &mut empty, &mut fuel, max_steps)?;
     Ok((val, max_steps - fuel))
 }
 
@@ -69,13 +70,29 @@ pub fn check_eval_eq(
         }
     }
 
-    let mut rhs_callees = Vec::new();
-    collect_callees(&goal.rhs, &mut rhs_callees);
-    if rhs_callees.contains(&goal.target_def) {
+    // Forbid `goal.rhs` from referencing `goal.target_def` either directly OR transitively
+    // through helper functions, combinator callbacks, or preconditions. When `goal.target_def`
+    // is a `via` wrapper (`<f>$dec_eval`), also forbid `<f>`, `<f>$adapter_ok`, and `<f>$obs`.
+    let mut forbidden_rhs_defs = BTreeSet::new();
+    forbidden_rhs_defs.insert(goal.target_def);
+    if let Some(base) = adef.def.name.strip_suffix("$dec_eval") {
+        let adapter_name = format!("{base}$adapter_ok");
+        let obs_name = format!("{base}$obs");
+        for (&cid, cdef) in &env.defs {
+            if cdef.def.name == base || cdef.def.name == adapter_name || cdef.def.name == obs_name {
+                forbidden_rhs_defs.insert(cid);
+            }
+        }
+    }
+    if let Some(hit) = rhs_transitively_references_any(env, &goal.rhs, &forbidden_rhs_defs) {
+        let hit_name = env
+            .get(hit)
+            .map(|d| d.def.name.as_str())
+            .unwrap_or("<unknown>");
         return Err(KernelError::GoalBindingMismatch {
             reason: format!(
-                "goal '{}' rhs cannot reference target '{}' under test",
-                goal.goal_id, adef.def.name
+                "goal '{}' rhs cannot reference target '{}' (transitively reached '{}')",
+                goal.goal_id, adef.def.name, hit_name
             ),
         });
     }
@@ -122,474 +139,760 @@ pub fn check_eval_eq(
     })
 }
 
-fn eval_term(
+fn rhs_transitively_references_any(
     env: &AdmittedEnv,
-    term: &VclTerm,
-    locals: &BTreeMap<VarId, VclValue>,
+    rhs: &VclTerm,
+    forbidden: &BTreeSet<DefId>,
+) -> Option<DefId> {
+    let mut queue = Vec::new();
+    collect_callees(rhs, &mut queue);
+    let mut visited = BTreeSet::new();
+    while let Some(def_id) = queue.pop() {
+        if forbidden.contains(&def_id) {
+            return Some(def_id);
+        }
+        if !visited.insert(def_id) {
+            continue;
+        }
+        if let Some(adef) = env.get(def_id) {
+            if let Some(req) = &adef.def.requires {
+                collect_callees(req, &mut queue);
+            }
+            collect_callees(&adef.def.body, &mut queue);
+        }
+    }
+    None
+}
+
+fn eval_term_mut(
+    env: &AdmittedEnv,
+    mut term: &VclTerm,
+    locals: &mut BTreeMap<VarId, VclValue>,
     fuel: &mut u64,
     limit: u64,
 ) -> Result<VclValue, KernelError> {
-    if *fuel == 0 {
-        return Err(KernelError::BudgetExhausted { limit });
-    }
-    *fuel -= 1;
+    // Track local bindings introduced by tail-iterated `Let` / `Match` steps so we mutate
+    // `locals` in O(1) without cloning and restore every overwritten/inserted key on exit.
+    let mut undo: Vec<(VarId, Option<VclValue>)> = Vec::new();
+    let res = 'eval: loop {
+        if *fuel == 0 {
+            break Err(KernelError::BudgetExhausted { limit });
+        }
+        *fuel -= 1;
 
-    match term {
-        VclTerm::Lit { value, .. } => Ok(value.clone()),
-        VclTerm::Var { id, .. } => {
-            locals
-                .get(id)
-                .cloned()
-                .ok_or_else(|| KernelError::UnboundVariable {
-                    context: "evaluation".to_string(),
-                    var: *id,
-                })
-        }
-        VclTerm::Let { var, val, body, .. } => {
-            let v = eval_term(env, val, locals, fuel, limit)?;
-            let mut inner = locals.clone();
-            inner.insert(*var, v);
-            eval_term(env, body, &inner, fuel, limit)
-        }
-        VclTerm::Unary { op, expr, origin } => {
-            let v = eval_term(env, expr, locals, fuel, limit)?;
-            match (op, v) {
-                (VclUnaryOp::Neg, VclValue::Int(n)) => Ok(VclValue::Int(-n)),
-                (VclUnaryOp::Not, VclValue::Bool(b)) => Ok(VclValue::Bool(!b)),
-                (_, other) => Err(KernelError::TypeMismatch {
-                    context: "unary evaluation".to_string(),
-                    expected: "matching operand".to_string(),
-                    actual: other.ty().to_string(),
-                    origin: origin.clone(),
-                }),
+        match term {
+            VclTerm::Lit { value, .. } => break Ok(value.clone()),
+            VclTerm::Var { id, .. } => {
+                break locals
+                    .get(id)
+                    .cloned()
+                    .ok_or_else(|| KernelError::UnboundVariable {
+                        context: "evaluation".to_string(),
+                        var: *id,
+                    });
             }
-        }
-        VclTerm::Binary {
-            op,
-            lhs,
-            rhs,
-            origin,
-        } => {
-            let lv = eval_term(env, lhs, locals, fuel, limit)?;
-            let rv = eval_term(env, rhs, locals, fuel, limit)?;
-            match (op, lv, rv) {
-                (VclBinOp::Add, VclValue::Int(a), VclValue::Int(b)) => Ok(VclValue::Int(a + b)),
-                (VclBinOp::Sub, VclValue::Int(a), VclValue::Int(b)) => Ok(VclValue::Int(a - b)),
-                (VclBinOp::Mul, VclValue::Int(a), VclValue::Int(b)) => Ok(VclValue::Int(a * b)),
-                (VclBinOp::Div, VclValue::Int(a), VclValue::Int(b)) => {
-                    if b.is_zero() {
-                        return Err(KernelError::StuckDomainError {
-                            op: "div",
-                            origin: rhs.origin().cloned().or_else(|| origin.clone()),
-                        });
-                    }
-                    Ok(VclValue::Int(a / b))
-                }
-                (VclBinOp::Mod, VclValue::Int(a), VclValue::Int(b)) => {
-                    if b.is_zero() {
-                        return Err(KernelError::StuckDomainError {
-                            op: "mod",
-                            origin: rhs.origin().cloned().or_else(|| origin.clone()),
-                        });
-                    }
-                    Ok(VclValue::Int(a % b))
-                }
-                (VclBinOp::Add, VclValue::U64(a), VclValue::U64(b)) => a
-                    .checked_add(b)
-                    .map(VclValue::U64)
-                    .ok_or_else(|| KernelError::StuckDomainError {
-                        op: "u64_add",
+            VclTerm::Let { var, val, body, .. } => {
+                let v = match eval_term_mut(env, val, locals, fuel, limit) {
+                    Ok(v) => v,
+                    Err(e) => break Err(e),
+                };
+                let prev = locals.insert(*var, v);
+                undo.push((*var, prev));
+                term = body;
+            }
+            VclTerm::Unary { op, expr, origin } => {
+                let v = match eval_term_mut(env, expr, locals, fuel, limit) {
+                    Ok(v) => v,
+                    Err(e) => break Err(e),
+                };
+                break match (op, v) {
+                    (VclUnaryOp::Neg, VclValue::Int(n)) => Ok(VclValue::Int(-n)),
+                    (VclUnaryOp::Not, VclValue::Bool(b)) => Ok(VclValue::Bool(!b)),
+                    (_, other) => Err(KernelError::TypeMismatch {
+                        context: "unary evaluation".to_string(),
+                        expected: "matching operand".to_string(),
+                        actual: other.ty().to_string(),
                         origin: origin.clone(),
                     }),
-                (VclBinOp::Sub, VclValue::U64(a), VclValue::U64(b)) => a
-                    .checked_sub(b)
-                    .map(VclValue::U64)
-                    .ok_or_else(|| KernelError::StuckDomainError {
-                        op: "u64_sub",
-                        origin: origin.clone(),
-                    }),
-                (VclBinOp::Mul, VclValue::U64(a), VclValue::U64(b)) => a
-                    .checked_mul(b)
-                    .map(VclValue::U64)
-                    .ok_or_else(|| KernelError::StuckDomainError {
-                        op: "u64_mul",
-                        origin: origin.clone(),
-                    }),
-                (VclBinOp::Div, VclValue::U64(a), VclValue::U64(b)) => a
-                    .checked_div(b)
-                    .map(VclValue::U64)
-                    .ok_or_else(|| KernelError::StuckDomainError {
-                        op: "u64_div",
-                        origin: rhs.origin().cloned().or_else(|| origin.clone()),
-                    }),
-                (VclBinOp::Mod, VclValue::U64(a), VclValue::U64(b)) => a
-                    .checked_rem(b)
-                    .map(VclValue::U64)
-                    .ok_or_else(|| KernelError::StuckDomainError {
-                        op: "u64_rem",
-                        origin: rhs.origin().cloned().or_else(|| origin.clone()),
-                    }),
-                (VclBinOp::Eq, a, b) => Ok(VclValue::Bool(a == b)),
-                (VclBinOp::Ne, a, b) => Ok(VclValue::Bool(a != b)),
-                (VclBinOp::Lt, VclValue::Int(a), VclValue::Int(b)) => Ok(VclValue::Bool(a < b)),
-                (VclBinOp::Le, VclValue::Int(a), VclValue::Int(b)) => Ok(VclValue::Bool(a <= b)),
-                (VclBinOp::Gt, VclValue::Int(a), VclValue::Int(b)) => Ok(VclValue::Bool(a > b)),
-                (VclBinOp::Ge, VclValue::Int(a), VclValue::Int(b)) => Ok(VclValue::Bool(a >= b)),
-                (VclBinOp::Lt, VclValue::U64(a), VclValue::U64(b)) => Ok(VclValue::Bool(a < b)),
-                (VclBinOp::Le, VclValue::U64(a), VclValue::U64(b)) => Ok(VclValue::Bool(a <= b)),
-                (VclBinOp::Gt, VclValue::U64(a), VclValue::U64(b)) => Ok(VclValue::Bool(a > b)),
-                (VclBinOp::Ge, VclValue::U64(a), VclValue::U64(b)) => Ok(VclValue::Bool(a >= b)),
-                (_, l, r) => Err(KernelError::TypeMismatch {
-                    context: "binary evaluation".to_string(),
-                    expected: "compatible operands".to_string(),
-                    actual: format!("({}, {})", l.ty(), r.ty()),
-                    origin: origin.clone(),
-                }),
+                };
             }
-        }
-        VclTerm::If {
-            cond,
-            then_branch,
-            else_branch,
-            origin,
-        } => {
-            let cv = eval_term(env, cond, locals, fuel, limit)?;
-            match cv {
-                VclValue::Bool(true) => eval_term(env, then_branch, locals, fuel, limit),
-                VclValue::Bool(false) => eval_term(env, else_branch, locals, fuel, limit),
-                other => Err(KernelError::TypeMismatch {
-                    context: "if condition evaluation".to_string(),
-                    expected: "Bool".to_string(),
-                    actual: other.ty().to_string(),
-                    origin: origin.clone(),
-                }),
-            }
-        }
-        VclTerm::Call {
-            callee,
-            args,
-            origin,
-        } => {
-            let mut arg_vals = Vec::with_capacity(args.len());
-            for a in args {
-                arg_vals.push(eval_term(env, a, locals, fuel, limit)?);
-            }
-            invoke_def(env, *callee, &arg_vals, fuel, limit, origin)
-        }
-        VclTerm::TupleLit { items, .. } => {
-            let mut vs = Vec::with_capacity(items.len());
-            for i in items {
-                vs.push(eval_term(env, i, locals, fuel, limit)?);
-            }
-            Ok(VclValue::Tuple(vs))
-        }
-        VclTerm::TupleProj { tuple, index, .. } => {
-            let VclValue::Tuple(vs) = eval_term(env, tuple, locals, fuel, limit)? else {
-                unreachable!("typechecked TupleProj")
-            };
-            Ok(vs[*index].clone())
-        }
-        VclTerm::SomeLit { elem_ty, value, .. } => {
-            let v = eval_term(env, value, locals, fuel, limit)?;
-            Ok(VclValue::Option {
-                elem_ty: elem_ty.clone(),
-                value: Some(Box::new(v)),
-            })
-        }
-        VclTerm::NoneLit { elem_ty, .. } => Ok(VclValue::Option {
-            elem_ty: elem_ty.clone(),
-            value: None,
-        }),
-        VclTerm::ListLit { elem_ty, items, .. } => {
-            let mut vs = Vec::with_capacity(items.len());
-            for i in items {
-                vs.push(eval_term(env, i, locals, fuel, limit)?);
-            }
-            Ok(VclValue::List {
-                elem_ty: elem_ty.clone(),
-                items: vs,
-            })
-        }
-        VclTerm::ListCons { head, tail, .. } => {
-            let hv = eval_term(env, head, locals, fuel, limit)?;
-            let VclValue::List { elem_ty, items } = eval_term(env, tail, locals, fuel, limit)?
-            else {
-                unreachable!("typechecked ListCons")
-            };
-            let mut out = Vec::with_capacity(items.len() + 1);
-            out.push(hv);
-            out.extend(items);
-            Ok(VclValue::List {
-                elem_ty,
-                items: out,
-            })
-        }
-        VclTerm::MapLit {
-            key_ty,
-            val_ty,
-            entries,
-            ..
-        } => {
-            let mut map = BTreeMap::new();
-            for (k, v) in entries {
-                let kv = eval_term(env, k, locals, fuel, limit)?;
-                let vv = eval_term(env, v, locals, fuel, limit)?;
-                map.insert(kv, vv);
-            }
-            Ok(VclValue::Map {
-                key_ty: key_ty.clone(),
-                val_ty: val_ty.clone(),
-                entries: map,
-            })
-        }
-        VclTerm::StructLit { id, fields, .. } => {
-            let mut fs = Vec::with_capacity(fields.len());
-            for f in fields {
-                fs.push(eval_term(env, f, locals, fuel, limit)?);
-            }
-            Ok(VclValue::Struct {
-                id: *id,
-                fields: fs,
-            })
-        }
-        VclTerm::FieldProj {
-            base, field_idx, ..
-        } => {
-            let VclValue::Struct { fields, .. } = eval_term(env, base, locals, fuel, limit)? else {
-                unreachable!("typechecked FieldProj")
-            };
-            Ok(fields[*field_idx].clone())
-        }
-        VclTerm::EnumLit {
-            id,
-            variant_idx,
-            payload,
-            ..
-        } => {
-            let pval = match payload {
-                Some(p) => Some(Box::new(eval_term(env, p, locals, fuel, limit)?)),
-                None => None,
-            };
-            Ok(VclValue::Enum {
-                id: *id,
-                variant_idx: *variant_idx,
-                payload: pval,
-            })
-        }
-        VclTerm::StepContinue {
-            ret_ty,
-            state_ty,
-            state,
-            ..
-        } => {
-            let sv = eval_term(env, state, locals, fuel, limit)?;
-            Ok(VclValue::Step {
-                ret_ty: ret_ty.clone(),
-                state_ty: state_ty.clone(),
-                is_return: false,
-                payload: Box::new(sv),
-            })
-        }
-        VclTerm::StepReturn {
-            ret_ty,
-            state_ty,
-            value,
-            ..
-        } => {
-            let rv = eval_term(env, value, locals, fuel, limit)?;
-            Ok(VclValue::Step {
-                ret_ty: ret_ty.clone(),
-                state_ty: state_ty.clone(),
-                is_return: true,
-                payload: Box::new(rv),
-            })
-        }
-        VclTerm::Match {
-            scrutinee,
-            arms,
-            origin,
-        } => {
-            let sval = eval_term(env, scrutinee, locals, fuel, limit)?;
-            for arm in arms {
-                let mut bound = BTreeMap::new();
-                if match_pattern(&arm.pattern, &sval, &mut bound) {
-                    let mut arm_locals = locals.clone();
-                    arm_locals.extend(bound);
-                    if let Some(g) = &arm.guard {
-                        let gv = eval_term(env, g, &arm_locals, fuel, limit)?;
-                        if gv != VclValue::Bool(true) {
-                            continue;
+            VclTerm::Binary {
+                op,
+                lhs,
+                rhs,
+                origin,
+            } => {
+                let lv = match eval_term_mut(env, lhs, locals, fuel, limit) {
+                    Ok(v) => v,
+                    Err(e) => break Err(e),
+                };
+                let rv = match eval_term_mut(env, rhs, locals, fuel, limit) {
+                    Ok(v) => v,
+                    Err(e) => break Err(e),
+                };
+                break match (op, lv, rv) {
+                    (VclBinOp::Add, VclValue::Int(a), VclValue::Int(b)) => Ok(VclValue::Int(a + b)),
+                    (VclBinOp::Sub, VclValue::Int(a), VclValue::Int(b)) => Ok(VclValue::Int(a - b)),
+                    (VclBinOp::Mul, VclValue::Int(a), VclValue::Int(b)) => Ok(VclValue::Int(a * b)),
+                    (VclBinOp::Div, VclValue::Int(a), VclValue::Int(b)) => {
+                        if b.is_zero() {
+                            Err(KernelError::StuckDomainError {
+                                op: "div",
+                                origin: rhs.origin().cloned().or_else(|| origin.clone()),
+                            })
+                        } else {
+                            Ok(VclValue::Int(a / b))
                         }
                     }
-                    return eval_term(env, &arm.body, &arm_locals, fuel, limit);
-                }
-            }
-            Err(KernelError::NonExhaustiveMatch {
-                context: "runtime match".to_string(),
-                origin: origin.clone(),
-            })
-        }
-        VclTerm::Container { op, .. } => eval_container_op(env, op, locals, fuel, limit),
-        VclTerm::FoldUntil {
-            coll,
-            init,
-            step_def,
-            env_args,
-            origin,
-        } => {
-            let coll_val = eval_term(env, coll, locals, fuel, limit)?;
-            let mut state_val = eval_term(env, init, locals, fuel, limit)?;
-            let mut env_vals = Vec::with_capacity(env_args.len());
-            for a in env_args {
-                env_vals.push(eval_term(env, a, locals, fuel, limit)?);
-            }
-            let sdef = &env.get(*step_def).unwrap().def;
-            let VclType::Step { ret_ty, state_ty } = &sdef.ret_ty else {
-                unreachable!("typechecked FoldUntil")
-            };
-
-            let items = iter_collection_elements(&coll_val);
-            for elem in items {
-                let mut call_args = Vec::with_capacity(env_vals.len() + 2);
-                call_args.extend(env_vals.iter().cloned());
-                call_args.push(state_val);
-                call_args.push(elem);
-
-                let step_res = invoke_def(env, *step_def, &call_args, fuel, limit, origin)?;
-                match step_res {
-                    ret @ VclValue::Step {
-                        is_return: true, ..
-                    } => {
-                        // Early exit: immediately propagate `Return(r)` without evaluating remaining items!
-                        return Ok(ret);
+                    (VclBinOp::Mod, VclValue::Int(a), VclValue::Int(b)) => {
+                        if b.is_zero() {
+                            Err(KernelError::StuckDomainError {
+                                op: "mod",
+                                origin: rhs.origin().cloned().or_else(|| origin.clone()),
+                            })
+                        } else {
+                            Ok(VclValue::Int(a % b))
+                        }
                     }
-                    VclValue::Step {
-                        is_return: false,
-                        payload,
-                        ..
-                    } => {
-                        state_val = *payload;
+                    (VclBinOp::Add, VclValue::U64(a), VclValue::U64(b)) => a
+                        .checked_add(b)
+                        .map(VclValue::U64)
+                        .ok_or_else(|| KernelError::StuckDomainError {
+                            op: "u64_add",
+                            origin: origin.clone(),
+                        }),
+                    (VclBinOp::Sub, VclValue::U64(a), VclValue::U64(b)) => a
+                        .checked_sub(b)
+                        .map(VclValue::U64)
+                        .ok_or_else(|| KernelError::StuckDomainError {
+                            op: "u64_sub",
+                            origin: origin.clone(),
+                        }),
+                    (VclBinOp::Mul, VclValue::U64(a), VclValue::U64(b)) => a
+                        .checked_mul(b)
+                        .map(VclValue::U64)
+                        .ok_or_else(|| KernelError::StuckDomainError {
+                            op: "u64_mul",
+                            origin: origin.clone(),
+                        }),
+                    (VclBinOp::Div, VclValue::U64(a), VclValue::U64(b)) => a
+                        .checked_div(b)
+                        .map(VclValue::U64)
+                        .ok_or_else(|| KernelError::StuckDomainError {
+                            op: "u64_div",
+                            origin: rhs.origin().cloned().or_else(|| origin.clone()),
+                        }),
+                    (VclBinOp::Mod, VclValue::U64(a), VclValue::U64(b)) => a
+                        .checked_rem(b)
+                        .map(VclValue::U64)
+                        .ok_or_else(|| KernelError::StuckDomainError {
+                            op: "u64_rem",
+                            origin: rhs.origin().cloned().or_else(|| origin.clone()),
+                        }),
+                    (VclBinOp::Eq, a, b) => Ok(VclValue::Bool(a == b)),
+                    (VclBinOp::Ne, a, b) => Ok(VclValue::Bool(a != b)),
+                    (VclBinOp::Lt, VclValue::Int(a), VclValue::Int(b)) => Ok(VclValue::Bool(a < b)),
+                    (VclBinOp::Le, VclValue::Int(a), VclValue::Int(b)) => {
+                        Ok(VclValue::Bool(a <= b))
                     }
-                    _ => unreachable!("typechecked Step result"),
+                    (VclBinOp::Gt, VclValue::Int(a), VclValue::Int(b)) => Ok(VclValue::Bool(a > b)),
+                    (VclBinOp::Ge, VclValue::Int(a), VclValue::Int(b)) => {
+                        Ok(VclValue::Bool(a >= b))
+                    }
+                    (VclBinOp::Lt, VclValue::U64(a), VclValue::U64(b)) => Ok(VclValue::Bool(a < b)),
+                    (VclBinOp::Le, VclValue::U64(a), VclValue::U64(b)) => {
+                        Ok(VclValue::Bool(a <= b))
+                    }
+                    (VclBinOp::Gt, VclValue::U64(a), VclValue::U64(b)) => Ok(VclValue::Bool(a > b)),
+                    (VclBinOp::Ge, VclValue::U64(a), VclValue::U64(b)) => {
+                        Ok(VclValue::Bool(a >= b))
+                    }
+                    (_, l, r) => Err(KernelError::TypeMismatch {
+                        context: "binary evaluation".to_string(),
+                        expected: "compatible operands".to_string(),
+                        actual: format!("({}, {})", l.ty(), r.ty()),
+                        origin: origin.clone(),
+                    }),
+                };
+            }
+            VclTerm::If {
+                cond,
+                then_branch,
+                else_branch,
+                origin,
+            } => {
+                let cv = match eval_term_mut(env, cond, locals, fuel, limit) {
+                    Ok(v) => v,
+                    Err(e) => break Err(e),
+                };
+                match cv {
+                    VclValue::Bool(true) => term = then_branch,
+                    VclValue::Bool(false) => term = else_branch,
+                    other => {
+                        break Err(KernelError::TypeMismatch {
+                            context: "if condition evaluation".to_string(),
+                            expected: "Bool".to_string(),
+                            actual: other.ty().to_string(),
+                            origin: origin.clone(),
+                        });
+                    }
                 }
             }
-
-            Ok(VclValue::Step {
-                ret_ty: (**ret_ty).clone(),
-                state_ty: (**state_ty).clone(),
-                is_return: false,
-                payload: Box::new(state_val),
-            })
-        }
-        VclTerm::ListFold {
-            coll,
-            init,
-            step_def,
-            env_args,
-            origin,
-        } => {
-            let coll_val = eval_term(env, coll, locals, fuel, limit)?;
-            let mut acc_val = eval_term(env, init, locals, fuel, limit)?;
-            let mut env_vals = Vec::with_capacity(env_args.len());
-            for a in env_args {
-                env_vals.push(eval_term(env, a, locals, fuel, limit)?);
-            }
-            for elem in iter_collection_elements(&coll_val) {
-                let mut call_args = Vec::with_capacity(env_vals.len() + 2);
-                call_args.extend(env_vals.iter().cloned());
-                call_args.push(acc_val);
-                call_args.push(elem);
-                acc_val = invoke_def(env, *step_def, &call_args, fuel, limit, origin)?;
-            }
-            Ok(acc_val)
-        }
-        VclTerm::ListMap {
-            list,
-            map_def,
-            env_args,
-            origin,
-        } => {
-            let VclValue::List { items, .. } = eval_term(env, list, locals, fuel, limit)? else {
-                unreachable!("typechecked ListMap")
-            };
-            let mut env_vals = Vec::with_capacity(env_args.len());
-            for a in env_args {
-                env_vals.push(eval_term(env, a, locals, fuel, limit)?);
-            }
-            let out_elem_ty = env.get(*map_def).unwrap().def.ret_ty.clone();
-            let mut out_items = Vec::with_capacity(items.len());
-            for item in items {
-                let mut call_args = Vec::with_capacity(env_vals.len() + 1);
-                call_args.extend(env_vals.iter().cloned());
-                call_args.push(item);
-                out_items.push(invoke_def(env, *map_def, &call_args, fuel, limit, origin)?);
-            }
-            Ok(VclValue::List {
-                elem_ty: out_elem_ty,
-                items: out_items,
-            })
-        }
-        VclTerm::ListFilter {
-            list,
-            pred_def,
-            env_args,
-            origin,
-        } => {
-            let VclValue::List { elem_ty, items } = eval_term(env, list, locals, fuel, limit)?
-            else {
-                unreachable!("typechecked ListFilter")
-            };
-            let mut env_vals = Vec::with_capacity(env_args.len());
-            for a in env_args {
-                env_vals.push(eval_term(env, a, locals, fuel, limit)?);
-            }
-            let mut out_items = Vec::new();
-            for item in items {
-                let mut call_args = Vec::with_capacity(env_vals.len() + 1);
-                call_args.extend(env_vals.iter().cloned());
-                call_args.push(item.clone());
-                let keep = invoke_def(env, *pred_def, &call_args, fuel, limit, origin)?;
-                if keep == VclValue::Bool(true) {
-                    out_items.push(item);
+            VclTerm::Call {
+                callee,
+                args,
+                origin,
+            } => {
+                let mut arg_vals = Vec::with_capacity(args.len());
+                let mut err = None;
+                for a in args {
+                    match eval_term_mut(env, a, locals, fuel, limit) {
+                        Ok(v) => arg_vals.push(v),
+                        Err(e) => {
+                            err = Some(e);
+                            break;
+                        }
+                    }
                 }
+                if let Some(e) = err {
+                    break Err(e);
+                }
+                break invoke_def(env, *callee, &arg_vals, fuel, limit, origin);
             }
-            Ok(VclValue::List {
-                elem_ty,
-                items: out_items,
-            })
-        }
-        VclTerm::MapMapValues {
-            map,
-            map_def,
-            env_args,
-            origin,
-        } => {
-            let VclValue::Map {
-                key_ty, entries, ..
-            } = eval_term(env, map, locals, fuel, limit)?
-            else {
-                unreachable!("typechecked MapMapValues")
-            };
-            let mut env_vals = Vec::with_capacity(env_args.len());
-            for a in env_args {
-                env_vals.push(eval_term(env, a, locals, fuel, limit)?);
+            VclTerm::TupleLit { items, .. } => {
+                let mut vs = Vec::with_capacity(items.len());
+                let mut err = None;
+                for i in items {
+                    match eval_term_mut(env, i, locals, fuel, limit) {
+                        Ok(v) => vs.push(v),
+                        Err(e) => {
+                            err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                break match err {
+                    Some(e) => Err(e),
+                    None => Ok(VclValue::Tuple(vs)),
+                };
             }
-            let out_val_ty = env.get(*map_def).unwrap().def.ret_ty.clone();
-            let mut out_entries = BTreeMap::new();
-            // `entries` is a `BTreeMap`, so iteration is strictly in canonical ascending key order!
-            for (k, v) in entries {
-                let mut call_args = Vec::with_capacity(env_vals.len() + 2);
-                call_args.extend(env_vals.iter().cloned());
-                call_args.push(k.clone());
-                call_args.push(v);
-                let new_v = invoke_def(env, *map_def, &call_args, fuel, limit, origin)?;
-                out_entries.insert(k, new_v);
+            VclTerm::TupleProj { tuple, index, .. } => {
+                let VclValue::Tuple(vs) = (match eval_term_mut(env, tuple, locals, fuel, limit) {
+                    Ok(v) => v,
+                    Err(e) => break Err(e),
+                }) else {
+                    unreachable!("typechecked TupleProj")
+                };
+                break Ok(vs[*index].clone());
             }
-            Ok(VclValue::Map {
+            VclTerm::SomeLit { elem_ty, value, .. } => {
+                let v = match eval_term_mut(env, value, locals, fuel, limit) {
+                    Ok(v) => v,
+                    Err(e) => break Err(e),
+                };
+                break Ok(VclValue::Option {
+                    elem_ty: elem_ty.clone(),
+                    value: Some(Box::new(v)),
+                });
+            }
+            VclTerm::NoneLit { elem_ty, .. } => {
+                break Ok(VclValue::Option {
+                    elem_ty: elem_ty.clone(),
+                    value: None,
+                });
+            }
+            VclTerm::ListLit { elem_ty, items, .. } => {
+                let mut vs = Vec::with_capacity(items.len());
+                let mut err = None;
+                for i in items {
+                    match eval_term_mut(env, i, locals, fuel, limit) {
+                        Ok(v) => vs.push(v),
+                        Err(e) => {
+                            err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                break match err {
+                    Some(e) => Err(e),
+                    None => Ok(VclValue::List {
+                        elem_ty: elem_ty.clone(),
+                        items: vs,
+                    }),
+                };
+            }
+            VclTerm::ListCons { head, tail, .. } => {
+                let hv = match eval_term_mut(env, head, locals, fuel, limit) {
+                    Ok(v) => v,
+                    Err(e) => break Err(e),
+                };
+                let VclValue::List { elem_ty, items } =
+                    (match eval_term_mut(env, tail, locals, fuel, limit) {
+                        Ok(v) => v,
+                        Err(e) => break Err(e),
+                    })
+                else {
+                    unreachable!("typechecked ListCons")
+                };
+                let mut out = Vec::with_capacity(items.len() + 1);
+                out.push(hv);
+                out.extend(items);
+                break Ok(VclValue::List {
+                    elem_ty,
+                    items: out,
+                });
+            }
+            VclTerm::MapLit {
                 key_ty,
-                val_ty: out_val_ty,
-                entries: out_entries,
-            })
+                val_ty,
+                entries,
+                ..
+            } => {
+                let mut map = BTreeMap::new();
+                let mut err = None;
+                for (k, v) in entries {
+                    let kv = match eval_term_mut(env, k, locals, fuel, limit) {
+                        Ok(val) => val,
+                        Err(e) => {
+                            err = Some(e);
+                            break;
+                        }
+                    };
+                    let vv = match eval_term_mut(env, v, locals, fuel, limit) {
+                        Ok(val) => val,
+                        Err(e) => {
+                            err = Some(e);
+                            break;
+                        }
+                    };
+                    map.insert(kv, vv);
+                }
+                break match err {
+                    Some(e) => Err(e),
+                    None => Ok(VclValue::Map {
+                        key_ty: key_ty.clone(),
+                        val_ty: val_ty.clone(),
+                        entries: map,
+                    }),
+                };
+            }
+            VclTerm::StructLit { id, fields, .. } => {
+                let mut fs = Vec::with_capacity(fields.len());
+                let mut err = None;
+                for f in fields {
+                    match eval_term_mut(env, f, locals, fuel, limit) {
+                        Ok(v) => fs.push(v),
+                        Err(e) => {
+                            err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                break match err {
+                    Some(e) => Err(e),
+                    None => Ok(VclValue::Struct {
+                        id: *id,
+                        fields: fs,
+                    }),
+                };
+            }
+            VclTerm::FieldProj {
+                base, field_idx, ..
+            } => {
+                let VclValue::Struct { fields, .. } =
+                    (match eval_term_mut(env, base, locals, fuel, limit) {
+                        Ok(v) => v,
+                        Err(e) => break Err(e),
+                    })
+                else {
+                    unreachable!("typechecked FieldProj")
+                };
+                break Ok(fields[*field_idx].clone());
+            }
+            VclTerm::EnumLit {
+                id,
+                variant_idx,
+                payload,
+                ..
+            } => {
+                let pval = match payload {
+                    Some(p) => match eval_term_mut(env, p, locals, fuel, limit) {
+                        Ok(v) => Some(Box::new(v)),
+                        Err(e) => break Err(e),
+                    },
+                    None => None,
+                };
+                break Ok(VclValue::Enum {
+                    id: *id,
+                    variant_idx: *variant_idx,
+                    payload: pval,
+                });
+            }
+            VclTerm::StepContinue {
+                ret_ty,
+                state_ty,
+                state,
+                ..
+            } => {
+                let sv = match eval_term_mut(env, state, locals, fuel, limit) {
+                    Ok(v) => v,
+                    Err(e) => break Err(e),
+                };
+                break Ok(VclValue::Step {
+                    ret_ty: ret_ty.clone(),
+                    state_ty: state_ty.clone(),
+                    is_return: false,
+                    payload: Box::new(sv),
+                });
+            }
+            VclTerm::StepReturn {
+                ret_ty,
+                state_ty,
+                value,
+                ..
+            } => {
+                let rv = match eval_term_mut(env, value, locals, fuel, limit) {
+                    Ok(v) => v,
+                    Err(e) => break Err(e),
+                };
+                break Ok(VclValue::Step {
+                    ret_ty: ret_ty.clone(),
+                    state_ty: state_ty.clone(),
+                    is_return: true,
+                    payload: Box::new(rv),
+                });
+            }
+            VclTerm::Match {
+                scrutinee,
+                arms,
+                origin,
+            } => {
+                let sval = match eval_term_mut(env, scrutinee, locals, fuel, limit) {
+                    Ok(v) => v,
+                    Err(e) => break Err(e),
+                };
+                let mut matched_body: Option<&VclTerm> = None;
+                let mut guard_err: Option<KernelError> = None;
+                for arm in arms {
+                    let mut bound = BTreeMap::new();
+                    if match_pattern(&arm.pattern, &sval, &mut bound) {
+                        let undo_mark = undo.len();
+                        for (vid, val) in bound {
+                            let prev = locals.insert(vid, val);
+                            undo.push((vid, prev));
+                        }
+                        if let Some(g) = &arm.guard {
+                            match eval_term_mut(env, g, locals, fuel, limit) {
+                                Ok(VclValue::Bool(true)) => {}
+                                Ok(_) => {
+                                    while undo.len() > undo_mark {
+                                        let (vid, prev) = undo.pop().unwrap();
+                                        restore_local(locals, vid, prev);
+                                    }
+                                    continue;
+                                }
+                                Err(e) => {
+                                    guard_err = Some(e);
+                                    break;
+                                }
+                            }
+                        }
+                        matched_body = Some(&arm.body);
+                        break;
+                    }
+                }
+                if let Some(e) = guard_err {
+                    break Err(e);
+                }
+                if let Some(body) = matched_body {
+                    term = body;
+                } else {
+                    break Err(KernelError::NonExhaustiveMatch {
+                        context: "runtime match".to_string(),
+                        origin: origin.clone(),
+                    });
+                }
+            }
+            VclTerm::Container { op, .. } => {
+                break eval_container_op(env, op, locals, fuel, limit);
+            }
+            VclTerm::FoldUntil {
+                coll,
+                init,
+                step_def,
+                env_args,
+                origin,
+            } => {
+                let coll_val = match eval_term_mut(env, coll, locals, fuel, limit) {
+                    Ok(v) => v,
+                    Err(e) => break Err(e),
+                };
+                let mut state_val = match eval_term_mut(env, init, locals, fuel, limit) {
+                    Ok(v) => v,
+                    Err(e) => break Err(e),
+                };
+                let mut env_vals = Vec::with_capacity(env_args.len());
+                let mut err = None;
+                for a in env_args {
+                    match eval_term_mut(env, a, locals, fuel, limit) {
+                        Ok(v) => env_vals.push(v),
+                        Err(e) => {
+                            err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                if let Some(e) = err {
+                    break Err(e);
+                }
+                let sdef = &env.get(*step_def).unwrap().def;
+                let VclType::Step { ret_ty, state_ty } = &sdef.ret_ty else {
+                    unreachable!("typechecked FoldUntil")
+                };
+
+                let items = iter_collection_elements(&coll_val);
+                for elem in items {
+                    let mut call_args = Vec::with_capacity(env_vals.len() + 2);
+                    call_args.extend(env_vals.iter().cloned());
+                    call_args.push(state_val);
+                    call_args.push(elem);
+
+                    match invoke_def(env, *step_def, &call_args, fuel, limit, origin) {
+                        Ok(
+                            ret @ VclValue::Step {
+                                is_return: true, ..
+                            },
+                        ) => {
+                            break 'eval Ok(ret);
+                        }
+                        Ok(VclValue::Step {
+                            is_return: false,
+                            payload,
+                            ..
+                        }) => {
+                            state_val = *payload;
+                        }
+                        Ok(_) => unreachable!("typechecked Step result"),
+                        Err(e) => {
+                            break 'eval Err(e);
+                        }
+                    }
+                }
+                break Ok(VclValue::Step {
+                    ret_ty: (**ret_ty).clone(),
+                    state_ty: (**state_ty).clone(),
+                    is_return: false,
+                    payload: Box::new(state_val),
+                });
+            }
+            VclTerm::ListFold {
+                coll,
+                init,
+                step_def,
+                env_args,
+                origin,
+            } => {
+                let coll_val = match eval_term_mut(env, coll, locals, fuel, limit) {
+                    Ok(v) => v,
+                    Err(e) => break Err(e),
+                };
+                let mut acc_val = match eval_term_mut(env, init, locals, fuel, limit) {
+                    Ok(v) => v,
+                    Err(e) => break Err(e),
+                };
+                let mut env_vals = Vec::with_capacity(env_args.len());
+                for a in env_args {
+                    match eval_term_mut(env, a, locals, fuel, limit) {
+                        Ok(v) => env_vals.push(v),
+                        Err(e) => break 'eval Err(e),
+                    }
+                }
+                for elem in iter_collection_elements(&coll_val) {
+                    let mut call_args = Vec::with_capacity(env_vals.len() + 2);
+                    call_args.extend(env_vals.iter().cloned());
+                    call_args.push(acc_val);
+                    call_args.push(elem);
+                    match invoke_def(env, *step_def, &call_args, fuel, limit, origin) {
+                        Ok(v) => acc_val = v,
+                        Err(e) => break 'eval Err(e),
+                    }
+                }
+                break Ok(acc_val);
+            }
+            VclTerm::ListMap {
+                list,
+                map_def,
+                env_args,
+                origin,
+            } => {
+                let VclValue::List { items, .. } =
+                    (match eval_term_mut(env, list, locals, fuel, limit) {
+                        Ok(v) => v,
+                        Err(e) => break Err(e),
+                    })
+                else {
+                    unreachable!("typechecked ListMap")
+                };
+                let mut env_vals = Vec::with_capacity(env_args.len());
+                let mut err = None;
+                for a in env_args {
+                    match eval_term_mut(env, a, locals, fuel, limit) {
+                        Ok(v) => env_vals.push(v),
+                        Err(e) => {
+                            err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                if let Some(e) = err {
+                    break Err(e);
+                }
+                let out_elem_ty = env.get(*map_def).unwrap().def.ret_ty.clone();
+                let mut out_items = Vec::with_capacity(items.len());
+                for item in items {
+                    let mut call_args = Vec::with_capacity(env_vals.len() + 1);
+                    call_args.extend(env_vals.iter().cloned());
+                    call_args.push(item);
+                    match invoke_def(env, *map_def, &call_args, fuel, limit, origin) {
+                        Ok(v) => out_items.push(v),
+                        Err(e) => {
+                            err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                break match err {
+                    Some(e) => Err(e),
+                    None => Ok(VclValue::List {
+                        elem_ty: out_elem_ty,
+                        items: out_items,
+                    }),
+                };
+            }
+            VclTerm::ListFilter {
+                list,
+                pred_def,
+                env_args,
+                origin,
+            } => {
+                let VclValue::List { elem_ty, items } =
+                    (match eval_term_mut(env, list, locals, fuel, limit) {
+                        Ok(v) => v,
+                        Err(e) => break Err(e),
+                    })
+                else {
+                    unreachable!("typechecked ListFilter")
+                };
+                let mut env_vals = Vec::with_capacity(env_args.len());
+                let mut err = None;
+                for a in env_args {
+                    match eval_term_mut(env, a, locals, fuel, limit) {
+                        Ok(v) => env_vals.push(v),
+                        Err(e) => {
+                            err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                if let Some(e) = err {
+                    break Err(e);
+                }
+                let mut out_items = Vec::new();
+                for item in items {
+                    let mut call_args = Vec::with_capacity(env_vals.len() + 1);
+                    call_args.extend(env_vals.iter().cloned());
+                    call_args.push(item.clone());
+                    match invoke_def(env, *pred_def, &call_args, fuel, limit, origin) {
+                        Ok(keep) => {
+                            if keep == VclValue::Bool(true) {
+                                out_items.push(item);
+                            }
+                        }
+                        Err(e) => {
+                            err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                break match err {
+                    Some(e) => Err(e),
+                    None => Ok(VclValue::List {
+                        elem_ty,
+                        items: out_items,
+                    }),
+                };
+            }
+            VclTerm::MapMapValues {
+                map,
+                map_def,
+                env_args,
+                origin,
+            } => {
+                let VclValue::Map {
+                    key_ty, entries, ..
+                } = (match eval_term_mut(env, map, locals, fuel, limit) {
+                    Ok(v) => v,
+                    Err(e) => break Err(e),
+                })
+                else {
+                    unreachable!("typechecked MapMapValues")
+                };
+                let mut env_vals = Vec::with_capacity(env_args.len());
+                let mut err = None;
+                for a in env_args {
+                    match eval_term_mut(env, a, locals, fuel, limit) {
+                        Ok(v) => env_vals.push(v),
+                        Err(e) => {
+                            err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                if let Some(e) = err {
+                    break Err(e);
+                }
+                let out_val_ty = env.get(*map_def).unwrap().def.ret_ty.clone();
+                let mut out_entries = BTreeMap::new();
+                for (k, v) in entries {
+                    let mut call_args = Vec::with_capacity(env_vals.len() + 2);
+                    call_args.extend(env_vals.iter().cloned());
+                    call_args.push(k.clone());
+                    call_args.push(v);
+                    match invoke_def(env, *map_def, &call_args, fuel, limit, origin) {
+                        Ok(new_v) => {
+                            out_entries.insert(k, new_v);
+                        }
+                        Err(e) => {
+                            err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                break match err {
+                    Some(e) => Err(e),
+                    None => Ok(VclValue::Map {
+                        key_ty,
+                        val_ty: out_val_ty,
+                        entries: out_entries,
+                    }),
+                };
+            }
+        }
+    };
+
+    for (vid, prev) in undo.into_iter().rev() {
+        restore_local(locals, vid, prev);
+    }
+    res
+}
+
+fn restore_local(locals: &mut BTreeMap<VarId, VclValue>, vid: VarId, prev: Option<VclValue>) {
+    match prev {
+        Some(v) => {
+            locals.insert(vid, v);
+        }
+        None => {
+            locals.remove(&vid);
         }
     }
 }
@@ -621,7 +924,7 @@ fn invoke_def(
         callee_locals.insert(*vid, val.clone());
     }
     if let Some(req) = &adef.def.requires {
-        let rv = eval_term(env, req, &callee_locals, fuel, limit)?;
+        let rv = eval_term_mut(env, req, &mut callee_locals, fuel, limit)?;
         if rv != VclValue::Bool(true) {
             return Err(KernelError::PreconditionViolated {
                 callee: adef.def.name.clone(),
@@ -629,7 +932,7 @@ fn invoke_def(
             });
         }
     }
-    eval_term(env, &adef.def.body, &callee_locals, fuel, limit)
+    eval_term_mut(env, &adef.def.body, &mut callee_locals, fuel, limit)
 }
 
 fn match_pattern(
@@ -697,7 +1000,7 @@ fn match_pattern(
 fn eval_container_op(
     env: &AdmittedEnv,
     op: &VclContainerOp,
-    locals: &BTreeMap<VarId, VclValue>,
+    locals: &mut BTreeMap<VarId, VclValue>,
     fuel: &mut u64,
     limit: u64,
 ) -> Result<VclValue, KernelError> {
@@ -706,28 +1009,30 @@ fn eval_container_op(
             let VclValue::List {
                 elem_ty,
                 items: mut l,
-            } = eval_term(env, lhs, locals, fuel, limit)?
+            } = eval_term_mut(env, lhs, locals, fuel, limit)?
             else {
                 unreachable!()
             };
-            let VclValue::List { items: r, .. } = eval_term(env, rhs, locals, fuel, limit)? else {
+            let VclValue::List { items: r, .. } = eval_term_mut(env, rhs, locals, fuel, limit)?
+            else {
                 unreachable!()
             };
             l.extend(r);
             Ok(VclValue::List { elem_ty, items: l })
         }
         VclContainerOp::ListLen { list } => {
-            let VclValue::List { items, .. } = eval_term(env, list, locals, fuel, limit)? else {
+            let VclValue::List { items, .. } = eval_term_mut(env, list, locals, fuel, limit)?
+            else {
                 unreachable!()
             };
             Ok(VclValue::Int(BigInt::from(items.len())))
         }
         VclContainerOp::ListGet { list, index } => {
-            let VclValue::List { elem_ty, items } = eval_term(env, list, locals, fuel, limit)?
+            let VclValue::List { elem_ty, items } = eval_term_mut(env, list, locals, fuel, limit)?
             else {
                 unreachable!()
             };
-            let VclValue::Int(idx) = eval_term(env, index, locals, fuel, limit)? else {
+            let VclValue::Int(idx) = eval_term_mut(env, index, locals, fuel, limit)? else {
                 unreachable!()
             };
             let found = if idx.is_negative() {
@@ -741,23 +1046,26 @@ fn eval_container_op(
             })
         }
         VclContainerOp::ListContains { list, elem } => {
-            let VclValue::List { items, .. } = eval_term(env, list, locals, fuel, limit)? else {
-                unreachable!()
-            };
-            let ev = eval_term(env, elem, locals, fuel, limit)?;
-            Ok(VclValue::Bool(items.contains(&ev)))
-        }
-        VclContainerOp::ListPush { list, elem } => {
-            let VclValue::List { elem_ty, mut items } = eval_term(env, list, locals, fuel, limit)?
+            let VclValue::List { items, .. } = eval_term_mut(env, list, locals, fuel, limit)?
             else {
                 unreachable!()
             };
-            let ev = eval_term(env, elem, locals, fuel, limit)?;
+            let ev = eval_term_mut(env, elem, locals, fuel, limit)?;
+            Ok(VclValue::Bool(items.contains(&ev)))
+        }
+        VclContainerOp::ListPush { list, elem } => {
+            let VclValue::List { elem_ty, mut items } =
+                eval_term_mut(env, list, locals, fuel, limit)?
+            else {
+                unreachable!()
+            };
+            let ev = eval_term_mut(env, elem, locals, fuel, limit)?;
             items.push(ev);
             Ok(VclValue::List { elem_ty, items })
         }
         VclContainerOp::ListSumInt { list } => {
-            let VclValue::List { items, .. } = eval_term(env, list, locals, fuel, limit)? else {
+            let VclValue::List { items, .. } = eval_term_mut(env, list, locals, fuel, limit)?
+            else {
                 unreachable!()
             };
             let mut sum = BigInt::zero();
@@ -770,26 +1078,28 @@ fn eval_container_op(
             Ok(VclValue::Int(sum))
         }
         VclContainerOp::MapLen { map } => {
-            let VclValue::Map { entries, .. } = eval_term(env, map, locals, fuel, limit)? else {
+            let VclValue::Map { entries, .. } = eval_term_mut(env, map, locals, fuel, limit)?
+            else {
                 unreachable!()
             };
             Ok(VclValue::Int(BigInt::from(entries.len())))
         }
         VclContainerOp::MapContains { map, key } => {
-            let VclValue::Map { entries, .. } = eval_term(env, map, locals, fuel, limit)? else {
+            let VclValue::Map { entries, .. } = eval_term_mut(env, map, locals, fuel, limit)?
+            else {
                 unreachable!()
             };
-            let kv = eval_term(env, key, locals, fuel, limit)?;
+            let kv = eval_term_mut(env, key, locals, fuel, limit)?;
             Ok(VclValue::Bool(entries.contains_key(&kv)))
         }
         VclContainerOp::MapGet { map, key } => {
             let VclValue::Map {
                 val_ty, entries, ..
-            } = eval_term(env, map, locals, fuel, limit)?
+            } = eval_term_mut(env, map, locals, fuel, limit)?
             else {
                 unreachable!()
             };
-            let kv = eval_term(env, key, locals, fuel, limit)?;
+            let kv = eval_term_mut(env, key, locals, fuel, limit)?;
             Ok(VclValue::Option {
                 elem_ty: val_ty,
                 value: entries.get(&kv).cloned().map(Box::new),
@@ -800,12 +1110,12 @@ fn eval_container_op(
                 key_ty,
                 val_ty,
                 mut entries,
-            } = eval_term(env, map, locals, fuel, limit)?
+            } = eval_term_mut(env, map, locals, fuel, limit)?
             else {
                 unreachable!()
             };
-            let kv = eval_term(env, key, locals, fuel, limit)?;
-            let vv = eval_term(env, val, locals, fuel, limit)?;
+            let kv = eval_term_mut(env, key, locals, fuel, limit)?;
+            let vv = eval_term_mut(env, val, locals, fuel, limit)?;
             entries.insert(kv, vv);
             Ok(VclValue::Map {
                 key_ty,
@@ -818,11 +1128,11 @@ fn eval_container_op(
                 key_ty,
                 val_ty,
                 mut entries,
-            } = eval_term(env, map, locals, fuel, limit)?
+            } = eval_term_mut(env, map, locals, fuel, limit)?
             else {
                 unreachable!()
             };
-            let kv = eval_term(env, key, locals, fuel, limit)?;
+            let kv = eval_term_mut(env, key, locals, fuel, limit)?;
             entries.remove(&kv);
             Ok(VclValue::Map {
                 key_ty,
@@ -833,7 +1143,7 @@ fn eval_container_op(
         VclContainerOp::MapKeys { map } => {
             let VclValue::Map {
                 key_ty, entries, ..
-            } = eval_term(env, map, locals, fuel, limit)?
+            } = eval_term_mut(env, map, locals, fuel, limit)?
             else {
                 unreachable!()
             };
@@ -845,7 +1155,7 @@ fn eval_container_op(
         VclContainerOp::MapValues { map } => {
             let VclValue::Map {
                 val_ty, entries, ..
-            } = eval_term(env, map, locals, fuel, limit)?
+            } = eval_term_mut(env, map, locals, fuel, limit)?
             else {
                 unreachable!()
             };
