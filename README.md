@@ -6,7 +6,9 @@ Vouch 面向需要明确行为保证的业务核心。人类审查允许的结�
 
 **Design v5 · S0/K0 + S1/K1 + K1.2.2 (`vcl-k1-v2`)** · 当前仓库已包含完整的设计评审文档与可运行的 11-crate Rust 工作区（`vouch-front`、`vouch-sir`、`vouch-smt`、`vouch-explore`、`vouch-lower`、`vouch-kernel`、`vouch-proof`、`vouch-vir`、`vouch-codegen-rust`、`vouch-rt`、`vouch-cli`）。
 
-> **评审基线与回归状态**　针对 K1.1（基线 `0737fc2`，[评审报告](docs/k1.1-kernel-review.md)）、K1.2.1（基线 `95dee61`，[复审报告](docs/k1.2.1-lowering-review.md)）与 K1.2.2（基线 `46dce79`，[复审报告](docs/k1.2.2-review.md)）发现的全部问题均已修复。[T26–T34](crates/vouch-cli/tests/kernel_soundness_review.rs)、[K1.2.1 定义域回归](crates/vouch-cli/tests/k1_2_1_definedness_review.rs)、[T35–T39](crates/vouch-cli/tests/k121_review.rs) 与 [T40–T44](crates/vouch-cli/tests/k122_review.rs) 全部默认运行并通过（`k121_review` 与 `k122_review` 均为 `5 passed, 0 failed, 0 ignored`）。
+> **评审基线与回归状态**　K1.1（基线 `0737fc2`，[评审报告](docs/k1.1-kernel-review.md)）、K1.2.1（基线 `95dee61`，[复审报告](docs/k1.2.1-lowering-review.md)）与 K1.2.2（基线 `46dce79`，[复审报告](docs/k1.2.2-review.md)）的原始反例已纳入默认回归套件。[T26–T34](crates/vouch-cli/tests/kernel_soundness_review.rs)、[K1.2.1 定义域回归](crates/vouch-cli/tests/k1_2_1_definedness_review.rs)、[T35–T39](crates/vouch-cli/tests/k121_review.rs) 与 [T40–T44](crates/vouch-cli/tests/k122_review.rs) 均已通过（`k121_review` 与 `k122_review` 均为 `5 passed, 0 failed, 0 ignored`）。
+
+> **[K1.2.2 修复复审](docs/k1.2.2-followup-review.md)**　`db7fb3e` 仍可能把期望值不符或间接调用被测函数的闭合 DEC 标为已证明。部分长列表在 macOS arm64 的 debug 构建中会在准入时栈溢出。[T45–T50](crates/vouch-cli/tests/k122_followup.rs) 中 T45–T48 为待修复用例，T49–T50 默认运行并通过。
 
 **验证范围与已知受限边界**　把 VCL 结论解释为源码 Contract/Law 仍依赖 `vouch-front`、`vouch-sir`、`vouch-lower` 与 `vouch-kernel`（`vcl-k1-v2`）的正确性；回归套件验证已知反例，但不构成前端与降级器的形式化正确性证明。当前明确受限并采取**默认拒绝（fail-closed）**的边界包括：
 - **控制流与守卫副作用**：`match` 守卫内部提前 `return`、修改外层可变变量或通过 `inout` 实参产生写入的 `match` 守卫，以及跨越闭包或量词边界的 `return`，均会在降级阶段拒绝并返回带源码 `Span` 的错误；
@@ -59,6 +61,7 @@ spec sum(xs: List<Int>) -> Int {
 
 ## 文档
 
+- [K1.2.2 修复复审](docs/k1.2.2-followup-review.md) — T40–T44 验收、闭合 DEC 证据与长列表准入
 - [K1.2.2 可靠性复审](docs/k1.2.2-review.md) — 守卫写入、Step 路径事实、列表降级和 DEC 闭包元数据
 - [K1.2.1 可靠性复审](docs/k1.2.1-lowering-review.md) — 两条源码反例、回调前提、闭包绑定与 [T35–T39 回归测试](crates/vouch-cli/tests/k121_review.rs)
 - [K1.2.2 实施计划](docs/k1.2.2-implementation-plan.md) — 严格求值、提前返回、回调前提消解和稳定的闭包引用
