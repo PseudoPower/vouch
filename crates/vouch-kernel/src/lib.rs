@@ -6139,4 +6139,293 @@ mod tests {
             Err(KernelError::ProofRejected { .. })
         ));
     }
+
+    #[test]
+    fn k1_2_1_fail_closed_u64_domain_shadowing_and_higher_order_preconditions() {
+        let x = VarId(1);
+        let y = VarId(2);
+
+        // 1. Unguarded u64 add/sub/mul/div/mod are ALL rejected fail-closed at admission.
+        let unguarded_ops: [(&str, VclBinOp, VclTerm, &'static str); 5] = [
+            ("add", VclBinOp::Add, VclTerm::u64_lit(1), "u64_add"),
+            ("sub", VclBinOp::Sub, VclTerm::u64_lit(1), "u64_sub"),
+            ("mul", VclBinOp::Mul, VclTerm::u64_lit(2), "u64_mul"),
+            ("div", VclBinOp::Div, VclTerm::var(x), "u64_div"),
+            ("rem", VclBinOp::Mod, VclTerm::var(x), "u64_rem"),
+        ];
+        for (name, op, rhs, expected_op) in unguarded_ops {
+            let lhs = if matches!(op, VclBinOp::Div | VclBinOp::Mod) {
+                VclTerm::u64_lit(10)
+            } else {
+                VclTerm::var(x)
+            };
+            let def = VclDef {
+                id: DefId(0),
+                name: format!("bad_{name}"),
+                version: None,
+                params: vec![(x, "x".to_string(), VclType::U64)],
+                ret_ty: VclType::U64,
+                requires: None,
+                body: bin(op, lhs, rhs),
+                origin: None,
+            };
+            let err = admit_env(&VclEnv {
+                defs: vec![def],
+                ..Default::default()
+            })
+            .unwrap_err();
+            assert!(
+                matches!(err, KernelError::UnresolvedDomainCheck { op: actual, .. } if actual == expected_op),
+                "case '{name}': expected UnresolvedDomainCheck({expected_op}), got {err:?}"
+            );
+        }
+
+        // 2. Guarded u64 operations (including relational `x >= y`, `x <= MAX - y`,
+        //    and compound `(x - 1) + 1` under `x != 0`) are admitted and evaluate safely
+        //    across all boundary inputs without ever getting stuck.
+        let guarded_defs = vec![
+            // if x == 0u64 { 0u64 } else { (x - 1u64) + 1u64 }
+            VclDef {
+                id: DefId(0),
+                name: "sub_then_add".to_string(),
+                version: None,
+                params: vec![(x, "x".to_string(), VclType::U64)],
+                ret_ty: VclType::U64,
+                requires: None,
+                body: VclTerm::If {
+                    cond: Box::new(bin(VclBinOp::Eq, VclTerm::var(x), VclTerm::u64_lit(0))),
+                    then_branch: Box::new(VclTerm::u64_lit(0)),
+                    else_branch: Box::new(bin(
+                        VclBinOp::Add,
+                        bin(VclBinOp::Sub, VclTerm::var(x), VclTerm::u64_lit(1)),
+                        VclTerm::u64_lit(1),
+                    )),
+                    origin: None,
+                },
+                origin: None,
+            },
+            // if x >= y { x - y } else { y - x }
+            VclDef {
+                id: DefId(1),
+                name: "abs_diff_u64".to_string(),
+                version: None,
+                params: vec![
+                    (x, "x".to_string(), VclType::U64),
+                    (y, "y".to_string(), VclType::U64),
+                ],
+                ret_ty: VclType::U64,
+                requires: None,
+                body: VclTerm::If {
+                    cond: Box::new(bin(VclBinOp::Ge, VclTerm::var(x), VclTerm::var(y))),
+                    then_branch: Box::new(bin(VclBinOp::Sub, VclTerm::var(x), VclTerm::var(y))),
+                    else_branch: Box::new(bin(VclBinOp::Sub, VclTerm::var(y), VclTerm::var(x))),
+                    origin: None,
+                },
+                origin: None,
+            },
+            // if x <= u64::MAX - y { x + y } else { u64::MAX }
+            VclDef {
+                id: DefId(2),
+                name: "sat_add_u64".to_string(),
+                version: None,
+                params: vec![
+                    (x, "x".to_string(), VclType::U64),
+                    (y, "y".to_string(), VclType::U64),
+                ],
+                ret_ty: VclType::U64,
+                requires: None,
+                body: VclTerm::If {
+                    cond: Box::new(bin(
+                        VclBinOp::Le,
+                        VclTerm::var(x),
+                        bin(VclBinOp::Sub, VclTerm::u64_lit(u64::MAX), VclTerm::var(y)),
+                    )),
+                    then_branch: Box::new(bin(VclBinOp::Add, VclTerm::var(x), VclTerm::var(y))),
+                    else_branch: Box::new(VclTerm::u64_lit(u64::MAX)),
+                    origin: None,
+                },
+                origin: None,
+            },
+        ];
+        let env = admit_env(&VclEnv {
+            defs: guarded_defs,
+            ..Default::default()
+        })
+        .expect("guarded u64 defs must admit");
+        let boundaries = [
+            0u64,
+            1,
+            2,
+            (1u64 << 63) - 1,
+            1u64 << 63,
+            u64::MAX - 1,
+            u64::MAX,
+        ];
+        for &a in &boundaries {
+            let (v, _) = eval_closed(
+                &env,
+                &VclTerm::Call {
+                    callee: DefId(0),
+                    args: vec![VclTerm::u64_lit(a)],
+                    origin: None,
+                },
+                1000,
+            )
+            .unwrap();
+            assert_eq!(v, VclValue::U64(a));
+            for &b in &boundaries {
+                let (vd, _) = eval_closed(
+                    &env,
+                    &VclTerm::Call {
+                        callee: DefId(1),
+                        args: vec![VclTerm::u64_lit(a), VclTerm::u64_lit(b)],
+                        origin: None,
+                    },
+                    1000,
+                )
+                .unwrap();
+                assert_eq!(vd, VclValue::U64(a.abs_diff(b)));
+                let (vs, _) = eval_closed(
+                    &env,
+                    &VclTerm::Call {
+                        callee: DefId(2),
+                        args: vec![VclTerm::u64_lit(a), VclTerm::u64_lit(b)],
+                        origin: None,
+                    },
+                    1000,
+                )
+                .unwrap();
+                assert_eq!(vs, VclValue::U64(a.saturating_add(b)));
+            }
+        }
+
+        // 3. Shadowing isolation for u64 bounds: outer `x != 0u64` cannot justify inner `x - 1u64`.
+        let shadowed_u64 = VclDef {
+            id: DefId(0),
+            name: "shadowed_u64".to_string(),
+            version: None,
+            params: vec![(x, "x".to_string(), VclType::U64)],
+            ret_ty: VclType::U64,
+            requires: Some(bin(VclBinOp::Ne, VclTerm::var(x), VclTerm::u64_lit(0))),
+            body: VclTerm::Match {
+                scrutinee: Box::new(VclTerm::u64_lit(0)),
+                arms: vec![VclMatchArm {
+                    pattern: VclPattern::Bind(x),
+                    guard: None,
+                    body: bin(VclBinOp::Sub, VclTerm::var(x), VclTerm::u64_lit(1)),
+                }],
+                origin: None,
+            },
+            origin: None,
+        };
+        assert!(matches!(
+            admit_env(&VclEnv {
+                defs: vec![shadowed_u64],
+                ..Default::default()
+            }),
+            Err(KernelError::UnresolvedDomainCheck { op: "u64_sub", .. })
+        ));
+
+        // 4. Proof-level u64 definedness: Refl(x - 1u64) fails without guard, succeeds under `x != 0u64 ==> ...`.
+        let unguarded_pm = ProofModule {
+            module_name: "u64_proof_bad".to_string(),
+            helper_defs: vec![],
+            lemmas: vec![],
+            theorems: vec![TheoremDecl {
+                theorem_id: "sub_then_add::bad".to_string(),
+                target_def: DefId(0),
+                expected_target_digest: None,
+                params: vec![(x, "x".to_string(), VclType::U64)],
+                statement: VclProp::Eq(
+                    bin(VclBinOp::Sub, VclTerm::var(x), VclTerm::u64_lit(1)),
+                    bin(VclBinOp::Sub, VclTerm::var(x), VclTerm::u64_lit(1)),
+                ),
+                proof: ProofStep::Refl(bin(VclBinOp::Sub, VclTerm::var(x), VclTerm::u64_lit(1))),
+            }],
+        };
+        assert!(matches!(
+            check_proof(&env, &unguarded_pm, 1000),
+            Err(KernelError::ProofRejected { .. })
+        ));
+
+        let guarded_pm = ProofModule {
+            module_name: "u64_proof_ok".to_string(),
+            helper_defs: vec![],
+            lemmas: vec![],
+            theorems: vec![TheoremDecl {
+                theorem_id: "sub_then_add::ok".to_string(),
+                target_def: DefId(0),
+                expected_target_digest: None,
+                params: vec![(x, "x".to_string(), VclType::U64)],
+                statement: VclProp::Implies(
+                    Box::new(VclProp::BoolTrue(bin(
+                        VclBinOp::Ne,
+                        VclTerm::var(x),
+                        VclTerm::u64_lit(0),
+                    ))),
+                    Box::new(VclProp::Eq(
+                        bin(VclBinOp::Sub, VclTerm::var(x), VclTerm::u64_lit(1)),
+                        bin(VclBinOp::Sub, VclTerm::var(x), VclTerm::u64_lit(1)),
+                    )),
+                ),
+                proof: ProofStep::ImplIntro {
+                    hyp_name: "h_nz".to_string(),
+                    antecedent: VclProp::BoolTrue(bin(
+                        VclBinOp::Ne,
+                        VclTerm::var(x),
+                        VclTerm::u64_lit(0),
+                    )),
+                    body: Box::new(ProofStep::Refl(bin(
+                        VclBinOp::Sub,
+                        VclTerm::var(x),
+                        VclTerm::u64_lit(1),
+                    ))),
+                },
+            }],
+        };
+        check_proof(&env, &guarded_pm, 1000).expect("guarded u64 Refl must verify");
+
+        // 5. Higher-order callback with unprovable `requires` MUST be rejected fail-closed!
+        let precond_map_cb = VclDef {
+            id: DefId(0),
+            name: "inv_nonzero".to_string(),
+            version: None,
+            params: vec![(x, "x".to_string(), VclType::Int)],
+            ret_ty: VclType::Int,
+            requires: Some(bin(VclBinOp::Ne, VclTerm::var(x), VclTerm::int_lit(0))),
+            body: bin(VclBinOp::Div, VclTerm::int_lit(10), VclTerm::var(x)),
+            origin: None,
+        };
+        let list_var = VarId(10);
+        let bad_map_caller = VclDef {
+            id: DefId(1),
+            name: "map_all".to_string(),
+            version: None,
+            params: vec![(
+                list_var,
+                "xs".to_string(),
+                VclType::List(Box::new(VclType::Int)),
+            )],
+            ret_ty: VclType::List(Box::new(VclType::Int)),
+            requires: None,
+            body: VclTerm::ListMap {
+                list: Box::new(VclTerm::var(list_var)),
+                map_def: DefId(0),
+                env_args: vec![],
+                origin: None,
+            },
+            origin: None,
+        };
+        assert!(matches!(
+            admit_env(&VclEnv {
+                defs: vec![precond_map_cb, bad_map_caller],
+                ..Default::default()
+            }),
+            Err(KernelError::UnresolvedCalleePrecondition {
+                caller,
+                callee,
+                ..
+            }) if caller == "map_all" && callee == "inv_nonzero"
+        ));
+    }
 }

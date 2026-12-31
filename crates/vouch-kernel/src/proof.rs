@@ -396,6 +396,7 @@ impl<'a> ProofChecker<'a> {
         }
     }
 
+    #[inline(never)]
     fn facts_from_hyps(&self, hyps: &BTreeMap<String, VclProp>) -> PathFacts {
         let mut facts = PathFacts::default();
         // Two passes ensure hypothesis ordering (e.g. `x == y` before `x != 0`) does not
@@ -408,35 +409,99 @@ impl<'a> ProofChecker<'a> {
         facts
     }
 
-    fn check_term_defined(&self, term: &VclTerm, facts: &PathFacts) -> Result<(), KernelError> {
-        check_domain(self.theorem_name, term, facts, &self.reg).map_err(|e| self.map_err(e))
+    #[inline(never)]
+    fn check_term_defined_in_hyps(
+        &self,
+        term: &VclTerm,
+        scope: &BTreeMap<VarId, VclType>,
+        hyps: &BTreeMap<String, VclProp>,
+    ) -> Result<(), KernelError> {
+        let facts = self.facts_from_hyps(hyps);
+        self.check_term_defined(term, scope, &facts)
     }
 
-    fn check_prop_defined(&self, prop: &VclProp, facts: &PathFacts) -> Result<(), KernelError> {
+    #[inline(never)]
+    fn check_terms_defined_in_hyps(
+        &self,
+        terms: &[&VclTerm],
+        scope: &BTreeMap<VarId, VclType>,
+        hyps: &BTreeMap<String, VclProp>,
+    ) -> Result<(), KernelError> {
+        let facts = self.facts_from_hyps(hyps);
+        for t in terms {
+            self.check_term_defined(t, scope, &facts)?;
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn check_prop_defined_in_hyps(
+        &self,
+        prop: &VclProp,
+        scope: &BTreeMap<VarId, VclType>,
+        hyps: &BTreeMap<String, VclProp>,
+    ) -> Result<(), KernelError> {
+        let facts = self.facts_from_hyps(hyps);
+        self.check_prop_defined(prop, scope, &facts)
+    }
+
+    #[inline(never)]
+    fn check_pred_defined_shadowing(
+        &self,
+        predicate: &VclProp,
+        var: VarId,
+        pred_scope: &BTreeMap<VarId, VclType>,
+        hyps: &BTreeMap<String, VclProp>,
+    ) -> Result<(), KernelError> {
+        let mut pred_shadow = BTreeSet::new();
+        pred_shadow.insert(var);
+        let pred_facts = self.facts_from_hyps(hyps).without_vars(&pred_shadow);
+        self.check_prop_defined(predicate, pred_scope, &pred_facts)
+    }
+
+    #[inline(never)]
+    fn check_term_defined(
+        &self,
+        term: &VclTerm,
+        scope: &BTreeMap<VarId, VclType>,
+        facts: &PathFacts,
+    ) -> Result<(), KernelError> {
+        check_domain(self.theorem_name, term, scope, facts, &self.reg).map_err(|e| self.map_err(e))
+    }
+
+    #[inline(never)]
+    fn check_prop_defined(
+        &self,
+        prop: &VclProp,
+        scope: &BTreeMap<VarId, VclType>,
+        facts: &PathFacts,
+    ) -> Result<(), KernelError> {
         match prop {
             VclProp::Eq(a, b) => {
-                self.check_term_defined(a, facts)?;
-                self.check_term_defined(b, facts)
+                self.check_term_defined(a, scope, facts)?;
+                self.check_term_defined(b, scope, facts)
             }
-            VclProp::BoolTrue(t) => self.check_term_defined(t, facts),
-            VclProp::Not(p) => self.check_prop_defined(p, facts),
+            VclProp::BoolTrue(t) => self.check_term_defined(t, scope, facts),
+            VclProp::Not(p) => self.check_prop_defined(p, scope, facts),
             VclProp::And(a, b) => {
-                self.check_prop_defined(a, facts)?;
+                self.check_prop_defined(a, scope, facts)?;
                 let mut next_facts = facts.clone();
                 add_prop_to_facts(a, &mut next_facts);
-                self.check_prop_defined(b, &next_facts)
+                self.check_prop_defined(b, scope, &next_facts)
             }
             VclProp::Implies(a, b) => {
-                self.check_prop_defined(a, facts)?;
+                self.check_prop_defined(a, scope, facts)?;
                 let mut next_facts = facts.clone();
                 add_prop_to_facts(a, &mut next_facts);
-                self.check_prop_defined(b, &next_facts)
+                self.check_prop_defined(b, scope, &next_facts)
             }
-            VclProp::Forall { var, body, .. } => {
+            VclProp::Forall { var, ty, body } => {
                 let mut shadowed = BTreeSet::new();
                 shadowed.insert(*var);
                 let inner_facts = facts.without_vars(&shadowed);
-                self.check_prop_defined(body, &inner_facts)
+                let mut inner_scope = scope.clone();
+                inner_scope.insert(*var, ty.clone());
+                self.check_prop_defined(body, &inner_scope, &inner_facts)
             }
         }
     }
@@ -561,8 +626,7 @@ impl<'a> ProofChecker<'a> {
             ProofStep::Refl(term) => {
                 self.rules_used.insert("Refl".to_string());
                 let _ = self.tc_term(term, scope, "Refl")?;
-                let facts = self.facts_from_hyps(hyps);
-                self.check_term_defined(term, &facts)?;
+                self.check_term_defined_in_hyps(term, scope, hyps)?;
                 Ok(VclProp::Eq(term.clone(), term.clone()))
             }
 
@@ -617,9 +681,7 @@ impl<'a> ProofChecker<'a> {
                 let _ = self.tc_term(template, &template_scope, "Cong template")?;
                 let lhs_term = self.subst_term_many_checked(template, &lhs_map, scope, hyps)?;
                 let rhs_term = self.subst_term_many_checked(template, &rhs_map, scope, hyps)?;
-                let facts = self.facts_from_hyps(hyps);
-                self.check_term_defined(&lhs_term, &facts)?;
-                self.check_term_defined(&rhs_term, &facts)?;
+                self.check_terms_defined_in_hyps(&[&lhs_term, &rhs_term], scope, hyps)?;
                 Ok(VclProp::Eq(lhs_term, rhs_term))
             }
 
@@ -653,9 +715,7 @@ impl<'a> ProofChecker<'a> {
                         self.reject(format!("StepReduce type mismatch: {from_ty} vs {to_ty}"))
                     );
                 }
-                let facts = self.facts_from_hyps(hyps);
-                self.check_term_defined(from, &facts)?;
-                self.check_term_defined(to, &facts)?;
+                self.check_terms_defined_in_hyps(&[from, to], scope, hyps)?;
                 self.verify_reduce_rule(from, to, &from_ty, rule, scope, hyps)?;
                 Ok(VclProp::Eq(from.clone(), to.clone()))
             }
@@ -747,8 +807,7 @@ impl<'a> ProofChecker<'a> {
             } => {
                 self.rules_used.insert("ImplIntro".to_string());
                 self.tc_prop(antecedent, scope)?;
-                let facts = self.facts_from_hyps(hyps);
-                self.check_prop_defined(antecedent, &facts)?;
+                self.check_prop_defined_in_hyps(antecedent, scope, hyps)?;
                 let mut inner_hyps = hyps.clone();
                 inner_hyps.insert(hyp_name.clone(), antecedent.clone());
                 let consequent = self.check_step(body, scope, &inner_hyps)?;
@@ -830,8 +889,7 @@ impl<'a> ProofChecker<'a> {
                         "ForallElim witness type mismatch: expected {ty}, got {witness_ty}"
                     )));
                 }
-                let facts = self.facts_from_hyps(hyps);
-                self.check_term_defined(witness, &facts)?;
+                self.check_term_defined_in_hyps(witness, scope, hyps)?;
                 self.subst_prop_checked(&body, var, witness, scope, hyps)
             }
 
@@ -843,8 +901,7 @@ impl<'a> ProofChecker<'a> {
             } => {
                 self.rules_used.insert("Cut".to_string());
                 self.tc_prop(prop, scope)?;
-                let facts = self.facts_from_hyps(hyps);
-                self.check_prop_defined(prop, &facts)?;
+                self.check_prop_defined_in_hyps(prop, scope, hyps)?;
                 let derived = self.check_step(proof, scope, hyps)?;
                 if !props_alpha_eq(&derived, prop) {
                     return Err(self.reject(format!(
@@ -869,7 +926,6 @@ impl<'a> ProofChecker<'a> {
                         args.len()
                     )));
                 }
-                let facts = self.facts_from_hyps(hyps);
                 let mut subst = BTreeMap::new();
                 for (arg, (vid, pname, expected_ty)) in args.iter().zip(&lemma.params) {
                     let actual_ty =
@@ -879,9 +935,10 @@ impl<'a> ProofChecker<'a> {
                             "UseLemma '{name}' argument '{pname}' type mismatch: expected {expected_ty}, got {actual_ty}"
                         )));
                     }
-                    self.check_term_defined(arg, &facts)?;
                     subst.insert(*vid, arg.clone());
                 }
+                let arg_refs: Vec<&VclTerm> = args.iter().collect();
+                self.check_terms_defined_in_hyps(&arg_refs, scope, hyps)?;
                 for r in &lemma.rules_used {
                     self.rules_used.insert(r.clone());
                 }
@@ -895,8 +952,7 @@ impl<'a> ProofChecker<'a> {
             } => {
                 self.rules_used.insert("Contradiction".to_string());
                 self.tc_prop(target, scope)?;
-                let facts = self.facts_from_hyps(hyps);
-                self.check_prop_defined(target, &facts)?;
+                self.check_prop_defined_in_hyps(target, scope, hyps)?;
                 let pa = self.check_step(hyp_a, scope, hyps)?;
                 let pb = self.check_step(hyp_b, scope, hyps)?;
                 if is_contradictory_pair(&pa, &pb) {
@@ -920,8 +976,7 @@ impl<'a> ProofChecker<'a> {
                         self.reject(format!("CaseSplit condition must be Bool, got {cond_ty}"))
                     );
                 }
-                let facts = self.facts_from_hyps(hyps);
-                self.check_term_defined(cond, &facts)?;
+                self.check_term_defined_in_hyps(cond, scope, hyps)?;
 
                 let mut then_hyps = hyps.clone();
                 then_hyps.insert(
@@ -948,8 +1003,7 @@ impl<'a> ProofChecker<'a> {
             ProofStep::MatchSplit { scrutinee, arms } => {
                 self.rules_used.insert("MatchSplit".to_string());
                 let scrut_ty = self.tc_term(scrutinee, scope, "MatchSplit scrutinee")?;
-                let facts = self.facts_from_hyps(hyps);
-                self.check_term_defined(scrutinee, &facts)?;
+                self.check_term_defined_in_hyps(scrutinee, scope, hyps)?;
                 if arms.is_empty() {
                     return Err(self.reject("MatchSplit requires at least one arm"));
                 }
@@ -1049,7 +1103,6 @@ impl<'a> ProofChecker<'a> {
                     )));
                 }
 
-                let facts = self.facts_from_hyps(hyps);
                 let mut subst = BTreeMap::new();
                 for (arg, (vid, pname, expected_ty)) in args.iter().zip(&def.params) {
                     let actual_ty = self.tc_term(
@@ -1063,9 +1116,10 @@ impl<'a> ProofChecker<'a> {
                             def.name
                         )));
                     }
-                    self.check_term_defined(arg, &facts)?;
                     subst.insert(*vid, arg.clone());
                 }
+                let arg_refs: Vec<&VclTerm> = args.iter().collect();
+                self.check_terms_defined_in_hyps(&arg_refs, scope, hyps)?;
 
                 let reqs: Vec<&VclTerm> = def.requires.iter().collect();
                 if precond_proofs.len() != reqs.len() {
@@ -1134,8 +1188,7 @@ impl<'a> ProofChecker<'a> {
                 };
                 let base_prop = self.check_step(base_proof, scope, hyps)?;
                 self.tc_prop(result_prop, scope)?;
-                let facts = self.facts_from_hyps(hyps);
-                self.check_prop_defined(result_prop, &facts)?;
+                self.check_prop_defined_in_hyps(result_prop, scope, hyps)?;
 
                 if !can_rewrite_prop(
                     &base_prop,
@@ -1159,8 +1212,7 @@ impl<'a> ProofChecker<'a> {
             } => {
                 self.rules_used.insert("LinearArith".to_string());
                 self.tc_prop(goal, scope)?;
-                let facts = self.facts_from_hyps(hyps);
-                self.check_prop_defined(goal, &facts)?;
+                self.check_prop_defined_in_hyps(goal, scope, hyps)?;
                 self.verify_linear_arith(goal, weighted_hyps, scope, hyps)?;
                 Ok(goal.clone())
             }
@@ -1184,10 +1236,7 @@ impl<'a> ProofChecker<'a> {
                 let mut pred_scope = scope.clone();
                 pred_scope.insert(*var, list_ty.clone());
                 self.tc_prop(predicate, &pred_scope)?;
-                let mut pred_shadow = BTreeSet::new();
-                pred_shadow.insert(*var);
-                let pred_facts = self.facts_from_hyps(hyps).without_vars(&pred_shadow);
-                self.check_prop_defined(predicate, &pred_facts)?;
+                self.check_pred_defined_shadowing(predicate, *var, &pred_scope, hyps)?;
 
                 // Base case: P([])
                 let nil_term = VclTerm::ListLit {
@@ -1283,10 +1332,7 @@ impl<'a> ProofChecker<'a> {
                 let mut pred_scope = scope.clone();
                 pred_scope.insert(*var, map_ty.clone());
                 self.tc_prop(predicate, &pred_scope)?;
-                let mut pred_shadow = BTreeSet::new();
-                pred_shadow.insert(*var);
-                let pred_facts = self.facts_from_hyps(hyps).without_vars(&pred_shadow);
-                self.check_prop_defined(predicate, &pred_facts)?;
+                self.check_pred_defined_shadowing(predicate, *var, &pred_scope, hyps)?;
 
                 // Base case: P(Map{})
                 let empty_map = VclTerm::MapLit {
@@ -2601,7 +2647,7 @@ pub fn check_proof_against_obligations(
         };
         let empty_scope = BTreeMap::new();
         ob_checker.tc_prop(&ob.goal, &empty_scope)?;
-        ob_checker.check_prop_defined(&ob.goal, &PathFacts::default())?;
+        ob_checker.check_prop_defined(&ob.goal, &empty_scope, &PathFacts::default())?;
 
         let ob_digest = compute_obligation_digest(env, ob);
         validated_obligations.push((ob, ob_digest));
@@ -2677,7 +2723,7 @@ pub fn check_proof_against_obligations(
         }
 
         checker.tc_prop(&lemma.statement, &scope)?;
-        checker.check_prop_defined(&lemma.statement, &PathFacts::default())?;
+        checker.check_prop_defined(&lemma.statement, &scope, &PathFacts::default())?;
         let derived = checker.check_step(&lemma.proof, &scope, &BTreeMap::new())?;
         if !props_alpha_eq(&derived, &lemma.statement) {
             return Err(checker.reject(format!(
@@ -2754,7 +2800,7 @@ pub fn check_proof_against_obligations(
         }
 
         checker.tc_prop(&thm.statement, &scope)?;
-        checker.check_prop_defined(&thm.statement, &PathFacts::default())?;
+        checker.check_prop_defined(&thm.statement, &scope, &PathFacts::default())?;
         let derived = checker.check_step(&thm.proof, &scope, &BTreeMap::new())?;
         if !props_alpha_eq(&derived, &thm.statement) {
             return Err(checker.reject(format!(

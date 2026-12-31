@@ -4,8 +4,8 @@ use vouch_kernel::{
     AdmittedEnv, DefId, EnumId, LemmaDecl, MatchSplitArm, ProofModule, ProofObligation, ProofStep,
     ReduceRule, RewriteDir, StructId, TheoremDecl, VarId, VclBinOp, VclContainerOp, VclDef,
     VclEnumDecl, VclMatchArm, VclPattern, VclProp, VclStructDecl, VclTerm, VclType, VclUnaryOp,
-    VclValue, close_theorem_prop, props_alpha_eq, subst_prop, subst_prop_many, subst_term,
-    subst_term_many, terms_alpha_eq,
+    VclValue, close_theorem_prop, props_alpha_eq, terms_alpha_eq, try_subst_prop,
+    try_subst_prop_many, try_subst_term, try_subst_term_many,
 };
 use vouch_lower::LoweredEnv;
 use vouch_sir::SirModule;
@@ -23,7 +23,7 @@ pub fn compile_module_with_obligations(
     obligations: &[ProofObligation],
 ) -> Result<(String, ProofModule), VpfError> {
     let ast = parse_vpf(vpf_src)?;
-    let mut ctx = CompileCtx::new(lowered, admitted, &ast.target_name);
+    let mut ctx = CompileCtx::new(lowered, admitted, obligations, &ast.target_name);
 
     // 1. Register type aliases in declaration order
     for alias in &ast.type_aliases {
@@ -62,7 +62,7 @@ pub fn compile_module_with_obligations(
         let mut params = Vec::with_capacity(lemma.params.len());
         for (pname, pty_ast) in &lemma.params {
             let ty = ctx.resolve_type(pty_ast)?;
-            let vid = ctx.fresh_var();
+            let vid = ctx.fresh_var()?;
             if names.insert(pname.clone(), vid).is_some() {
                 return Err(VpfError::at(
                     format!("duplicate parameter '{pname}' in lemma '{}'", lemma.name),
@@ -113,7 +113,7 @@ pub fn compile_module_with_obligations(
         let mut params = Vec::with_capacity(thm.params.len());
         for (pname, pty_ast) in &thm.params {
             let ty = ctx.resolve_type(pty_ast)?;
-            let vid = ctx.fresh_var();
+            let vid = ctx.fresh_var()?;
             if names.insert(pname.clone(), vid).is_some() {
                 return Err(VpfError::at(
                     format!("duplicate parameter '{pname}' in theorem '{}'", thm.name),
@@ -142,9 +142,11 @@ pub fn compile_module_with_obligations(
 
         let (final_statement, final_proof) = if matched_obs.len() == 1
             && !props_alpha_eq(&closed_script_stmt, &matched_obs[0].goal)
-            && let Some(inst_preconds) =
-                match_unconditional_obligation_consequent(&params, &statement, &matched_obs[0].goal)
-        {
+            && let Some(inst_preconds) = match_unconditional_obligation_consequent(
+                &params,
+                &statement,
+                &matched_obs[0].goal,
+            )? {
             let mut hyps = BTreeMap::new();
             for (idx, pre) in inst_preconds.iter().enumerate() {
                 hyps.insert(format!("__vpf_ob_pre_{idx}"), pre.clone());
@@ -187,6 +189,9 @@ pub fn compile_module_with_obligations(
         });
     }
 
+    if let Some(err) = ctx.alloc_err.take() {
+        return Err(err);
+    }
     let proof_module = ProofModule {
         module_name: ast.module_name,
         helper_defs,
@@ -200,7 +205,7 @@ fn match_unconditional_obligation_consequent(
     thm_params: &[(VarId, String, VclType)],
     thm_statement: &VclProp,
     obligation_goal: &VclProp,
-) -> Option<Vec<VclProp>> {
+) -> Result<Option<Vec<VclProp>>, VpfError> {
     let mut cur = obligation_goal;
     let mut ob_binders: Vec<(VarId, VclType)> = Vec::new();
     while let VclProp::Forall { var, ty, body } = cur {
@@ -208,14 +213,14 @@ fn match_unconditional_obligation_consequent(
         cur = body;
     }
     if ob_binders.len() != thm_params.len() {
-        return None;
+        return Ok(None);
     }
     if !ob_binders
         .iter()
         .zip(thm_params)
         .all(|((_, ob_ty), (_, _, thm_ty))| ob_ty == thm_ty)
     {
-        return None;
+        return Ok(None);
     }
 
     let mut ob_preconds: Vec<&VclProp> = Vec::new();
@@ -224,7 +229,7 @@ fn match_unconditional_obligation_consequent(
         cur = cons;
     }
     if ob_preconds.is_empty() {
-        return None;
+        return Ok(None);
     }
 
     let mut subst = BTreeMap::new();
@@ -232,16 +237,19 @@ fn match_unconditional_obligation_consequent(
         subst.insert(*ob_vid, VclTerm::var(*thm_vid));
     }
 
-    let inst_consequent = subst_prop_many(cur, &subst);
+    let inst_consequent = try_subst_prop_many(cur, &subst)
+        .map_err(|e| VpfError::new(format!("obligation instantiation failed: {e}")))?;
     if !props_alpha_eq(thm_statement, &inst_consequent) {
-        return None;
+        return Ok(None);
     }
 
-    let inst_preconds = ob_preconds
-        .into_iter()
-        .map(|p| subst_prop_many(p, &subst))
-        .collect();
-    Some(inst_preconds)
+    let mut inst_preconds = Vec::with_capacity(ob_preconds.len());
+    for p in ob_preconds {
+        inst_preconds.push(try_subst_prop_many(p, &subst).map_err(|e| {
+            VpfError::new(format!("obligation precondition instantiation failed: {e}"))
+        })?);
+    }
+    Ok(Some(inst_preconds))
 }
 
 #[derive(Debug, Clone)]
@@ -271,13 +279,21 @@ struct CompileCtx {
     defs_by_id: BTreeMap<DefId, VclDef>,
     lifted_by_kind: BTreeMap<String, Vec<DefId>>,
     lemma_sigs: BTreeMap<String, LemmaSig>,
-    next_def_id: u32,
-    next_var_id: u32,
-    next_hyp_id: u32,
+    used_defs: BTreeSet<DefId>,
+    def_cursor: u32,
+    used_vars: BTreeSet<VarId>,
+    var_cursor: u32,
+    next_hyp_id: u64,
+    alloc_err: Option<VpfError>,
 }
 
 impl CompileCtx {
-    fn new(lowered: &LoweredEnv, admitted: &AdmittedEnv, target_alias: &str) -> Self {
+    fn new(
+        lowered: &LoweredEnv,
+        admitted: &AdmittedEnv,
+        obligations: &[ProofObligation],
+        target_alias: &str,
+    ) -> Self {
         let mut structs_by_name = BTreeMap::new();
         let mut structs_by_id = BTreeMap::new();
         for s in &lowered.env.structs {
@@ -302,6 +318,8 @@ impl CompileCtx {
 
         let mut defs_by_name = BTreeMap::new();
         let mut defs_by_id = BTreeMap::new();
+        let mut used_defs = BTreeSet::new();
+        let mut used_vars = BTreeSet::new();
         let mut max_def_id = 0u32;
         let mut max_var_id = 0u32;
 
@@ -316,13 +334,15 @@ impl CompileCtx {
 
         let mut lifted_by_kind: BTreeMap<String, Vec<DefId>> = BTreeMap::new();
         for (id, def) in all_defs {
+            used_defs.insert(id);
             max_def_id = max_def_id.max(id.0);
             for (vid, _, _) in &def.params {
+                used_vars.insert(*vid);
                 max_var_id = max_var_id.max(vid.0);
             }
-            max_var_id = max_var_id.max(max_var_in_term(&def.body));
+            collect_all_vars_in_term(&def.body, &mut used_vars);
             if let Some(req) = &def.requires {
-                max_var_id = max_var_id.max(max_var_in_term(req));
+                collect_all_vars_in_term(req, &mut used_vars);
             }
 
             if let Some(rest) = def.name.strip_prefix("lifted$")
@@ -334,11 +354,25 @@ impl CompileCtx {
             defs_by_id.insert(id, def);
         }
 
+        for ob in obligations {
+            collect_all_vars_in_prop(&ob.goal, &mut used_vars);
+        }
+        if let Some(last) = used_vars.iter().next_back() {
+            max_var_id = max_var_id.max(last.0);
+        }
+
         // Alias `target_alias` (e.g. `sum` -> `sum$body`) if not already bound
         if !defs_by_name.contains_key(target_alias) && defs_by_id.contains_key(&lowered.target_def)
         {
             defs_by_name.insert(target_alias.to_string(), lowered.target_def);
         }
+
+        let def_cursor = max_def_id
+            .checked_add(1)
+            .map_or(100_000, |v| v.max(100_000));
+        let var_cursor = max_var_id
+            .checked_add(1000)
+            .map_or(200_000, |v| v.max(200_000));
 
         Self {
             structs_by_name,
@@ -351,22 +385,79 @@ impl CompileCtx {
             defs_by_id,
             lifted_by_kind,
             lemma_sigs: BTreeMap::new(),
-            next_def_id: max_def_id.saturating_add(1).max(100_000),
-            next_var_id: max_var_id.saturating_add(1000).max(200_000),
+            used_defs,
+            def_cursor,
+            used_vars,
+            var_cursor,
             next_hyp_id: 0,
+            alloc_err: None,
         }
     }
 
-    fn fresh_def(&mut self) -> DefId {
-        let id = DefId(self.next_def_id);
-        self.next_def_id += 1;
-        id
+    fn fresh_def(&mut self) -> Result<DefId, VpfError> {
+        if self.used_defs.len() as u64 > u64::from(u32::MAX) {
+            return Err(VpfError::new(
+                "proof compiler exhausted fresh DefId space (0..=u32::MAX)",
+            ));
+        }
+        let start = self.def_cursor;
+        let mut cand = start;
+        loop {
+            let id = DefId(cand);
+            if self.used_defs.insert(id) {
+                self.def_cursor = cand.wrapping_add(1);
+                return Ok(id);
+            }
+            cand = cand.wrapping_add(1);
+            if cand == start {
+                return Err(VpfError::new(
+                    "proof compiler exhausted fresh DefId space (0..=u32::MAX)",
+                ));
+            }
+        }
     }
 
-    fn fresh_var(&mut self) -> VarId {
-        let id = VarId(self.next_var_id);
-        self.next_var_id += 1;
-        id
+    fn fresh_var(&mut self) -> Result<VarId, VpfError> {
+        if self.used_vars.len() as u64 > u64::from(u32::MAX) {
+            return Err(VpfError::new(
+                "proof compiler exhausted fresh VarId space (0..=u32::MAX)",
+            ));
+        }
+        let start = self.var_cursor;
+        let mut cand = start;
+        loop {
+            let id = VarId(cand);
+            if self.used_vars.insert(id) {
+                self.var_cursor = cand.wrapping_add(1);
+                return Ok(id);
+            }
+            cand = cand.wrapping_add(1);
+            if cand == start {
+                return Err(VpfError::new(
+                    "proof compiler exhausted fresh VarId space (0..=u32::MAX)",
+                ));
+            }
+        }
+    }
+
+    fn try_fresh_var_opt(&mut self) -> Option<VarId> {
+        match self.fresh_var() {
+            Ok(v) => Some(v),
+            Err(e) => {
+                if self.alloc_err.is_none() {
+                    self.alloc_err = Some(e);
+                }
+                None
+            }
+        }
+    }
+
+    fn record_subst_err(&mut self, err: vouch_kernel::KernelError) {
+        if self.alloc_err.is_none() {
+            self.alloc_err = Some(VpfError::new(format!(
+                "proof compiler substitution failed: {err}"
+            )));
+        }
     }
 
     fn fresh_hyp_name(&mut self, prefix: &str) -> String {
@@ -459,7 +550,7 @@ impl CompileCtx {
         let mut params = Vec::with_capacity(h.params.len());
         for (pname, pty_ast) in &h.params {
             let ty = self.resolve_type(pty_ast)?;
-            let vid = self.fresh_var();
+            let vid = self.fresh_var()?;
             if names.insert(pname.clone(), vid).is_some() {
                 return Err(VpfError::at(
                     format!("duplicate parameter '{pname}' in helper def '{}'", h.name),
@@ -482,7 +573,7 @@ impl CompileCtx {
                 h.pos.column,
             ));
         }
-        let id = self.fresh_def();
+        let id = self.fresh_def()?;
         Ok(VclDef {
             id,
             name: h.name.clone(),
@@ -538,7 +629,7 @@ impl CompileCtx {
                 let mut binders = Vec::with_capacity(params.len());
                 for (pname, pty_ast) in params {
                     let ty = self.resolve_type(pty_ast)?;
-                    let vid = self.fresh_var();
+                    let vid = self.fresh_var()?;
                     inner_scope.insert(vid, ty.clone());
                     inner_names.insert(pname.clone(), vid);
                     binders.push((vid, ty));
@@ -673,7 +764,7 @@ impl CompileCtx {
                         pos.column,
                     ));
                 }
-                let vid = self.fresh_var();
+                let vid = self.fresh_var()?;
                 let mut inner_scope = scope.clone();
                 let mut inner_names = names.clone();
                 inner_scope.insert(vid, ty.clone());
@@ -2347,7 +2438,7 @@ impl CompileCtx {
                         payload: None,
                     });
                 }
-                let vid = self.fresh_var();
+                let vid = self.fresh_var()?;
                 scope.insert(vid, scrut_ty.clone());
                 names.insert(name.clone(), vid);
                 Ok(VclPattern::Bind(vid))
@@ -2976,8 +3067,9 @@ impl CompileCtx {
         for name in names_list {
             match state.goal.clone() {
                 VclProp::Forall { var, ty, body } => {
-                    let fresh_vid = self.fresh_var();
-                    let new_goal = subst_prop(&body, var, &VclTerm::var(fresh_vid));
+                    let fresh_vid = self.fresh_var()?;
+                    let new_goal = try_subst_prop(&body, var, &VclTerm::var(fresh_vid))
+                        .map_err(|e| VpfError::at(e.to_string(), pos.line, pos.column))?;
                     state.scope.insert(fresh_vid, ty.clone());
                     state.names.insert(name.clone(), fresh_vid);
                     state.goal = new_goal;
@@ -3091,7 +3183,8 @@ impl CompileCtx {
                             arg.pos.column,
                         ));
                     }
-                    cur_prop = subst_prop(&body, var, &w);
+                    cur_prop = try_subst_prop(&body, var, &w)
+                        .map_err(|e| VpfError::at(e.to_string(), arg.pos.line, arg.pos.column))?;
                     cur_proof = ProofStep::ForallElim {
                         forall_proof: Box::new(cur_proof),
                         witness: w,
@@ -3245,7 +3338,8 @@ impl CompileCtx {
 
         let mut precond_proofs = Vec::new();
         if let Some(req) = &def.requires {
-            let expected_req = subst_term_many(req, &subst);
+            let expected_req = try_subst_term_many(req, &subst)
+                .map_err(|e| VpfError::at(e.to_string(), pos.line, pos.column))?;
             if let Some(hname) = precond_hyps.first() {
                 precond_proofs.push(ProofStep::Assume(hname.clone()));
             } else if let Some((hname, _)) = state.hyps.iter().find(|(_, hp)| {
@@ -3267,7 +3361,8 @@ impl CompileCtx {
             args: vargs.clone(),
             origin: None,
         };
-        let unfolded_term = subst_term_many(&def.body, &subst);
+        let unfolded_term = try_subst_term_many(&def.body, &subst)
+            .map_err(|e| VpfError::at(e.to_string(), pos.line, pos.column))?;
         let eq_prop = VclProp::Eq(call_term.clone(), unfolded_term.clone());
         let unfold_step = ProofStep::DefUnfold {
             callee: def_id,
@@ -3495,7 +3590,8 @@ impl CompileCtx {
             subst.insert(*vid, at.clone());
             vargs.push(at);
         }
-        let inst_prop = subst_prop_many(&sig.statement, &subst);
+        let inst_prop = try_subst_prop_many(&sig.statement, &subst)
+            .map_err(|e| VpfError::at(e.to_string(), pos.line, pos.column))?;
         Ok((
             ProofStep::UseLemma {
                 name: name.to_string(),
@@ -3710,8 +3806,8 @@ impl CompileCtx {
             ));
         };
 
-        let hole_v = self.fresh_var();
-        let x_v = self.fresh_var();
+        let hole_v = self.fresh_var()?;
+        let x_v = self.fresh_var()?;
 
         let (a, b, template) = match (&lhs, &rhs) {
             (VclTerm::StepReturn { value: va, .. }, VclTerm::StepReturn { value: vb, .. }) => {
@@ -3826,8 +3922,10 @@ impl CompileCtx {
             }
         };
 
-        let match_lhs = subst_term(&template, hole_v, &lhs);
-        let match_rhs = subst_term(&template, hole_v, &rhs);
+        let match_lhs = try_subst_term(&template, hole_v, &lhs)
+            .map_err(|e| VpfError::at(e.to_string(), pos.line, pos.column))?;
+        let match_rhs = try_subst_term(&template, hole_v, &rhs)
+            .map_err(|e| VpfError::at(e.to_string(), pos.line, pos.column))?;
         let p_cong = ProofStep::Cong {
             template,
             holes: vec![(hole_v, ProofStep::Assume(hyp.to_string()))],
@@ -3965,6 +4063,7 @@ impl CompileCtx {
         }
     }
 
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn compile_list_induct(
         &mut self,
@@ -3999,8 +4098,9 @@ impl CompileCtx {
                     pos.column,
                 ));
             };
-            let ind_v = self.fresh_var();
-            let pred = subst_prop(&state.goal, vid, &VclTerm::var(ind_v));
+            let ind_v = self.fresh_var()?;
+            let pred = try_subst_prop(&state.goal, vid, &VclTerm::var(ind_v))
+                .map_err(|e| VpfError::at(e.to_string(), pos.line, pos.column))?;
             (ind_v, *ety, pred, Some(VclTerm::var(vid)))
         };
 
@@ -4012,12 +4112,14 @@ impl CompileCtx {
         };
 
         let mut base_state = state.clone();
-        base_state.goal = subst_prop(&predicate, ind_var, &nil_term);
+        base_state.goal = try_subst_prop(&predicate, ind_var, &nil_term)
+            .map_err(|e| VpfError::at(e.to_string(), pos.line, pos.column))?;
         let base_proof = self.compile_tactic_block(base, &base_state, pos)?;
 
-        let head_var = self.fresh_var();
-        let tail_var = self.fresh_var();
-        let ih_prop = subst_prop(&predicate, ind_var, &VclTerm::var(tail_var));
+        let head_var = self.fresh_var()?;
+        let tail_var = self.fresh_var()?;
+        let ih_prop = try_subst_prop(&predicate, ind_var, &VclTerm::var(tail_var))
+            .map_err(|e| VpfError::at(e.to_string(), pos.line, pos.column))?;
         let cons_term = VclTerm::list_cons(VclTerm::var(head_var), VclTerm::var(tail_var));
 
         let mut step_state = state.clone();
@@ -4026,7 +4128,8 @@ impl CompileCtx {
         step_state.names.insert(head_name.to_string(), head_var);
         step_state.names.insert(tail_name.to_string(), tail_var);
         step_state.hyps.insert(ih_name.to_string(), ih_prop);
-        step_state.goal = subst_prop(&predicate, ind_var, &cons_term);
+        step_state.goal = try_subst_prop(&predicate, ind_var, &cons_term)
+            .map_err(|e| VpfError::at(e.to_string(), pos.line, pos.column))?;
         let step_proof = self.compile_tactic_block(step, &step_state, pos)?;
 
         let induct = ProofStep::ListInduct {
@@ -4049,6 +4152,7 @@ impl CompileCtx {
         })
     }
 
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn compile_map_induct(
         &mut self,
@@ -4091,8 +4195,9 @@ impl CompileCtx {
                     pos.column,
                 ));
             };
-            let ind_v = self.fresh_var();
-            let pred = subst_prop(&state.goal, vid, &VclTerm::var(ind_v));
+            let ind_v = self.fresh_var()?;
+            let pred = try_subst_prop(&state.goal, vid, &VclTerm::var(ind_v))
+                .map_err(|e| VpfError::at(e.to_string(), pos.line, pos.column))?;
             (ind_v, *kty, *vty, pred, Some(VclTerm::var(vid)))
         };
 
@@ -4105,12 +4210,13 @@ impl CompileCtx {
         };
 
         let mut base_state = state.clone();
-        base_state.goal = subst_prop(&predicate, ind_var, &empty_map);
+        base_state.goal = try_subst_prop(&predicate, ind_var, &empty_map)
+            .map_err(|e| VpfError::at(e.to_string(), pos.line, pos.column))?;
         let base_proof = self.compile_tactic_block(base, &base_state, pos)?;
 
-        let rest_var = self.fresh_var();
-        let key_var = self.fresh_var();
-        let val_var = self.fresh_var();
+        let rest_var = self.fresh_var()?;
+        let key_var = self.fresh_var()?;
+        let val_var = self.fresh_var()?;
         let fresh_prop = VclProp::Eq(
             VclTerm::Container {
                 op: VclContainerOp::MapContains {
@@ -4121,7 +4227,8 @@ impl CompileCtx {
             },
             VclTerm::bool_lit(false),
         );
-        let ih_prop = subst_prop(&predicate, ind_var, &VclTerm::var(rest_var));
+        let ih_prop = try_subst_prop(&predicate, ind_var, &VclTerm::var(rest_var))
+            .map_err(|e| VpfError::at(e.to_string(), pos.line, pos.column))?;
         let ins_term = VclTerm::Container {
             op: VclContainerOp::MapSet {
                 map: Box::new(VclTerm::var(rest_var)),
@@ -4140,7 +4247,8 @@ impl CompileCtx {
         step_state.names.insert(val_name.to_string(), val_var);
         step_state.hyps.insert(fresh_name.to_string(), fresh_prop);
         step_state.hyps.insert(ih_name.to_string(), ih_prop);
-        step_state.goal = subst_prop(&predicate, ind_var, &ins_term);
+        step_state.goal = try_subst_prop(&predicate, ind_var, &ins_term)
+            .map_err(|e| VpfError::at(e.to_string(), pos.line, pos.column))?;
         let step_proof = self.compile_tactic_block(step, &step_state, pos)?;
 
         let induct = ProofStep::MapInduct {
@@ -4429,8 +4537,8 @@ impl CompileCtx {
          -> (VclTerm, VclTerm) {
             if let Some((nc, eq_p)) =
                 this.reduce_term_pass(child, scope, hyps, allowed_fresh, pending_cuts, fresh_cache)
+                && let Some(hv) = this.try_fresh_var_opt()
             {
-                let hv = this.fresh_var();
                 holes.push((hv, eq_p));
                 (VclTerm::var(hv), nc)
             } else {
@@ -5153,9 +5261,13 @@ impl CompileCtx {
         };
 
         match term {
-            VclTerm::Let { var, val, body, .. } => {
-                mk(subst_term(body, *var, val), ReduceRule::LetBeta)
-            }
+            VclTerm::Let { var, val, body, .. } => match try_subst_term(body, *var, val) {
+                Ok(reduced) => mk(reduced, ReduceRule::LetBeta),
+                Err(e) => {
+                    self.record_subst_err(e);
+                    None
+                }
+            },
             VclTerm::If {
                 cond,
                 then_branch,
@@ -5241,8 +5353,13 @@ impl CompileCtx {
                             if arm.guard.is_some() {
                                 return None;
                             }
-                            let reduced = subst_term_many(&arm.body, &bindings);
-                            return mk(reduced, ReduceRule::MatchCtor);
+                            match try_subst_term_many(&arm.body, &bindings) {
+                                Ok(reduced) => return mk(reduced, ReduceRule::MatchCtor),
+                                Err(e) => {
+                                    self.record_subst_err(e);
+                                    return None;
+                                }
+                            }
                         }
                     }
                 }
@@ -5529,8 +5646,8 @@ impl CompileCtx {
                         ReduceRule::FoldUntilNil,
                     )
                 } else if let Some((h, t)) = as_list_cons(coll) {
-                    let r_var = self.fresh_var();
-                    let s2_var = self.fresh_var();
+                    let r_var = self.try_fresh_var_opt()?;
+                    let s2_var = self.try_fresh_var_opt()?;
                     let mut cargs = env_args.clone();
                     cargs.push((**init).clone());
                     cargs.push(h);
@@ -6783,87 +6900,123 @@ fn collect_fv_term(term: &VclTerm, bound: &BTreeSet<VarId>, out: &mut BTreeSet<V
     }
 }
 
-fn max_var_in_term(term: &VclTerm) -> u32 {
+fn collect_all_vars_in_prop(prop: &VclProp, out: &mut BTreeSet<VarId>) {
+    match prop {
+        VclProp::Eq(a, b) => {
+            collect_all_vars_in_term(a, out);
+            collect_all_vars_in_term(b, out);
+        }
+        VclProp::BoolTrue(t) => collect_all_vars_in_term(t, out),
+        VclProp::Not(p) => collect_all_vars_in_prop(p, out),
+        VclProp::And(a, b) | VclProp::Implies(a, b) => {
+            collect_all_vars_in_prop(a, out);
+            collect_all_vars_in_prop(b, out);
+        }
+        VclProp::Forall { var, body, .. } => {
+            out.insert(*var);
+            collect_all_vars_in_prop(body, out);
+        }
+    }
+}
+
+fn collect_all_vars_in_term(term: &VclTerm, out: &mut BTreeSet<VarId>) {
     match term {
-        VclTerm::Lit { .. } | VclTerm::NoneLit { .. } => 0,
-        VclTerm::Var { id, .. } => id.0,
+        VclTerm::Lit { .. } | VclTerm::NoneLit { .. } => {}
+        VclTerm::Var { id, .. } => {
+            out.insert(*id);
+        }
         VclTerm::Let { var, val, body, .. } => {
-            var.0.max(max_var_in_term(val)).max(max_var_in_term(body))
+            out.insert(*var);
+            collect_all_vars_in_term(val, out);
+            collect_all_vars_in_term(body, out);
         }
         VclTerm::Unary { expr, .. }
         | VclTerm::TupleProj { tuple: expr, .. }
         | VclTerm::SomeLit { value: expr, .. }
         | VclTerm::FieldProj { base: expr, .. }
         | VclTerm::StepContinue { state: expr, .. }
-        | VclTerm::StepReturn { value: expr, .. } => max_var_in_term(expr),
+        | VclTerm::StepReturn { value: expr, .. } => collect_all_vars_in_term(expr, out),
         VclTerm::Binary { lhs, rhs, .. }
         | VclTerm::ListCons {
             head: lhs,
             tail: rhs,
             ..
-        } => max_var_in_term(lhs).max(max_var_in_term(rhs)),
+        } => {
+            collect_all_vars_in_term(lhs, out);
+            collect_all_vars_in_term(rhs, out);
+        }
         VclTerm::If {
             cond,
             then_branch,
             else_branch,
             ..
-        } => max_var_in_term(cond)
-            .max(max_var_in_term(then_branch))
-            .max(max_var_in_term(else_branch)),
+        } => {
+            collect_all_vars_in_term(cond, out);
+            collect_all_vars_in_term(then_branch, out);
+            collect_all_vars_in_term(else_branch, out);
+        }
         VclTerm::Call { args, .. }
         | VclTerm::TupleLit { items: args, .. }
         | VclTerm::ListLit { items: args, .. }
         | VclTerm::StructLit { fields: args, .. } => {
-            args.iter().map(max_var_in_term).max().unwrap_or(0)
+            for a in args {
+                collect_all_vars_in_term(a, out);
+            }
         }
-        VclTerm::MapLit { entries, .. } => entries
-            .iter()
-            .map(|(k, v)| max_var_in_term(k).max(max_var_in_term(v)))
-            .max()
-            .unwrap_or(0),
-        VclTerm::EnumLit { payload, .. } => payload.as_deref().map(max_var_in_term).unwrap_or(0),
+        VclTerm::MapLit { entries, .. } => {
+            for (k, v) in entries {
+                collect_all_vars_in_term(k, out);
+                collect_all_vars_in_term(v, out);
+            }
+        }
+        VclTerm::EnumLit { payload, .. } => {
+            if let Some(p) = payload {
+                collect_all_vars_in_term(p, out);
+            }
+        }
         VclTerm::Match {
             scrutinee, arms, ..
         } => {
-            let mut m = max_var_in_term(scrutinee);
+            collect_all_vars_in_term(scrutinee, out);
             for arm in arms {
-                let mut pvs = BTreeSet::new();
-                collect_pattern_vars(&arm.pattern, &mut pvs);
-                for v in pvs {
-                    m = m.max(v.0);
-                }
+                collect_pattern_vars(&arm.pattern, out);
                 if let Some(g) = &arm.guard {
-                    m = m.max(max_var_in_term(g));
+                    collect_all_vars_in_term(g, out);
                 }
-                m = m.max(max_var_in_term(&arm.body));
+                collect_all_vars_in_term(&arm.body, out);
             }
-            m
         }
         VclTerm::Container { op, .. } => match op {
             VclContainerOp::ListConcat { lhs, rhs } => {
-                max_var_in_term(lhs).max(max_var_in_term(rhs))
+                collect_all_vars_in_term(lhs, out);
+                collect_all_vars_in_term(rhs, out);
             }
             VclContainerOp::ListLen { list } | VclContainerOp::ListSumInt { list } => {
-                max_var_in_term(list)
+                collect_all_vars_in_term(list, out);
             }
             VclContainerOp::ListGet { list, index } => {
-                max_var_in_term(list).max(max_var_in_term(index))
+                collect_all_vars_in_term(list, out);
+                collect_all_vars_in_term(index, out);
             }
             VclContainerOp::ListContains { list, elem }
             | VclContainerOp::ListPush { list, elem } => {
-                max_var_in_term(list).max(max_var_in_term(elem))
+                collect_all_vars_in_term(list, out);
+                collect_all_vars_in_term(elem, out);
             }
             VclContainerOp::MapLen { map }
             | VclContainerOp::MapKeys { map }
-            | VclContainerOp::MapValues { map } => max_var_in_term(map),
+            | VclContainerOp::MapValues { map } => collect_all_vars_in_term(map, out),
             VclContainerOp::MapContains { map, key }
             | VclContainerOp::MapGet { map, key }
             | VclContainerOp::MapRemove { map, key } => {
-                max_var_in_term(map).max(max_var_in_term(key))
+                collect_all_vars_in_term(map, out);
+                collect_all_vars_in_term(key, out);
             }
-            VclContainerOp::MapSet { map, key, val } => max_var_in_term(map)
-                .max(max_var_in_term(key))
-                .max(max_var_in_term(val)),
+            VclContainerOp::MapSet { map, key, val } => {
+                collect_all_vars_in_term(map, out);
+                collect_all_vars_in_term(key, out);
+                collect_all_vars_in_term(val, out);
+            }
         },
         VclTerm::FoldUntil {
             coll,
@@ -6876,14 +7029,24 @@ fn max_var_in_term(term: &VclTerm) -> u32 {
             init,
             env_args,
             ..
-        } => max_var_in_term(coll)
-            .max(max_var_in_term(init))
-            .max(env_args.iter().map(max_var_in_term).max().unwrap_or(0)),
+        } => {
+            collect_all_vars_in_term(coll, out);
+            collect_all_vars_in_term(init, out);
+            for a in env_args {
+                collect_all_vars_in_term(a, out);
+            }
+        }
         VclTerm::ListMap { list, env_args, .. } | VclTerm::ListFilter { list, env_args, .. } => {
-            max_var_in_term(list).max(env_args.iter().map(max_var_in_term).max().unwrap_or(0))
+            collect_all_vars_in_term(list, out);
+            for a in env_args {
+                collect_all_vars_in_term(a, out);
+            }
         }
         VclTerm::MapMapValues { map, env_args, .. } => {
-            max_var_in_term(map).max(env_args.iter().map(max_var_in_term).max().unwrap_or(0))
+            collect_all_vars_in_term(map, out);
+            for a in env_args {
+                collect_all_vars_in_term(a, out);
+            }
         }
     }
 }

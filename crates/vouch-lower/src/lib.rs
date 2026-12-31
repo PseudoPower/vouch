@@ -221,13 +221,24 @@ pub fn lower_function_env_with_fault(
         })
         .collect();
 
+    let mut used_defs: BTreeSet<DefId> = module.functions.iter().map(|f| DefId(f.id.0)).collect();
+    let mut used_vars: BTreeSet<VarId> = module
+        .functions
+        .iter()
+        .flat_map(|f| f.params.iter().map(|p| VarId(p.id.0)))
+        .collect();
     let mut ctx = LowerBuilder {
         module,
         sm,
         fault,
         contract_call_subst: None,
-        next_def_id: max_fn_id + 1000,
-        next_var_id: max_param_local.max(100_000) + 1,
+        used_defs: std::mem::take(&mut used_defs),
+        next_def_id: max_fn_id.checked_add(1000).unwrap_or(1000),
+        used_vars: std::mem::take(&mut used_vars),
+        next_var_id: max_param_local
+            .max(100_000)
+            .checked_add(1)
+            .unwrap_or(100_001),
         next_synth_local_id: 0x8000_0000,
         lifted_defs: Vec::new(),
     };
@@ -343,13 +354,24 @@ pub fn lower_function_env_with_obligations(
         })
         .collect();
 
+    let used_defs: BTreeSet<DefId> = module.functions.iter().map(|f| DefId(f.id.0)).collect();
+    let used_vars: BTreeSet<VarId> = module
+        .functions
+        .iter()
+        .flat_map(|f| f.params.iter().map(|p| VarId(p.id.0)))
+        .collect();
     let mut ctx = LowerBuilder {
         module,
         sm,
         fault: LowerFault::None,
         contract_call_subst: None,
-        next_def_id: max_fn_id + 1000,
-        next_var_id: max_param_local.max(100_000) + 1,
+        used_defs,
+        next_def_id: max_fn_id.checked_add(1000).unwrap_or(1000),
+        used_vars,
+        next_var_id: max_param_local
+            .max(100_000)
+            .checked_add(1)
+            .unwrap_or(100_001),
         next_synth_local_id: 0x8000_0000,
         lifted_defs: Vec::new(),
     };
@@ -630,12 +652,15 @@ fn lower_decision_goal_inner(
     via_dec_eval_def: Option<DefId>,
 ) -> Result<VclGoal, LowerError> {
     let max_def = env.defs.iter().map(|d| d.id.0).max().unwrap_or(1000);
+    let used_defs: BTreeSet<DefId> = env.defs.iter().map(|d| d.id).collect();
     let mut ctx = LowerBuilder {
         module,
         sm,
         fault: LowerFault::None,
         contract_call_subst: None,
-        next_def_id: max_def + 100,
+        used_defs,
+        next_def_id: max_def.checked_add(100).unwrap_or(1000),
+        used_vars: BTreeSet::new(),
         next_var_id: 500_000,
         next_synth_local_id: 0x8000_0000,
         lifted_defs: Vec::new(),
@@ -818,7 +843,9 @@ struct LowerBuilder<'a> {
     sm: &'a SourceMap,
     fault: LowerFault,
     contract_call_subst: Option<(vouch_sir::SirContractId, DefId)>,
+    used_defs: BTreeSet<DefId>,
     next_def_id: u32,
+    used_vars: BTreeSet<VarId>,
     next_var_id: u32,
     next_synth_local_id: u32,
     lifted_defs: Vec<VclDef>,
@@ -826,20 +853,36 @@ struct LowerBuilder<'a> {
 
 impl<'a> LowerBuilder<'a> {
     fn alloc_def(&mut self) -> DefId {
-        let id = DefId(self.next_def_id);
-        self.next_def_id += 1;
-        id
+        let start = self.next_def_id;
+        let mut cand = start;
+        loop {
+            let id = DefId(cand);
+            if self.used_defs.insert(id) {
+                self.next_def_id = cand.wrapping_add(1);
+                return id;
+            }
+            cand = cand.wrapping_add(1);
+            assert!(cand != start, "VCL lowerer exhausted DefId space");
+        }
     }
 
     fn alloc_var(&mut self) -> VarId {
-        let id = VarId(self.next_var_id);
-        self.next_var_id += 1;
-        id
+        let start = self.next_var_id;
+        let mut cand = start;
+        loop {
+            let id = VarId(cand);
+            if self.used_vars.insert(id) {
+                self.next_var_id = cand.wrapping_add(1);
+                return id;
+            }
+            cand = cand.wrapping_add(1);
+            assert!(cand != start, "VCL lowerer exhausted VarId space");
+        }
     }
 
     fn alloc_synth_local(&mut self) -> LocalId {
         let id = LocalId(self.next_synth_local_id);
-        self.next_synth_local_id += 1;
+        self.next_synth_local_id = self.next_synth_local_id.wrapping_add(1);
         id
     }
 

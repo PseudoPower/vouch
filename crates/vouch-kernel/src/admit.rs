@@ -570,6 +570,12 @@ pub(crate) struct PathFacts {
     pub(crate) known_true: BTreeSet<CanonTerm>,
     pub(crate) known_false: BTreeSet<CanonTerm>,
     pub(crate) alias_env: BTreeMap<VarId, CanonTerm>,
+    /// Sound mathematical lower bounds `t >= lo` for `u64`-typed canonical terms `t`.
+    pub(crate) u64_lower: BTreeMap<CanonTerm, u64>,
+    /// Sound mathematical upper bounds `t <= hi` for `u64`-typed canonical terms `t`.
+    pub(crate) u64_upper: BTreeMap<CanonTerm, u64>,
+    /// Sound relational facts `a >= b` over ordered canonical terms.
+    pub(crate) ge_pairs: BTreeSet<(CanonTerm, CanonTerm)>,
 }
 
 impl PathFacts {
@@ -602,7 +608,156 @@ impl PathFacts {
                 .filter(|(k, v)| !shadowed.contains(k) && !v.mentions_any(shadowed))
                 .map(|(k, v)| (*k, v.clone()))
                 .collect(),
+            u64_lower: self
+                .u64_lower
+                .iter()
+                .filter(|(k, _)| !k.mentions_any(shadowed))
+                .map(|(k, v)| (k.clone(), *v))
+                .collect(),
+            u64_upper: self
+                .u64_upper
+                .iter()
+                .filter(|(k, _)| !k.mentions_any(shadowed))
+                .map(|(k, v)| (k.clone(), *v))
+                .collect(),
+            ge_pairs: self
+                .ge_pairs
+                .iter()
+                .filter(|(a, b)| !a.mentions_any(shadowed) && !b.mentions_any(shadowed))
+                .cloned()
+                .collect(),
         }
+    }
+
+    fn tighten_u64_lower(&mut self, term: CanonTerm, lo: u64) {
+        if !matches!(term, CanonTerm::Lit(_)) {
+            self.u64_lower
+                .entry(term)
+                .and_modify(|cur| *cur = (*cur).max(lo))
+                .or_insert(lo);
+        }
+    }
+
+    fn tighten_u64_upper(&mut self, term: CanonTerm, hi: u64) {
+        if !matches!(term, CanonTerm::Lit(_)) {
+            self.u64_upper
+                .entry(term)
+                .and_modify(|cur| *cur = (*cur).min(hi))
+                .or_insert(hi);
+        }
+    }
+
+    fn has_u64_bound(&self, term: &CanonTerm) -> bool {
+        matches!(term, CanonTerm::Lit(VclValue::U64(_)))
+            || self.u64_lower.contains_key(term)
+            || self.u64_upper.contains_key(term)
+    }
+
+    /// Derive a sound mathematical `[lo, hi]` interval for a `u64`-typed canonical term.
+    pub(crate) fn u64_bounds(&self, canon: &CanonTerm) -> (u64, u64) {
+        let (mut lo, mut hi) = match canon {
+            CanonTerm::Lit(VclValue::U64(k)) => (*k, *k),
+            CanonTerm::Binary(op, a, b) => {
+                let (a_lo, a_hi) = self.u64_bounds(a);
+                let (b_lo, b_hi) = self.u64_bounds(b);
+                match op {
+                    VclBinOp::Add => (
+                        a_lo.saturating_add(b_lo),
+                        (u128::from(a_hi) + u128::from(b_hi)).min(u128::from(u64::MAX)) as u64,
+                    ),
+                    VclBinOp::Sub => (a_lo.saturating_sub(b_hi), a_hi.saturating_sub(b_lo)),
+                    VclBinOp::Mul => (
+                        a_lo.saturating_mul(b_lo),
+                        (u128::from(a_hi) * u128::from(b_hi)).min(u128::from(u64::MAX)) as u64,
+                    ),
+                    VclBinOp::Div => {
+                        let d_lo = a_lo.checked_div(b_hi).unwrap_or(0);
+                        let d_hi = a_hi.checked_div(b_lo).unwrap_or(a_hi);
+                        (d_lo, d_hi)
+                    }
+                    VclBinOp::Mod => {
+                        let m_hi = b_hi.checked_sub(1).map_or(0, |b1| a_hi.min(b1));
+                        (0, m_hi)
+                    }
+                    _ => (0, u64::MAX),
+                }
+            }
+            _ => (0, u64::MAX),
+        };
+        if let Some(&fact_lo) = self.u64_lower.get(canon) {
+            lo = lo.max(fact_lo);
+        }
+        if let Some(&fact_hi) = self.u64_upper.get(canon) {
+            hi = hi.min(fact_hi);
+        }
+        (lo, hi)
+    }
+
+    /// Fail-closed domain obligation for `u64` addition: must prove `lhs + rhs <= u64::MAX`.
+    pub(crate) fn is_u64_add_safe(&self, lhs: &VclTerm, rhs: &VclTerm) -> bool {
+        let l_canon = CanonTerm::from_term(lhs, &self.alias_env);
+        let r_canon = CanonTerm::from_term(rhs, &self.alias_env);
+        let (_, lhs_hi) = l_canon
+            .as_ref()
+            .map_or((0, u64::MAX), |c| self.u64_bounds(c));
+        let (_, rhs_hi) = r_canon
+            .as_ref()
+            .map_or((0, u64::MAX), |c| self.u64_bounds(c));
+        if u128::from(lhs_hi) + u128::from(rhs_hi) <= u128::from(u64::MAX) {
+            return true;
+        }
+        if let (Some(cl), Some(cr)) = (&l_canon, &r_canon) {
+            let max_minus_r = CanonTerm::Binary(
+                VclBinOp::Sub,
+                Box::new(CanonTerm::Lit(VclValue::U64(u64::MAX))),
+                Box::new(cr.clone()),
+            );
+            let max_minus_l = CanonTerm::Binary(
+                VclBinOp::Sub,
+                Box::new(CanonTerm::Lit(VclValue::U64(u64::MAX))),
+                Box::new(cl.clone()),
+            );
+            if self.ge_pairs.contains(&(max_minus_r, cl.clone()))
+                || self.ge_pairs.contains(&(max_minus_l, cr.clone()))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Fail-closed domain obligation for `u64` subtraction: must prove `lhs >= rhs`.
+    pub(crate) fn is_u64_sub_safe(&self, lhs: &VclTerm, rhs: &VclTerm) -> bool {
+        let l_canon = CanonTerm::from_term(lhs, &self.alias_env);
+        let r_canon = CanonTerm::from_term(rhs, &self.alias_env);
+        let (lhs_lo, _) = l_canon
+            .as_ref()
+            .map_or((0, u64::MAX), |c| self.u64_bounds(c));
+        let (_, rhs_hi) = r_canon
+            .as_ref()
+            .map_or((0, u64::MAX), |c| self.u64_bounds(c));
+        if lhs_lo >= rhs_hi {
+            return true;
+        }
+        if let (Some(cl), Some(cr)) = (&l_canon, &r_canon)
+            && (cl == cr || self.ge_pairs.contains(&(cl.clone(), cr.clone())))
+        {
+            return true;
+        }
+        false
+    }
+
+    /// Fail-closed domain obligation for `u64` multiplication: must prove `lhs * rhs <= u64::MAX`.
+    pub(crate) fn is_u64_mul_safe(&self, lhs: &VclTerm, rhs: &VclTerm) -> bool {
+        let l_canon = CanonTerm::from_term(lhs, &self.alias_env);
+        let r_canon = CanonTerm::from_term(rhs, &self.alias_env);
+        let (_, lhs_hi) = l_canon
+            .as_ref()
+            .map_or((0, u64::MAX), |c| self.u64_bounds(c));
+        let (_, rhs_hi) = r_canon
+            .as_ref()
+            .map_or((0, u64::MAX), |c| self.u64_bounds(c));
+        u128::from(lhs_hi) * u128::from(rhs_hi) <= u128::from(u64::MAX)
     }
 
     pub(crate) fn is_nonzero_canon(&self, canon: &CanonTerm) -> bool {
@@ -610,7 +765,9 @@ impl PathFacts {
             CanonTerm::Lit(VclValue::Int(n)) => !n.is_zero(),
             CanonTerm::Lit(VclValue::U64(u)) => *u != 0,
             CanonTerm::Lit(_) => false,
-            other => self.nonzero.contains(other),
+            other => {
+                self.nonzero.contains(other) || self.u64_lower.get(other).is_some_and(|&lo| lo >= 1)
+            }
         }
     }
 
@@ -679,36 +836,130 @@ fn extract_canon_facts(canon: &CanonTerm, when_true: bool, facts: &mut PathFacts
         CanonTerm::Unary(VclUnaryOp::Not, inner) => {
             extract_canon_facts(inner, !when_true, facts);
         }
-        CanonTerm::Binary(op, cl, cr) => match (op, when_true) {
-            (VclBinOp::Ne, true) | (VclBinOp::Eq, false) => {
-                if is_zero_num_term(cr) {
-                    insert_nonzero(facts, (**cl).clone());
-                } else if is_zero_num_term(cl) {
-                    insert_nonzero(facts, (**cr).clone());
+        CanonTerm::Binary(op, cl, cr) => {
+            let eff_op = if when_true {
+                Some(*op)
+            } else {
+                match op {
+                    VclBinOp::Eq => Some(VclBinOp::Ne),
+                    VclBinOp::Ne => Some(VclBinOp::Eq),
+                    VclBinOp::Lt => Some(VclBinOp::Ge),
+                    VclBinOp::Le => Some(VclBinOp::Gt),
+                    VclBinOp::Gt => Some(VclBinOp::Le),
+                    VclBinOp::Ge => Some(VclBinOp::Lt),
+                    _ => None,
                 }
+            };
+            match eff_op {
+                Some(VclBinOp::Ne) => {
+                    if is_zero_num_term(cr) {
+                        insert_nonzero(facts, (**cl).clone());
+                    } else if is_zero_num_term(cl) {
+                        insert_nonzero(facts, (**cr).clone());
+                    }
+                    if let CanonTerm::Lit(VclValue::U64(0)) = cr.as_ref() {
+                        facts.tighten_u64_lower((**cl).clone(), 1);
+                    }
+                    if let CanonTerm::Lit(VclValue::U64(0)) = cl.as_ref() {
+                        facts.tighten_u64_lower((**cr).clone(), 1);
+                    }
+                    if let CanonTerm::Lit(VclValue::U64(u64::MAX)) = cr.as_ref() {
+                        facts.tighten_u64_upper((**cl).clone(), u64::MAX - 1);
+                    }
+                    if let CanonTerm::Lit(VclValue::U64(u64::MAX)) = cl.as_ref() {
+                        facts.tighten_u64_upper((**cr).clone(), u64::MAX - 1);
+                    }
+                }
+                Some(VclBinOp::Eq) => {
+                    facts.ge_pairs.insert(((**cl).clone(), (**cr).clone()));
+                    facts.ge_pairs.insert(((**cr).clone(), (**cl).clone()));
+                    if facts.is_nonzero_canon(cr) {
+                        insert_nonzero(facts, (**cl).clone());
+                    }
+                    if facts.is_nonzero_canon(cl) {
+                        insert_nonzero(facts, (**cr).clone());
+                    }
+                    if let CanonTerm::Lit(VclValue::U64(k)) = cr.as_ref() {
+                        facts.tighten_u64_lower((**cl).clone(), *k);
+                        facts.tighten_u64_upper((**cl).clone(), *k);
+                    }
+                    if let CanonTerm::Lit(VclValue::U64(k)) = cl.as_ref() {
+                        facts.tighten_u64_lower((**cr).clone(), *k);
+                        facts.tighten_u64_upper((**cr).clone(), *k);
+                    }
+                    if let (CanonTerm::Var(v), CanonTerm::Lit(_)) = (cl.as_ref(), cr.as_ref()) {
+                        facts.alias_env.entry(*v).or_insert_with(|| (**cr).clone());
+                    } else if let (CanonTerm::Lit(_), CanonTerm::Var(v)) =
+                        (cl.as_ref(), cr.as_ref())
+                    {
+                        facts.alias_env.entry(*v).or_insert_with(|| (**cl).clone());
+                    }
+                }
+                Some(VclBinOp::Ge) => {
+                    facts.ge_pairs.insert(((**cl).clone(), (**cr).clone()));
+                    if let CanonTerm::Lit(VclValue::U64(k)) = cr.as_ref() {
+                        facts.tighten_u64_lower((**cl).clone(), *k);
+                        if *k >= 1 {
+                            insert_nonzero(facts, (**cl).clone());
+                        }
+                    }
+                    if let CanonTerm::Lit(VclValue::U64(k)) = cl.as_ref() {
+                        facts.tighten_u64_upper((**cr).clone(), *k);
+                    }
+                }
+                Some(VclBinOp::Gt) => {
+                    facts.ge_pairs.insert(((**cl).clone(), (**cr).clone()));
+                    if is_zero_num_term(cr) {
+                        insert_nonzero(facts, (**cl).clone());
+                    } else if is_zero_num_term(cl) {
+                        insert_nonzero(facts, (**cr).clone());
+                    }
+                    if let CanonTerm::Lit(VclValue::U64(k)) = cr.as_ref()
+                        && let Some(lo) = k.checked_add(1)
+                    {
+                        facts.tighten_u64_lower((**cl).clone(), lo);
+                        insert_nonzero(facts, (**cl).clone());
+                    }
+                    if let CanonTerm::Lit(VclValue::U64(k)) = cl.as_ref()
+                        && let Some(hi) = k.checked_sub(1)
+                    {
+                        facts.tighten_u64_upper((**cr).clone(), hi);
+                    }
+                }
+                Some(VclBinOp::Le) => {
+                    facts.ge_pairs.insert(((**cr).clone(), (**cl).clone()));
+                    if let CanonTerm::Lit(VclValue::U64(k)) = cr.as_ref() {
+                        facts.tighten_u64_upper((**cl).clone(), *k);
+                    }
+                    if let CanonTerm::Lit(VclValue::U64(k)) = cl.as_ref() {
+                        facts.tighten_u64_lower((**cr).clone(), *k);
+                        if *k >= 1 {
+                            insert_nonzero(facts, (**cr).clone());
+                        }
+                    }
+                }
+                Some(VclBinOp::Lt) => {
+                    facts.ge_pairs.insert(((**cr).clone(), (**cl).clone()));
+                    if is_zero_num_term(cr) {
+                        insert_nonzero(facts, (**cl).clone());
+                    } else if is_zero_num_term(cl) {
+                        insert_nonzero(facts, (**cr).clone());
+                    }
+                    if let CanonTerm::Lit(VclValue::U64(k)) = cr.as_ref()
+                        && let Some(hi) = k.checked_sub(1)
+                    {
+                        facts.tighten_u64_upper((**cl).clone(), hi);
+                    }
+                    if let CanonTerm::Lit(VclValue::U64(k)) = cl.as_ref()
+                        && let Some(lo) = k.checked_add(1)
+                    {
+                        facts.tighten_u64_lower((**cr).clone(), lo);
+                        insert_nonzero(facts, (**cr).clone());
+                    }
+                }
+                _ => {}
             }
-            (VclBinOp::Lt | VclBinOp::Gt, true) => {
-                if is_zero_num_term(cr) {
-                    insert_nonzero(facts, (**cl).clone());
-                } else if is_zero_num_term(cl) {
-                    insert_nonzero(facts, (**cr).clone());
-                }
-            }
-            (VclBinOp::Eq, true) | (VclBinOp::Ne, false) => {
-                if facts.is_nonzero_canon(cr) {
-                    insert_nonzero(facts, (**cl).clone());
-                }
-                if facts.is_nonzero_canon(cl) {
-                    insert_nonzero(facts, (**cr).clone());
-                }
-                if let (CanonTerm::Var(v), CanonTerm::Lit(_)) = (cl.as_ref(), cr.as_ref()) {
-                    facts.alias_env.entry(*v).or_insert_with(|| (**cr).clone());
-                } else if let (CanonTerm::Lit(_), CanonTerm::Var(v)) = (cl.as_ref(), cr.as_ref()) {
-                    facts.alias_env.entry(*v).or_insert_with(|| (**cl).clone());
-                }
-            }
-            _ => {}
-        },
+        }
         CanonTerm::If(inner_c, then_b, else_b) => {
             if when_true && **else_b == CanonTerm::Lit(VclValue::Bool(false)) {
                 extract_canon_facts(inner_c, true, facts);
@@ -914,7 +1165,7 @@ pub fn admit_env(env: &VclEnv) -> Result<AdmittedEnv, KernelError> {
                     origin: req.origin().cloned(),
                 });
             }
-            check_domain(&def.name, req, &base_facts, &reg)?;
+            check_domain(&def.name, req, &scope, &base_facts, &reg)?;
             base_facts = base_facts.with_true_cond(req);
         }
 
@@ -927,7 +1178,7 @@ pub fn admit_env(env: &VclEnv) -> Result<AdmittedEnv, KernelError> {
                 origin: def.body.origin().cloned(),
             });
         }
-        check_domain(&def.name, &def.body, &base_facts, &reg)?;
+        check_domain(&def.name, &def.body, &scope, &base_facts, &reg)?;
 
         let digest = compute_def_digest(def, &admitted, &reg);
         admitted.insert(
@@ -2313,81 +2564,153 @@ fn is_match_exhaustive(scrut_ty: &VclType, arms: &[VclMatchArm], reg: &TypeRegis
     }
 }
 
+/// Unified, fail-closed Definedness Judgment (`Γ ⊢ t : T ∧ t↓`).
+/// Every VCL term, unary/binary operator, and higher-order call MUST explicitly prove
+/// its runtime domain obligations (matching `eval.rs`); any unhandled operator or
+/// unprovable obligation is rejected by default.
+#[inline(never)]
 pub(crate) fn check_domain(
     def_name: &str,
     term: &VclTerm,
+    scope: &BTreeMap<VarId, VclType>,
     facts: &PathFacts,
     reg: &TypeRegistry<'_>,
 ) -> Result<(), KernelError> {
     match term {
         VclTerm::Lit { .. } | VclTerm::Var { .. } | VclTerm::NoneLit { .. } => Ok(()),
-        VclTerm::Let { var, val, body, .. } => {
-            check_domain(def_name, val, facts, reg)?;
-            let val_canon = CanonTerm::from_term(val, &facts.alias_env);
-            let mut shadowed = BTreeSet::new();
-            shadowed.insert(*var);
-            let mut inner_facts = facts.without_vars(&shadowed);
-            if let Some(vc) = val_canon
-                && !vc.mentions_any(&shadowed)
-            {
-                inner_facts.alias_env.insert(*var, vc);
+        VclTerm::Let {
+            var, ty, val, body, ..
+        } => check_domain_let(def_name, *var, ty, val, body, scope, facts, reg),
+        VclTerm::Unary { op, expr, origin } => {
+            check_domain(def_name, expr, scope, facts, reg)?;
+            let expr_ty = typecheck_term(expr, scope, reg, def_name)?;
+            match (op, &expr_ty) {
+                (VclUnaryOp::Neg, VclType::Int) | (VclUnaryOp::Not, VclType::Bool) => Ok(()),
+                _ => Err(KernelError::UnresolvedDomainCheck {
+                    def: def_name.to_string(),
+                    op: "unsupported_unary",
+                    origin: origin.clone(),
+                }),
             }
-            check_domain(def_name, body, &inner_facts, reg)
         }
-        VclTerm::Unary { expr, .. }
-        | VclTerm::TupleProj { tuple: expr, .. }
+        VclTerm::TupleProj { tuple: expr, .. }
         | VclTerm::SomeLit { value: expr, .. }
         | VclTerm::FieldProj { base: expr, .. }
         | VclTerm::StepContinue { state: expr, .. }
-        | VclTerm::StepReturn { value: expr, .. } => check_domain(def_name, expr, facts, reg),
+        | VclTerm::StepReturn { value: expr, .. } => {
+            check_domain(def_name, expr, scope, facts, reg)
+        }
         VclTerm::Binary {
             op,
             lhs,
             rhs,
             origin,
         } => {
-            check_domain(def_name, lhs, facts, reg)?;
-            check_domain(def_name, rhs, facts, reg)?;
-            match op {
-                VclBinOp::Div if !facts.is_nonzero(rhs) => {
-                    Err(KernelError::UnresolvedDomainCheck {
-                        def: def_name.to_string(),
-                        op: "div",
-                        origin: rhs.origin().cloned().or_else(|| origin.clone()),
-                    })
-                }
-                VclBinOp::Mod if !facts.is_nonzero(rhs) => {
-                    Err(KernelError::UnresolvedDomainCheck {
-                        def: def_name.to_string(),
-                        op: "mod",
-                        origin: rhs.origin().cloned().or_else(|| origin.clone()),
-                    })
-                }
-                VclBinOp::Add | VclBinOp::Sub | VclBinOp::Mul => {
-                    if let (
-                        Some(CanonTerm::Lit(VclValue::U64(a))),
-                        Some(CanonTerm::Lit(VclValue::U64(b))),
-                    ) = (
-                        CanonTerm::from_term(lhs, &facts.alias_env),
-                        CanonTerm::from_term(rhs, &facts.alias_env),
-                    ) {
-                        let overflow_op = match op {
-                            VclBinOp::Add if a.checked_add(b).is_none() => Some("u64_add"),
-                            VclBinOp::Sub if a.checked_sub(b).is_none() => Some("u64_sub"),
-                            VclBinOp::Mul if a.checked_mul(b).is_none() => Some("u64_mul"),
-                            _ => None,
-                        };
-                        if let Some(op_name) = overflow_op {
-                            return Err(KernelError::UnresolvedDomainCheck {
-                                def: def_name.to_string(),
-                                op: op_name,
-                                origin: origin.clone(),
-                            });
-                        }
-                    }
+            check_domain(def_name, lhs, scope, facts, reg)?;
+            check_domain(def_name, rhs, scope, facts, reg)?;
+            let lty = typecheck_term(lhs, scope, reg, def_name)?;
+            let rty = typecheck_term(rhs, scope, reg, def_name)?;
+            match (op, &lty, &rty) {
+                // Mathematical `BigInt`: +, -, * are total; /, % require rhs != 0.
+                (VclBinOp::Add | VclBinOp::Sub | VclBinOp::Mul, VclType::Int, VclType::Int) => {
                     Ok(())
                 }
-                _ => Ok(()),
+                (VclBinOp::Div, VclType::Int, VclType::Int) => {
+                    if facts.is_nonzero(rhs) {
+                        Ok(())
+                    } else {
+                        Err(KernelError::UnresolvedDomainCheck {
+                            def: def_name.to_string(),
+                            op: "div",
+                            origin: rhs.origin().cloned().or_else(|| origin.clone()),
+                        })
+                    }
+                }
+                (VclBinOp::Mod, VclType::Int, VclType::Int) => {
+                    if facts.is_nonzero(rhs) {
+                        Ok(())
+                    } else {
+                        Err(KernelError::UnresolvedDomainCheck {
+                            def: def_name.to_string(),
+                            op: "mod",
+                            origin: rhs.origin().cloned().or_else(|| origin.clone()),
+                        })
+                    }
+                }
+                // Machine `u64`: fail-closed checked arithmetic matching `eval.rs`!
+                (VclBinOp::Add, VclType::U64, VclType::U64) => {
+                    if facts.is_u64_add_safe(lhs, rhs) {
+                        Ok(())
+                    } else {
+                        Err(KernelError::UnresolvedDomainCheck {
+                            def: def_name.to_string(),
+                            op: "u64_add",
+                            origin: origin.clone(),
+                        })
+                    }
+                }
+                (VclBinOp::Sub, VclType::U64, VclType::U64) => {
+                    if facts.is_u64_sub_safe(lhs, rhs) {
+                        Ok(())
+                    } else {
+                        Err(KernelError::UnresolvedDomainCheck {
+                            def: def_name.to_string(),
+                            op: "u64_sub",
+                            origin: origin.clone(),
+                        })
+                    }
+                }
+                (VclBinOp::Mul, VclType::U64, VclType::U64) => {
+                    if facts.is_u64_mul_safe(lhs, rhs) {
+                        Ok(())
+                    } else {
+                        Err(KernelError::UnresolvedDomainCheck {
+                            def: def_name.to_string(),
+                            op: "u64_mul",
+                            origin: origin.clone(),
+                        })
+                    }
+                }
+                (VclBinOp::Div, VclType::U64, VclType::U64) => {
+                    if facts.is_nonzero(rhs) {
+                        Ok(())
+                    } else {
+                        Err(KernelError::UnresolvedDomainCheck {
+                            def: def_name.to_string(),
+                            op: "u64_div",
+                            origin: rhs.origin().cloned().or_else(|| origin.clone()),
+                        })
+                    }
+                }
+                (VclBinOp::Mod, VclType::U64, VclType::U64) => {
+                    if facts.is_nonzero(rhs) {
+                        Ok(())
+                    } else {
+                        Err(KernelError::UnresolvedDomainCheck {
+                            def: def_name.to_string(),
+                            op: "u64_rem",
+                            origin: rhs.origin().cloned().or_else(|| origin.clone()),
+                        })
+                    }
+                }
+                // Total structural equality and numeric ordering.
+                (VclBinOp::Eq | VclBinOp::Ne, a, b) if a == b => Ok(()),
+                (
+                    VclBinOp::Lt | VclBinOp::Le | VclBinOp::Gt | VclBinOp::Ge,
+                    VclType::Int,
+                    VclType::Int,
+                )
+                | (
+                    VclBinOp::Lt | VclBinOp::Le | VclBinOp::Gt | VclBinOp::Ge,
+                    VclType::U64,
+                    VclType::U64,
+                ) => Ok(()),
+                // Fail-closed default for any unhandled operator/type pair.
+                _ => Err(KernelError::UnresolvedDomainCheck {
+                    def: def_name.to_string(),
+                    op: "unsupported_binop",
+                    origin: origin.clone(),
+                }),
             }
         }
         VclTerm::If {
@@ -2395,28 +2718,14 @@ pub(crate) fn check_domain(
             then_branch,
             else_branch,
             ..
-        } => {
-            check_domain(def_name, cond, facts, reg)?;
-            if facts.is_provably_true(cond) {
-                let then_facts = facts.with_true_cond(cond);
-                check_domain(def_name, then_branch, &then_facts, reg)
-            } else if facts.is_provably_false(cond) {
-                let else_facts = facts.with_false_cond(cond);
-                check_domain(def_name, else_branch, &else_facts, reg)
-            } else {
-                let then_facts = facts.with_true_cond(cond);
-                let else_facts = facts.with_false_cond(cond);
-                check_domain(def_name, then_branch, &then_facts, reg)?;
-                check_domain(def_name, else_branch, &else_facts, reg)
-            }
-        }
+        } => check_domain_if(def_name, cond, then_branch, else_branch, scope, facts, reg),
         VclTerm::Call {
             callee,
             args,
             origin,
         } => {
             for a in args {
-                check_domain(def_name, a, facts, reg)?;
+                check_domain(def_name, a, scope, facts, reg)?;
             }
             let target = reg
                 .defs
@@ -2437,116 +2746,247 @@ pub(crate) fn check_domain(
         | VclTerm::ListLit { items, .. }
         | VclTerm::StructLit { fields: items, .. } => {
             for i in items {
-                check_domain(def_name, i, facts, reg)?;
+                check_domain(def_name, i, scope, facts, reg)?;
             }
             Ok(())
         }
         VclTerm::ListCons { head, tail, .. } => {
-            check_domain(def_name, head, facts, reg)?;
-            check_domain(def_name, tail, facts, reg)
+            check_domain(def_name, head, scope, facts, reg)?;
+            check_domain(def_name, tail, scope, facts, reg)
         }
         VclTerm::MapLit { entries, .. } => {
             for (k, v) in entries {
-                check_domain(def_name, k, facts, reg)?;
-                check_domain(def_name, v, facts, reg)?;
+                check_domain(def_name, k, scope, facts, reg)?;
+                check_domain(def_name, v, scope, facts, reg)?;
             }
             Ok(())
         }
         VclTerm::EnumLit { payload, .. } => {
             if let Some(p) = payload {
-                check_domain(def_name, p, facts, reg)?;
+                check_domain(def_name, p, scope, facts, reg)?;
             }
             Ok(())
         }
         VclTerm::Match {
-            scrutinee, arms, ..
-        } => {
-            check_domain(def_name, scrutinee, facts, reg)?;
-            for arm in arms {
-                let mut bound = BTreeSet::new();
-                collect_pattern_vars(&arm.pattern, &mut bound);
-                let mut arm_facts = facts.without_vars(&bound);
-                let mut arm_reachable = true;
-                if let Some(g) = &arm.guard {
-                    check_domain(def_name, g, &arm_facts, reg)?;
-                    if arm_facts.is_provably_false(g) {
-                        arm_reachable = false;
-                    } else {
-                        arm_facts = arm_facts.with_true_cond(g);
-                    }
-                }
-                if arm_reachable {
-                    check_domain(def_name, &arm.body, &arm_facts, reg)?;
-                }
-            }
-            Ok(())
-        }
+            scrutinee,
+            arms,
+            origin,
+        } => check_domain_match(def_name, scrutinee, arms, origin, scope, facts, reg),
         VclTerm::Container { op, .. } => match op {
             VclContainerOp::ListConcat { lhs, rhs } => {
-                check_domain(def_name, lhs, facts, reg)?;
-                check_domain(def_name, rhs, facts, reg)
+                check_domain(def_name, lhs, scope, facts, reg)?;
+                check_domain(def_name, rhs, scope, facts, reg)
             }
             VclContainerOp::ListLen { list } | VclContainerOp::ListSumInt { list } => {
-                check_domain(def_name, list, facts, reg)
+                check_domain(def_name, list, scope, facts, reg)
             }
             VclContainerOp::ListGet { list, index } => {
-                check_domain(def_name, list, facts, reg)?;
-                check_domain(def_name, index, facts, reg)
+                check_domain(def_name, list, scope, facts, reg)?;
+                check_domain(def_name, index, scope, facts, reg)
             }
             VclContainerOp::ListContains { list, elem }
             | VclContainerOp::ListPush { list, elem } => {
-                check_domain(def_name, list, facts, reg)?;
-                check_domain(def_name, elem, facts, reg)
+                check_domain(def_name, list, scope, facts, reg)?;
+                check_domain(def_name, elem, scope, facts, reg)
             }
             VclContainerOp::MapLen { map }
             | VclContainerOp::MapKeys { map }
-            | VclContainerOp::MapValues { map } => check_domain(def_name, map, facts, reg),
+            | VclContainerOp::MapValues { map } => check_domain(def_name, map, scope, facts, reg),
             VclContainerOp::MapContains { map, key }
             | VclContainerOp::MapGet { map, key }
             | VclContainerOp::MapRemove { map, key } => {
-                check_domain(def_name, map, facts, reg)?;
-                check_domain(def_name, key, facts, reg)
+                check_domain(def_name, map, scope, facts, reg)?;
+                check_domain(def_name, key, scope, facts, reg)
             }
             VclContainerOp::MapSet { map, key, val } => {
-                check_domain(def_name, map, facts, reg)?;
-                check_domain(def_name, key, facts, reg)?;
-                check_domain(def_name, val, facts, reg)
+                check_domain(def_name, map, scope, facts, reg)?;
+                check_domain(def_name, key, scope, facts, reg)?;
+                check_domain(def_name, val, scope, facts, reg)
             }
         },
         VclTerm::FoldUntil {
             coll,
             init,
+            step_def,
             env_args,
-            ..
+            origin,
         }
         | VclTerm::ListFold {
             coll,
             init,
+            step_def,
             env_args,
-            ..
+            origin,
         } => {
-            check_domain(def_name, coll, facts, reg)?;
-            check_domain(def_name, init, facts, reg)?;
+            check_domain(def_name, coll, scope, facts, reg)?;
+            check_domain(def_name, init, scope, facts, reg)?;
             for a in env_args {
-                check_domain(def_name, a, facts, reg)?;
+                check_domain(def_name, a, scope, facts, reg)?;
             }
-            Ok(())
+            check_higher_order_callee_req(def_name, *step_def, env_args, facts, reg, origin)
         }
-        VclTerm::ListMap { list, env_args, .. } | VclTerm::ListFilter { list, env_args, .. } => {
-            check_domain(def_name, list, facts, reg)?;
-            for a in env_args {
-                check_domain(def_name, a, facts, reg)?;
-            }
-            Ok(())
+        VclTerm::ListMap {
+            list,
+            map_def: callee_def,
+            env_args,
+            origin,
         }
-        VclTerm::MapMapValues { map, env_args, .. } => {
-            check_domain(def_name, map, facts, reg)?;
+        | VclTerm::ListFilter {
+            list,
+            pred_def: callee_def,
+            env_args,
+            origin,
+        } => {
+            check_domain(def_name, list, scope, facts, reg)?;
             for a in env_args {
-                check_domain(def_name, a, facts, reg)?;
+                check_domain(def_name, a, scope, facts, reg)?;
             }
-            Ok(())
+            check_higher_order_callee_req(def_name, *callee_def, env_args, facts, reg, origin)
+        }
+        VclTerm::MapMapValues {
+            map,
+            map_def,
+            env_args,
+            origin,
+        } => {
+            check_domain(def_name, map, scope, facts, reg)?;
+            for a in env_args {
+                check_domain(def_name, a, scope, facts, reg)?;
+            }
+            check_higher_order_callee_req(def_name, *map_def, env_args, facts, reg, origin)
         }
     }
+}
+
+/// Fail-closed check for higher-order callbacks (`FoldUntil`, `ListFold`, `ListMap`,
+/// `ListFilter`, `MapMapValues`): `env_args` are mapped from caller context, while
+/// dynamic iteration parameters (state/key/element) remain opaque (`None`).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn check_domain_let(
+    def_name: &str,
+    var: VarId,
+    ty: &VclType,
+    val: &VclTerm,
+    body: &VclTerm,
+    scope: &BTreeMap<VarId, VclType>,
+    facts: &PathFacts,
+    reg: &TypeRegistry<'_>,
+) -> Result<(), KernelError> {
+    check_domain(def_name, val, scope, facts, reg)?;
+    let val_canon = CanonTerm::from_term(val, &facts.alias_env);
+    let mut shadowed = BTreeSet::new();
+    shadowed.insert(var);
+    let mut inner_facts = facts.without_vars(&shadowed);
+    if let Some(vc) = val_canon
+        && !vc.mentions_any(&shadowed)
+    {
+        inner_facts.alias_env.insert(var, vc);
+    }
+    let mut inner_scope = scope.clone();
+    inner_scope.insert(var, ty.clone());
+    check_domain(def_name, body, &inner_scope, &inner_facts, reg)
+}
+
+#[inline(never)]
+fn check_domain_if(
+    def_name: &str,
+    cond: &VclTerm,
+    then_branch: &VclTerm,
+    else_branch: &VclTerm,
+    scope: &BTreeMap<VarId, VclType>,
+    facts: &PathFacts,
+    reg: &TypeRegistry<'_>,
+) -> Result<(), KernelError> {
+    check_domain(def_name, cond, scope, facts, reg)?;
+    if facts.is_provably_true(cond) {
+        let then_facts = facts.with_true_cond(cond);
+        check_domain(def_name, then_branch, scope, &then_facts, reg)
+    } else if facts.is_provably_false(cond) {
+        let else_facts = facts.with_false_cond(cond);
+        check_domain(def_name, else_branch, scope, &else_facts, reg)
+    } else {
+        let then_facts = facts.with_true_cond(cond);
+        check_domain(def_name, then_branch, scope, &then_facts, reg)?;
+        drop(then_facts);
+        let else_facts = facts.with_false_cond(cond);
+        check_domain(def_name, else_branch, scope, &else_facts, reg)
+    }
+}
+
+#[inline(never)]
+fn check_domain_match(
+    def_name: &str,
+    scrutinee: &VclTerm,
+    arms: &[VclMatchArm],
+    origin: &Option<SourceOrigin>,
+    scope: &BTreeMap<VarId, VclType>,
+    facts: &PathFacts,
+    reg: &TypeRegistry<'_>,
+) -> Result<(), KernelError> {
+    check_domain(def_name, scrutinee, scope, facts, reg)?;
+    let scrut_ty = typecheck_term(scrutinee, scope, reg, def_name)?;
+    for arm in arms {
+        let mut arm_bindings = BTreeMap::new();
+        check_pattern(
+            &arm.pattern,
+            &scrut_ty,
+            reg,
+            def_name,
+            &mut arm_bindings,
+            origin,
+        )?;
+        let bound: BTreeSet<VarId> = arm_bindings.keys().copied().collect();
+        let mut arm_scope = scope.clone();
+        arm_scope.extend(arm_bindings);
+        let mut arm_facts = facts.without_vars(&bound);
+        let mut arm_reachable = true;
+        if let Some(g) = &arm.guard {
+            check_domain(def_name, g, &arm_scope, &arm_facts, reg)?;
+            if arm_facts.is_provably_false(g) {
+                arm_reachable = false;
+            } else {
+                arm_facts = arm_facts.with_true_cond(g);
+            }
+        }
+        if arm_reachable {
+            check_domain(def_name, &arm.body, &arm_scope, &arm_facts, reg)?;
+        }
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn check_higher_order_callee_req(
+    caller_name: &str,
+    callee: DefId,
+    env_args: &[VclTerm],
+    caller_facts: &PathFacts,
+    reg: &TypeRegistry<'_>,
+    origin: &Option<SourceOrigin>,
+) -> Result<(), KernelError> {
+    let target = reg
+        .defs
+        .get(&callee)
+        .ok_or(KernelError::UnknownDefinition { id: callee })?;
+    let Some(req) = &target.requires else {
+        return Ok(());
+    };
+    let mut sub_alias = BTreeMap::new();
+    for (idx, (vid, _, _)) in target.params.iter().enumerate() {
+        let mapped = env_args
+            .get(idx)
+            .and_then(|arg| CanonTerm::from_term(arg, &caller_facts.alias_env));
+        sub_alias.insert(*vid, mapped);
+    }
+    if !is_provably_bool(req, true, &CanonEnv::Callee(&sub_alias), caller_facts) {
+        return Err(KernelError::UnresolvedCalleePrecondition {
+            caller: caller_name.to_string(),
+            callee: target.name.clone(),
+            origin: origin.clone(),
+        });
+    }
+    Ok(())
 }
 
 fn can_discharge_callee_req(
@@ -2639,6 +3079,44 @@ fn is_provably_bool(cond: &VclTerm, expected: bool, env: &CanonEnv<'_>, facts: &
                         || facts.known_true.contains(&eq_rl)
                         || facts.known_false.contains(&ne_lr)
                         || facts.known_false.contains(&ne_rl)
+                }
+                (VclBinOp::Ge, true) | (VclBinOp::Lt, false) => {
+                    if cl == cr || facts.ge_pairs.contains(&(cl.clone(), cr.clone())) {
+                        return true;
+                    }
+                    if facts.has_u64_bound(&cl) || facts.has_u64_bound(&cr) {
+                        let (l_lo, _) = facts.u64_bounds(&cl);
+                        let (_, r_hi) = facts.u64_bounds(&cr);
+                        return l_lo >= r_hi;
+                    }
+                    false
+                }
+                (VclBinOp::Gt, true) | (VclBinOp::Le, false) => {
+                    if facts.has_u64_bound(&cl) || facts.has_u64_bound(&cr) {
+                        let (l_lo, _) = facts.u64_bounds(&cl);
+                        let (_, r_hi) = facts.u64_bounds(&cr);
+                        return l_lo > r_hi;
+                    }
+                    false
+                }
+                (VclBinOp::Le, true) | (VclBinOp::Gt, false) => {
+                    if cl == cr || facts.ge_pairs.contains(&(cr.clone(), cl.clone())) {
+                        return true;
+                    }
+                    if facts.has_u64_bound(&cl) || facts.has_u64_bound(&cr) {
+                        let (_, l_hi) = facts.u64_bounds(&cl);
+                        let (r_lo, _) = facts.u64_bounds(&cr);
+                        return l_hi <= r_lo;
+                    }
+                    false
+                }
+                (VclBinOp::Lt, true) | (VclBinOp::Ge, false) => {
+                    if facts.has_u64_bound(&cl) || facts.has_u64_bound(&cr) {
+                        let (_, l_hi) = facts.u64_bounds(&cl);
+                        let (r_lo, _) = facts.u64_bounds(&cr);
+                        return l_hi < r_lo;
+                    }
+                    false
                 }
                 _ => false,
             }
