@@ -6,7 +6,11 @@ Vouch 面向需要明确行为保证的业务核心。人类审查允许的结�
 
 **Design v5 · S0/K0 + S1/K1 + K1.2 (`vcl-k1-v2`)** · 当前仓库已包含完整的设计评审文档与可运行的 11-crate Rust 工作区（`vouch-front`、`vouch-sir`、`vouch-smt`、`vouch-explore`、`vouch-lower`、`vouch-kernel`、`vouch-proof`、`vouch-vir`、`vouch-codegen-rust`、`vouch-rt`、`vouch-cli`）。
 
-> **K1.2 可靠性与边界说明**　[K1.1 评审基线 `0737fc2`](docs/k1.1-kernel-review.md) 指出的 9 项小核与 Law 绑定问题（[T26–T34](crates/vouch-cli/tests/kernel_soundness_review.rs)）以及 K1.2.1 复审指出的 `u64` 溢出定义域缺口与证明编译器 ID 分配溢出（[k1_2_1_definedness_review.rs](crates/vouch-cli/tests/k1_2_1_definedness_review.rs)）均已按 [K1.2 实施计划](docs/k1.2-implementation-plan.md) 在 `vcl-k1-v2` 中修复并全部转绿。小核对所有运算采用**默认拒绝（fail-closed）的统一有定义性判断**：`Int` 除/模、`u64` 加/减/乘/除/模与高阶回调前置条件均须显式消解后方可准入或入证。需要明确：通过已知反例回归仍**不构成**小核整体可靠性的形式化证明；把 VCL 结论解释为源码 Contract/Law 仍依赖 `vouch-front`、`vouch-sir`、`vouch-lower` 与 `vouch-kernel`（`vcl-k1-v2`）的语义翻译正确性。首批源码自动义务支持确定性、同签名、单点、无 `via`/`inout` 的 Law（已覆盖 `settle_model::conservation`）；跨输入、`@nondet`、`via`、`inout` 与 `ensures` 仍保留待证并在 `audit` 中显式列明原因。
+> **K1.2.1 可靠性复审**　[基线 `95dee61`](docs/k1.2.1-lowering-review.md) 中，值块里的无值条件语句可能被丢弃，初始化式中单个分支的 `return` 也可能失去提前退出语义。两种情况下，`falsify` 找到反例后，`prove` 与 `audit --no-cache` 仍可能将同一条 Law 记为已证明。建议暂停用受影响程序的证书验收源码 Law。修复与验收见 [K1.2.2 实施计划](docs/k1.2.2-implementation-plan.md)。
+>
+> [T26–T34](crates/vouch-cli/tests/kernel_soundness_review.rs) 和 [K1.2.1 定义域回归](crates/vouch-cli/tests/k1_2_1_definedness_review.rs) 已通过。[T35–T39](crates/vouch-cli/tests/k121_review.rs) 中有四项已知失败暂时忽略。运行 `cargo test --locked -p vouch-cli --test k121_review -- --include-ignored` 可复现全部五项。
+
+**验证范围**　把 VCL 结论解释为源码 Contract/Law 仍依赖 `vouch-front`、`vouch-sir`、`vouch-lower` 与 `vouch-kernel`（`vcl-k1-v2`）的正确性。首批源码自动义务支持确定性、同签名、单点、无 `via`/`inout` 的 Law，已覆盖 `settle_model::conservation`。跨输入、`@nondet`、`via`、`inout` 与 `ensures` 仍保留待证并在 `audit` 中显式列明原因。
 
 ### 从 `vcl-k1-v1` 迁移证书
 
@@ -54,6 +58,8 @@ spec sum(xs: List<Int>) -> Int {
 
 ## 文档
 
+- [K1.2.1 可靠性复审](docs/k1.2.1-lowering-review.md) — 两条源码反例、回调前提、闭包绑定与 [T35–T39 回归测试](crates/vouch-cli/tests/k121_review.rs)
+- [K1.2.2 实施计划](docs/k1.2.2-implementation-plan.md) — 严格求值、提前返回、回调前提消解和稳定的闭包引用
 - [K1.1 证明小核可靠性评审](docs/k1.1-kernel-review.md) — 两条错误推导、守恒 Law 变异与 [T26–T34 回归测试](crates/vouch-cli/tests/kernel_soundness_review.rs)
 - [K1.2 实施计划](docs/k1.2-implementation-plan.md) — 值与变量检查、定义域一致性、独立生成证明义务和证书迁移
 - [MVP 架构设计 v5 · Contract-first](docs/mvp-architecture.md) — 对外语义、观察完整性与证据边界
