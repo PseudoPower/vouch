@@ -4,9 +4,20 @@
 
 Vouch 面向需要明确行为保证的业务核心。人类审查允许的结果和关键场景，AI 可以生成候选模型、生产实现和证明。工具按性质说明检查了什么、依赖哪些假设、还缺哪些证据。
 
-**Design v5 · S0/K0 + S1/K1** · 当前仓库已包含完整的设计评审文档与可运行的 11-crate Rust 工作区（`vouch-front`、`vouch-sir`、`vouch-smt`、`vouch-explore`、`vouch-lower`、`vouch-kernel`、`vouch-proof`、`vouch-vir`、`vouch-codegen-rust`、`vouch-rt`、`vouch-cli`）。
+**Design v5 · S0/K0 + S1/K1 + K1.2 (`vcl-k1-v2`)** · 当前仓库已包含完整的设计评审文档与可运行的 11-crate Rust 工作区（`vouch-front`、`vouch-sir`、`vouch-smt`、`vouch-explore`、`vouch-lower`、`vouch-kernel`、`vouch-proof`、`vouch-vir`、`vouch-codegen-rust`、`vouch-rt`、`vouch-cli`）。
 
-> **K1.1 可靠性提示**　当前小核可接受错误证明，审计也可能把同名定理记为已证 Law。K1.2 修复完成前，请勿用 `UniversalProved` 单独验收业务规则。详见[评审与复现方法](docs/k1.1-kernel-review.md)。
+> **K1.2 可靠性与边界说明**　[K1.1 评审基线 `0737fc2`](docs/k1.1-kernel-review.md) 指出的 9 项小核与 Law 绑定问题（[T26–T34](crates/vouch-cli/tests/kernel_soundness_review.rs)）已按 [K1.2 实施计划](docs/k1.2-implementation-plan.md) 在 `vcl-k1-v2` 中修复并全部转绿。需要明确：通过已知反例回归仍**不构成**小核整体可靠性的形式化证明；把 VCL 结论解释为源码 Contract/Law 仍依赖 `vouch-front`、`vouch-sir`、`vouch-lower` 与 `vouch-kernel`（`vcl-k1-v2`）的语义翻译正确性。首批源码自动义务支持确定性、同签名、单点、无 `via`/`inout` 的 Law（已覆盖 `settle_model::conservation`）；跨输入、`@nondet`、`via`、`inout` 与 `ensures` 仍保留待证并在 `audit` 中显式列明原因。
+
+### 从 `vcl-k1-v1` 迁移证书
+
+`vcl-k1-v1` 旧证书缺少义务绑定字段，不能静默升级，在 `audit --no-cache --cert` 中会被明确拒绝（退出码 `4`）。请按以下命令重新签发并无缓存重验 `vcl-k1-v2` 证书：
+
+```sh
+cargo run --locked -p vouch-cli -- prove examples/settlement/v1.vch \
+  --proof examples/settlement/proofs/conservation.vpf --cert-out target/k12.vcert
+cargo run --locked -p vouch-cli -- audit --no-cache examples/settlement/v1.vch \
+  --proof examples/settlement/proofs/conservation.vpf --cert target/k12.vcert
+```
 
 ## 快速运行
 
@@ -56,4 +67,4 @@ spec sum(xs: List<Int>) -> Int {
 - [第二轮评审 · 接上 Spec-First 与可信小核的断点](docs/design-r2-review.md) — 抽象契约、逻辑准入与证据分层
 - [第一轮评审 · 让 Spec 成为第一等开发产物](docs/mvp-architecture-review.md) — 清结算场景、规约探索与语义差异
 
-当前已完成完整的 **S0/K0 + S1/K1** 里程碑（含 `inout`、`implements ... via`、`AdapterOk` 自动账本保持、`VIR → 安全 Rust` 三路对拍、有序反例缩减与语料库、内置纯 Rust CDCL 有限行为表求解、契约级精化 `diff`、以及零特设公理的 `vcl-k1-v1` `.vpf` 全称证明小核与 `settle_model::conservation` 证书）。运行时 Witness 隔离（CoW/Delta Overlay）、原子提交/回退包装壳与 Alethe 外部证明重建留待 S2/K2。
+当前已完成完整的 **S0/K0 + S1/K1 + K1.2 (`vcl-k1-v2`)** 里程碑（含 `inout`、`implements ... via`、`AdapterOk` 自动账本保持、`VIR → 安全 Rust` 三路对拍、有序反例缩减与语料库、内置纯 Rust CDCL 有限行为表求解、契约级精化 `diff`、以及零特设公理且绑定独立源码 `ProofObligation` 的 `vcl-k1-v2` `.vpf` 全称证明小核与 `settle_model::conservation` 证书）。运行时 Witness 隔离（CoW/Delta Overlay）、原子提交/回退包装壳、跨输入/`via`/`inout` 通用义务与 Alethe 外部证明重建留待 S2/K2。

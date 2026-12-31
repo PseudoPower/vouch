@@ -4,7 +4,7 @@ use std::fmt;
 use num_bigint::BigInt;
 use serde::{Deserialize, Serialize};
 
-pub const VCL_VERSION: &str = "vcl-k1-v1";
+pub const VCL_VERSION: &str = "vcl-k1-v2";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct VarId(pub u32);

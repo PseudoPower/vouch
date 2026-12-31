@@ -17,12 +17,13 @@ use vouch_explore::{
 use vouch_front::ast::ValType;
 use vouch_front::span::{DiagCode, Diagnostic, SourceLocation, SourceMap};
 use vouch_kernel::{
-    AdmittedEnv, DefId, EnumId, KernelError, StructId, VclCertificate, VclValue, admit_env,
-    check_eval_eq, format_def,
+    AdmittedEnv, DefId, EnumId, KernelError, ObligationId, PropertyKind, StructId, VclCertificate,
+    VclValue, admit_env, check_eval_eq, check_proof_against_obligations, compute_obligation_digest,
+    format_def, format_prop,
 };
 use vouch_lower::{
-    lower_decision_goal, lower_function_env, lower_val_type, make_closed_value_goal,
-    make_closed_via_goal,
+    lower_decision_goal, lower_function_env, lower_function_env_with_obligations, lower_val_type,
+    make_closed_value_goal, make_closed_via_goal,
 };
 use vouch_sir::{SirFunction, SirModule, compile};
 use vouch_smt::{SolverBackend, SolverBudget};
@@ -253,7 +254,7 @@ pub enum Command {
         files: Vec<PathBuf>,
     },
 
-    /// Check a `.vpf` proof script in `vouch-kernel` (`vcl-k1-v1`) and optionally emit a `.vcert` certificate.
+    /// Check a `.vpf` proof script in `vouch-kernel` (`vcl-k1-v2`) and optionally emit a `.vcert` certificate.
     Prove {
         #[arg(required = true)]
         files: Vec<PathBuf>,
@@ -2708,10 +2709,18 @@ fn exec_audit(
         Err(diags) => return render_diagnostics(format, Some(&sm), &diags),
     };
 
-    // If `--proof` is provided, perform fresh kernel proof re-verification (never trusting cached certs!).
+    // If `--proof` is provided, independently generate source obligations FIRST,
+    // pre-validate `--cert` (if present) against current obligations & vcl-k1-v2,
+    // then recompile and re-verify every proof step from scratch in `vouch-kernel`.
     let mut universal_certs: Vec<vouch_kernel::UniversalCertificate> = Vec::new();
     let mut proof_target_name: Option<String> = None;
     let mut verified_cert_file: Option<String> = None;
+    let mut proof_lowered_cache: Option<(
+        vouch_sir::SirFnId,
+        vouch_lower::LoweredTargetWithObligations,
+        AdmittedEnv,
+    )> = None;
+
     if let Some(pp) = proof_path {
         let vpf_src = match fs::read_to_string(pp) {
             Ok(s) => s,
@@ -2724,24 +2733,129 @@ fn exec_audit(
                 return render_diagnostics(format, Some(&sm), &[d]);
             }
         };
-        let (compiled, lowered_p, admitted_p, fresh_certs) =
-            match vouch_proof::prove_vpf(&vpf_src, &module, &sm, fuel) {
-                Ok(res) => res,
-                Err(vouch_proof::ProveError::Kernel(KernelError::GoalBindingMismatch {
-                    reason,
-                })) => return render_divergence(format, &reason),
+        let p_target_name = match vouch_proof::parse_vpf_target(&vpf_src) {
+            Ok(t) => t,
+            Err(e) => {
+                let d = Diagnostic::new(DiagCode::E0301KernelAdmission, e.to_string(), None);
+                return render_diagnostics(format, Some(&sm), &[d]);
+            }
+        };
+        let Some(p_target_fn_id) = vouch_proof::resolve_target_fn(&module, &p_target_name) else {
+            let d = Diagnostic::new(
+                DiagCode::E0301KernelAdmission,
+                format!("proof target function '{p_target_name}' not found in module"),
+                None,
+            );
+            return render_diagnostics(format, Some(&sm), &[d]);
+        };
+        let lowered_with_ob =
+            match lower_function_env_with_obligations(&module, &sm, p_target_fn_id) {
+                Ok(l) => l,
                 Err(e) => {
-                    let d = Diagnostic::new(DiagCode::E0301KernelAdmission, e.to_string(), None);
+                    let d = Diagnostic::new(
+                        DiagCode::E0301KernelAdmission,
+                        format!("lowering failed: {e}"),
+                        Some(e.span()),
+                    );
                     return render_diagnostics(format, Some(&sm), &[d]);
                 }
             };
-        proof_target_name = Some(compiled.target_name.clone());
+        let admitted_p = match admit_env(&lowered_with_ob.lowered.env) {
+            Ok(a) => a,
+            Err(ke) => {
+                let d = Diagnostic::new(
+                    DiagCode::E0301KernelAdmission,
+                    format!("kernel admission failed: {ke}"),
+                    None,
+                );
+                return render_diagnostics(format, Some(&sm), &[d]);
+            }
+        };
 
-        if let Some(cp) = cert_path {
+        // Pre-validate `--cert` against `vcl-k1-v2` and freshly generated source obligations
+        // BEFORE re-verifying the proof, so stale/legacy certificates immediately exit 4.
+        let loaded_certs_opt = if let Some(cp) = cert_path {
             let loaded_certs = match vouch_proof::read_universal_certs(cp) {
                 Ok(c) => c,
                 Err(e) => return render_divergence(format, &e),
             };
+            for loaded_c in &loaded_certs {
+                if let Err(bind_err) = vouch_proof::verify_universal_cert_binding(
+                    loaded_c,
+                    &admitted_p,
+                    &lowered_with_ob.obligations,
+                    lowered_with_ob.lowered.target_def,
+                    None,
+                ) {
+                    return render_divergence(format, &bind_err);
+                }
+            }
+            Some((cp, loaded_certs))
+        } else {
+            None
+        };
+
+        // Recompile and independently replay the proof in `vouch-kernel` (never trusting cached certs).
+        let compiled = match vouch_proof::compile_vpf_with_obligations(
+            &vpf_src,
+            &module,
+            &lowered_with_ob.lowered,
+            &admitted_p,
+            &lowered_with_ob.obligations,
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                let d = Diagnostic::new(DiagCode::E0301KernelAdmission, e.to_string(), None);
+                return render_diagnostics(format, Some(&sm), &[d]);
+            }
+        };
+        if compiled.proof_module.theorems.is_empty() {
+            let d = Diagnostic::new(
+                DiagCode::E0301KernelAdmission,
+                "proof module contains no `theorem` declarations; at least one theorem is required for universal proof verification",
+                None,
+            );
+            return render_diagnostics(format, Some(&sm), &[d]);
+        }
+        let fresh_certs = match check_proof_against_obligations(
+            &admitted_p,
+            &lowered_with_ob.obligations,
+            &compiled.proof_module,
+            fuel,
+        ) {
+            Ok(cs) => cs,
+            Err(KernelError::GoalBindingMismatch { reason }) => {
+                return render_divergence(format, &reason);
+            }
+            Err(KernelError::BudgetExhausted { limit }) => {
+                let d = Diagnostic::new(
+                    DiagCode::E0301KernelAdmission,
+                    format!(
+                        "incomplete proof verification: kernel evaluation budget exhausted ({limit} steps)"
+                    ),
+                    None,
+                );
+                return render_diagnostics(format, Some(&sm), &[d]);
+            }
+            Err(ke) => {
+                let d = Diagnostic::new(
+                    DiagCode::E0301KernelAdmission,
+                    format!("kernel proof verification failed: {ke}"),
+                    None,
+                );
+                return render_diagnostics(format, Some(&sm), &[d]);
+            }
+        };
+        if fresh_certs.is_empty() {
+            let d = Diagnostic::new(
+                DiagCode::E0301KernelAdmission,
+                "proof module produced 0 universal certificates",
+                None,
+            );
+            return render_diagnostics(format, Some(&sm), &[d]);
+        }
+
+        if let Some((cp, loaded_certs)) = loaded_certs_opt {
             if loaded_certs.len() != fresh_certs.len() {
                 return render_divergence(
                     format,
@@ -2763,10 +2877,40 @@ fn exec_audit(
                         ),
                     );
                 }
+                if loaded_c.property_kind != fresh_c.property_kind {
+                    return render_divergence(
+                        format,
+                        &format!(
+                            "certificate property_kind '{}' does not match freshly proved '{}'",
+                            loaded_c.property_kind, fresh_c.property_kind
+                        ),
+                    );
+                }
+                if loaded_c.obligation_id != fresh_c.obligation_id
+                    || loaded_c.obligation_digest != fresh_c.obligation_digest
+                {
+                    return render_divergence(
+                        format,
+                        &format!(
+                            "certificate obligation binding for '{}' does not match freshly verified obligation",
+                            loaded_c.theorem_id
+                        ),
+                    );
+                }
+                if loaded_c.proved_proposition != fresh_c.proved_proposition {
+                    return render_divergence(
+                        format,
+                        &format!(
+                            "certificate proved_proposition for '{}' does not match freshly verified proposition",
+                            loaded_c.theorem_id
+                        ),
+                    );
+                }
                 if let Err(bind_err) = vouch_proof::verify_universal_cert_binding(
                     loaded_c,
                     &admitted_p,
-                    lowered_p.target_def,
+                    &lowered_with_ob.obligations,
+                    lowered_with_ob.lowered.target_def,
                     Some(&fresh_c.proof_digest),
                 ) {
                     return render_divergence(format, &bind_err);
@@ -2774,6 +2918,9 @@ fn exec_audit(
             }
             verified_cert_file = Some(cp.display().to_string());
         }
+
+        proof_target_name = Some(compiled.target_name.clone());
+        proof_lowered_cache = Some((p_target_fn_id, lowered_with_ob, admitted_p));
         universal_certs = fresh_certs;
     }
 
@@ -2791,22 +2938,75 @@ fn exec_audit(
         return render_diagnostics(format, Some(&sm), &[d]);
     };
 
-    let mut lowered = match lower_function_env(&module, &sm, target_fn.id) {
-        Ok(l) => l,
-        Err(e) => {
-            let d = Diagnostic::new(
-                DiagCode::E0301KernelAdmission,
-                e.to_string(),
-                Some(e.span()),
-            );
-            return render_diagnostics(format, Some(&sm), &[d]);
-        }
+    let (target_lowered_with_ob, admitted_base) = if let Some((cached_id, cached_low, cached_adm)) =
+        proof_lowered_cache
+        && cached_id == target_fn.id
+    {
+        (cached_low, cached_adm)
+    } else {
+        let l = match lower_function_env_with_obligations(&module, &sm, target_fn.id) {
+            Ok(l) => l,
+            Err(e) => {
+                let d = Diagnostic::new(
+                    DiagCode::E0301KernelAdmission,
+                    e.to_string(),
+                    Some(e.span()),
+                );
+                return render_diagnostics(format, Some(&sm), &[d]);
+            }
+        };
+        let a = match admit_env(&l.lowered.env) {
+            Ok(a) => a,
+            Err(ke) => {
+                let d = Diagnostic::new(
+                    DiagCode::E0301KernelAdmission,
+                    ke.to_string(),
+                    Some(target_fn.span),
+                );
+                return render_diagnostics(format, Some(&sm), &[d]);
+            }
+        };
+        (l, a)
     };
 
-    let proved_ids: std::collections::BTreeSet<&str> = universal_certs
+    // Only verified `ContractLaw` certificates matching the exact `(ObligationId, obligation_digest)`
+    // may discharge obligations in the contract ledger (never raw `theorem_id` strings!).
+    let verified_law_obligations: BTreeMap<ObligationId, String> = universal_certs
         .iter()
-        .map(|c| c.theorem_id.as_str())
+        .filter(|c| {
+            c.property_kind == PropertyKind::ContractLaw
+                && c.target_def == target_lowered_with_ob.lowered.target_def
+        })
+        .filter_map(|c| Some((c.obligation_id.clone()?, c.obligation_digest.clone()?)))
         .collect();
+
+    let empty_var_names = BTreeMap::new();
+    let mut source_obligations_json: Vec<serde_json::Value> = Vec::new();
+    let mut covered_obligations_json: Vec<serde_json::Value> = Vec::new();
+    for ob in &target_lowered_with_ob.obligations {
+        let ob_digest = compute_obligation_digest(&admitted_base, ob);
+        let is_covered = verified_law_obligations
+            .get(&ob.id)
+            .is_some_and(|d| d == &ob_digest);
+        let entry = serde_json::json!({
+            "obligation_id": ob.id.display_id(),
+            "property": format!("law {}", ob.id.law_name),
+            "property_kind": ob.id.property_kind,
+            "contract": ob.id.contract_name,
+            "contract_version": ob.id.contract_version,
+            "law": ob.id.law_name,
+            "target": ob.id.target_name,
+            "obligation_digest": ob_digest,
+            "goal": format_prop(&ob.goal, &target_lowered_with_ob.lowered.env, &empty_var_names),
+            "status": if is_covered { "UniversalProved" } else { "Pending" },
+        });
+        if is_covered {
+            covered_obligations_json.push(entry.clone());
+        }
+        source_obligations_json.push(entry);
+    }
+
+    let mut dec_env = target_lowered_with_ob.lowered.env.clone();
     let mut dec_goals = Vec::new();
     let mut unproved_obligations: Vec<serde_json::Value> = Vec::new();
     if let vouch_front::sema::FnRole::Candidate(cid) | vouch_front::sema::FnRole::SpecBody(cid) =
@@ -2816,30 +3016,52 @@ fn exec_audit(
         for ens in &contract.ensures {
             unproved_obligations.push(serde_json::json!({
                 "property": format!("ensures |{}| {}", ens.binder_name, ens.source_text),
+                "property_kind": "ContractEnsures",
                 "status": "BoundedCheckOnlyInK0",
                 "scope": "Not universally Proved (K0 checks closed EvalEq goals only)",
             }));
         }
-        for &lid in contract
-            .pointwise_laws
-            .iter()
-            .chain(&contract.cross_input_laws)
-        {
-            if let Some(law) = module.law(lid) {
-                let thm_key = format!("{}::{}", target_fn.name, law.name);
-                if proved_ids.contains(thm_key.as_str()) {
+        for law in module.laws.iter().filter(|l| l.target_contract == cid) {
+            if let Some(ob) = target_lowered_with_ob
+                .obligations
+                .iter()
+                .find(|o| o.id.law_name == law.name)
+            {
+                let ob_digest = compute_obligation_digest(&admitted_base, ob);
+                if verified_law_obligations
+                    .get(&ob.id)
+                    .is_some_and(|d| d == &ob_digest)
+                {
                     continue;
                 }
                 unproved_obligations.push(serde_json::json!({
                     "property": format!("law {}", law.name),
-                    "status": "BoundedCheckOnlyInK0",
-                    "scope": "Not universally Proved (K0 checks closed EvalEq goals only)",
+                    "property_kind": PropertyKind::ContractLaw,
+                    "obligation_id": ob.id.display_id(),
+                    "obligation_digest": ob_digest,
+                    "goal": format_prop(&ob.goal, &target_lowered_with_ob.lowered.env, &empty_var_names),
+                    "status": "UnprovedUniversalObligation",
+                    "scope": "Not universally Proved",
+                }));
+            } else {
+                let reason = target_lowered_with_ob
+                    .unsupported_obligations
+                    .iter()
+                    .find(|u| u.law_name == law.name)
+                    .map(|u| u.reason.as_str())
+                    .unwrap_or("law is not covered by first-batch universal VCL obligations");
+                unproved_obligations.push(serde_json::json!({
+                    "property": format!("law {}", law.name),
+                    "property_kind": PropertyKind::ContractLaw,
+                    "status": "UnsupportedUniversalObligation",
+                    "reason": reason,
+                    "scope": "Not universally Proved (K0/bounded check only)",
                 }));
             }
         }
         for &did in &contract.decisions {
             if let Some(dec) = module.decision(did) {
-                match lower_decision_goal(&module, &sm, target_fn, dec, &mut lowered.env) {
+                match lower_decision_goal(&module, &sm, target_fn, dec, &mut dec_env) {
                     Ok(g) => dec_goals.push((dec.name.clone(), g)),
                     Err(e) => {
                         let d = Diagnostic::new(
@@ -2854,26 +3076,36 @@ fn exec_audit(
         }
     }
 
-    let admitted = match admit_env(&lowered.env) {
-        Ok(a) => a,
-        Err(ke) => {
-            let d = Diagnostic::new(
-                DiagCode::E0301KernelAdmission,
-                ke.to_string(),
-                Some(target_fn.span),
-            );
-            return render_diagnostics(format, Some(&sm), &[d]);
+    let admitted_for_decs = if dec_goals.is_empty() {
+        admitted_base.clone()
+    } else {
+        match admit_env(&dec_env) {
+            Ok(a) => a,
+            Err(ke) => {
+                let d = Diagnostic::new(
+                    DiagCode::E0301KernelAdmission,
+                    ke.to_string(),
+                    Some(target_fn.span),
+                );
+                return render_diagnostics(format, Some(&sm), &[d]);
+            }
         }
     };
 
-    let cert_target_def = lowered.via_dec_eval_def.unwrap_or(lowered.target_def);
+    let cert_target_def = target_lowered_with_ob
+        .lowered
+        .via_dec_eval_def
+        .unwrap_or(target_lowered_with_ob.lowered.target_def);
     let mut closed_goal_results = Vec::new();
     for (dec_name, goal) in &dec_goals {
-        match check_eval_eq(&admitted, goal, fuel) {
+        match check_eval_eq(&admitted_for_decs, goal, fuel) {
             Ok(cert) => {
-                if let Err(bind_err) =
-                    verify_certificate_binding(&cert, &goal.goal_id, &admitted, cert_target_def)
-                {
+                if let Err(bind_err) = verify_certificate_binding(
+                    &cert,
+                    &goal.goal_id,
+                    &admitted_for_decs,
+                    cert_target_def,
+                ) {
                     return render_divergence(format, &bind_err);
                 }
                 closed_goal_results.push(serde_json::json!({
@@ -2897,13 +3129,16 @@ fn exec_audit(
         }
     }
 
-    let defs_rendered: Vec<String> = lowered
+    let defs_rendered: Vec<String> = target_lowered_with_ob
+        .lowered
         .env
         .defs
         .iter()
-        .map(|d| format_def(d, &lowered.env))
+        .map(|d| format_def(d, &target_lowered_with_ob.lowered.env))
         .collect();
-    let adef = admitted.get(lowered.target_def).unwrap();
+    let adef = admitted_base
+        .get(target_lowered_with_ob.lowered.target_def)
+        .unwrap();
 
     match format {
         OutputFormat::Json => {
@@ -2914,7 +3149,8 @@ fn exec_audit(
                 "vcl_version": vouch_kernel::VCL_VERSION,
                 "trusted_dependencies": [
                     format!("vouch-kernel ({})", vouch_kernel::VCL_VERSION),
-                    "vouch-lower (first-order SIR->VCL)",
+                    "vouch-front + vouch-sir (source-to-SIR frontend)",
+                    "vouch-lower (first-order SIR->VCL + source obligation lowering)",
                 ],
                 "execution_dependencies": [
                     format!("vouch-vir ({})", vouch_vir::VIR_VERSION),
@@ -2923,7 +3159,9 @@ fn exec_audit(
                     "rustc",
                 ],
                 "target_digest": adef.digest,
-                "env_digest": admitted.env_digest(),
+                "env_digest": admitted_base.env_digest(),
+                "source_obligations": source_obligations_json,
+                "covered_obligations": covered_obligations_json,
                 "universal_certificates": universal_certs,
                 "verified_cert_file": verified_cert_file,
                 "closed_goals": closed_goal_results,
@@ -2950,7 +3188,7 @@ fn exec_audit(
             );
             let _ = writeln!(
                 &mut out,
-                "  trusted dependencies: vouch-kernel ({}), vouch-lower",
+                "  trusted dependencies: vouch-kernel ({}), vouch-front, vouch-sir, vouch-lower",
                 vouch_kernel::VCL_VERSION
             );
             let _ = writeln!(
@@ -2959,17 +3197,33 @@ fn exec_audit(
                 vouch_vir::VIR_VERSION
             );
             for uc in &universal_certs {
+                let ob_tag = uc
+                    .obligation_id
+                    .as_ref()
+                    .map(|id| format!(" obligation={}", id.display_id()))
+                    .unwrap_or_default();
                 let _ = writeln!(
                     &mut out,
-                    "  universal theorem {}: {} [rules: {}, proof_digest={}]",
+                    "  universal theorem {} [{}]{}: {} [rules: {}, proof_digest={}]",
                     uc.theorem_id,
+                    uc.property_kind,
+                    ob_tag,
                     uc.scope,
                     uc.rules_used.join(", "),
                     &uc.proof_digest[..12]
                 );
+                let _ = writeln!(&mut out, "    proved: {}", uc.proved_proposition);
             }
             if let Some(cf) = &verified_cert_file {
                 let _ = writeln!(&mut out, "  verified certificate binding: {cf} (OK)");
+            }
+            for co in &covered_obligations_json {
+                let _ = writeln!(
+                    &mut out,
+                    "  covered obligation {} ({}): UniversalProved",
+                    co["obligation_id"].as_str().unwrap_or(""),
+                    co["property"].as_str().unwrap_or("")
+                );
             }
             for cg in &closed_goal_results {
                 let _ = writeln!(
@@ -2980,11 +3234,16 @@ fn exec_audit(
                 );
             }
             for uo in &unproved_obligations {
+                let reason_suffix = uo["reason"]
+                    .as_str()
+                    .map(|r| format!(" ({r})"))
+                    .unwrap_or_default();
                 let _ = writeln!(
                     &mut out,
-                    "  universal obligation {}: {}",
+                    "  universal obligation {}: {}{}",
                     uo["property"].as_str().unwrap_or(""),
-                    uo["status"].as_str().unwrap_or("")
+                    uo["status"].as_str().unwrap_or(""),
+                    reason_suffix
                 );
             }
             for d in &defs_rendered {
@@ -3028,43 +3287,101 @@ fn exec_prove(
         }
     };
 
-    let (compiled, lowered, admitted, certs) =
-        match vouch_proof::prove_vpf(&vpf_src, &module, &sm, fuel) {
-            Ok(res) => res,
-            Err(vouch_proof::ProveError::Kernel(KernelError::GoalBindingMismatch { reason })) => {
-                return render_divergence(format, &reason);
-            }
-            Err(e) => {
-                let d = Diagnostic::new(DiagCode::E0301KernelAdmission, e.to_string(), None);
-                return render_diagnostics(format, Some(&sm), &[d]);
-            }
-        };
+    let prove_out = match vouch_proof::prove_vpf_with_obligations(&vpf_src, &module, &sm, fuel) {
+        Ok(res) => res,
+        Err(vouch_proof::ProveError::Kernel(KernelError::GoalBindingMismatch { reason })) => {
+            return render_divergence(format, &reason);
+        }
+        Err(vouch_proof::ProveError::Kernel(KernelError::BudgetExhausted { limit })) => {
+            let d = Diagnostic::new(
+                DiagCode::E0301KernelAdmission,
+                format!(
+                    "incomplete proof verification: kernel evaluation budget exhausted ({limit} steps)"
+                ),
+                None,
+            );
+            return render_diagnostics(format, Some(&sm), &[d]);
+        }
+        Err(e) => {
+            let d = Diagnostic::new(DiagCode::E0301KernelAdmission, e.to_string(), None);
+            return render_diagnostics(format, Some(&sm), &[d]);
+        }
+    };
 
-    for cert in &certs {
-        if let Err(bind_err) =
-            vouch_proof::verify_universal_cert_binding(cert, &admitted, lowered.target_def, None)
-        {
+    if prove_out.certs.is_empty() {
+        let d = Diagnostic::new(
+            DiagCode::E0301KernelAdmission,
+            "proof module produced 0 universal certificates; at least one theorem is required",
+            None,
+        );
+        return render_diagnostics(format, Some(&sm), &[d]);
+    }
+
+    for cert in &prove_out.certs {
+        if let Err(bind_err) = vouch_proof::verify_universal_cert_binding(
+            cert,
+            &prove_out.admitted,
+            &prove_out.obligations,
+            prove_out.lowered.target_def,
+            None,
+        ) {
             return render_divergence(format, &bind_err);
         }
     }
 
     let mut cert_written: Option<String> = None;
     if let Some(co) = cert_out {
-        if let Err(e) = vouch_proof::write_universal_certs(co, &certs) {
+        if let Err(e) = vouch_proof::write_universal_certs(co, &prove_out.certs) {
             let d = Diagnostic::new(DiagCode::E0001IoOrCli, e, None);
             return render_diagnostics(format, Some(&sm), &[d]);
         }
         cert_written = Some(co.display().to_string());
     }
 
+    let empty_var_names = BTreeMap::new();
+    let source_obligations_json: Vec<serde_json::Value> = prove_out
+        .obligations
+        .iter()
+        .map(|ob| {
+            let ob_digest = compute_obligation_digest(&prove_out.admitted, ob);
+            let covered = prove_out.certs.iter().any(|c| {
+                c.property_kind == PropertyKind::ContractLaw
+                    && c.obligation_id.as_ref() == Some(&ob.id)
+                    && c.obligation_digest.as_deref() == Some(ob_digest.as_str())
+            });
+            serde_json::json!({
+                "obligation_id": ob.id.display_id(),
+                "property": format!("law {}", ob.id.law_name),
+                "property_kind": ob.id.property_kind,
+                "obligation_digest": ob_digest,
+                "goal": format_prop(&ob.goal, &prove_out.lowered.env, &empty_var_names),
+                "status": if covered { "UniversalProved" } else { "Pending" },
+            })
+        })
+        .collect();
+    let unsupported_obligations_json: Vec<serde_json::Value> = prove_out
+        .unsupported_obligations
+        .iter()
+        .map(|u| {
+            serde_json::json!({
+                "property": format!("law {}", u.law_name),
+                "contract": u.contract_name,
+                "contract_version": u.contract_version,
+                "reason": u.reason,
+            })
+        })
+        .collect();
+
     match format {
         OutputFormat::Json => {
             let payload = serde_json::json!({
                 "command": "prove",
-                "target": compiled.target_name,
+                "target": prove_out.compiled.target_name,
                 "proof_file": proof_path.display().to_string(),
                 "vcl_version": vouch_kernel::VCL_VERSION,
-                "certificates": certs,
+                "certificates": prove_out.certs,
+                "source_obligations": source_obligations_json,
+                "unsupported_obligations": unsupported_obligations_json,
                 "cert_out": cert_written,
                 "exit_code": 0,
             });
@@ -3080,20 +3397,28 @@ fn exec_prove(
             let _ = writeln!(
                 &mut out,
                 "prove {} [{}] => UniversalProved ({} theorem(s))",
-                compiled.target_name,
+                prove_out.compiled.target_name,
                 vouch_kernel::VCL_VERSION,
-                certs.len()
+                prove_out.certs.len()
             );
-            for cert in &certs {
+            for cert in &prove_out.certs {
+                let ob_tag = cert
+                    .obligation_id
+                    .as_ref()
+                    .map(|id| format!(" obligation={}", id.display_id()))
+                    .unwrap_or_default();
                 let _ = writeln!(
                     &mut out,
-                    "  theorem {}: {} [target_digest={}, proof_digest={}, rules: {}]",
+                    "  theorem {} [{}]{}: {} [target_digest={}, proof_digest={}, rules: {}]",
                     cert.theorem_id,
+                    cert.property_kind,
+                    ob_tag,
                     cert.scope,
                     &cert.target_digest[..12],
                     &cert.proof_digest[..12],
                     cert.rules_used.join(", ")
                 );
+                let _ = writeln!(&mut out, "    proved: {}", cert.proved_proposition);
                 let _ = writeln!(&mut out, "    assumptions: {}", cert.assumptions.join("; "));
             }
             if let Some(co) = &cert_written {

@@ -1,12 +1,17 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
 use num_bigint::BigInt;
 use num_traits::{Signed, Zero};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::admit::{TypeRegistry, admit_env, hex_encode, is_ordered_map_key_type, typecheck_term};
+use crate::admit::{
+    PathFacts, TypeRegistry, admit_env, check_domain, collect_pattern_vars, hex_encode,
+    is_ordered_map_key_type, typecheck_term,
+};
 use crate::eval::eval_closed;
+use crate::pretty::format_prop;
 use crate::types::*;
 
 /// First-order logical propositions over typed VCL terms.
@@ -265,10 +270,83 @@ pub struct ProofModule {
     pub theorems: Vec<TheoremDecl>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum PropertyKind {
+    ContractLaw,
+    UserTheorem,
+}
+
+impl fmt::Display for PropertyKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PropertyKind::ContractLaw => write!(f, "ContractLaw"),
+            PropertyKind::UserTheorem => write!(f, "UserTheorem"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ObligationId {
+    pub property_kind: PropertyKind,
+    pub target_name: String,
+    pub target_version: Option<String>,
+    pub contract_name: String,
+    pub contract_version: Option<String>,
+    pub law_name: String,
+}
+
+impl ObligationId {
+    /// Short theorem identifier (`"<target_name>::<law_name>"`) matching legacy `.vpf` theorem headers.
+    pub fn theorem_key(&self) -> String {
+        format!("{}::{}", self.target_name, self.law_name)
+    }
+
+    /// Canonical qualified obligation identifier distinguishing kind, contract version, law, and target.
+    pub fn display_id(&self) -> String {
+        let mut s = match self.property_kind {
+            PropertyKind::ContractLaw => "law:".to_string(),
+            PropertyKind::UserTheorem => "theorem:".to_string(),
+        };
+        s.push_str(&self.contract_name);
+        if let Some(cv) = &self.contract_version {
+            s.push('@');
+            s.push_str(cv);
+        }
+        s.push('/');
+        s.push_str(&self.law_name);
+        s.push('@');
+        s.push_str(&self.target_name);
+        if let Some(tv) = &self.target_version {
+            s.push('@');
+            s.push_str(tv);
+        }
+        s
+    }
+}
+
+impl fmt::Display for ObligationId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.display_id())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProofObligation {
+    pub id: ObligationId,
+    pub target_def: DefId,
+    /// Closed first-order proposition (all parameters universally quantified,
+    /// contract/law preconditions included).
+    pub goal: VclProp,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UniversalCertificate {
     pub vcl_version: String,
+    pub property_kind: PropertyKind,
     pub theorem_id: String,
+    pub obligation_id: Option<ObligationId>,
+    pub obligation_digest: Option<String>,
+    pub proved_proposition: String,
     pub target_def: DefId,
     pub target_name: String,
     pub target_version: Option<String>,
@@ -306,9 +384,129 @@ impl<'a> ProofChecker<'a> {
 
     fn map_err(&self, err: KernelError) -> KernelError {
         match err {
-            KernelError::ProofRejected { .. } => err,
+            KernelError::ProofRejected { theorem, reason } => KernelError::ProofRejected {
+                theorem: if theorem.is_empty() {
+                    self.theorem_name.to_string()
+                } else {
+                    theorem
+                },
+                reason,
+            },
             other => self.reject(other.to_string()),
         }
+    }
+
+    fn facts_from_hyps(&self, hyps: &BTreeMap<String, VclProp>) -> PathFacts {
+        let mut facts = PathFacts::default();
+        // Two passes ensure hypothesis ordering (e.g. `x == y` before `x != 0`) does not
+        // prevent propagating non-zero or alias facts across hypotheses.
+        for _ in 0..2 {
+            for prop in hyps.values() {
+                add_prop_to_facts(prop, &mut facts);
+            }
+        }
+        facts
+    }
+
+    fn check_term_defined(&self, term: &VclTerm, facts: &PathFacts) -> Result<(), KernelError> {
+        check_domain(self.theorem_name, term, facts, &self.reg).map_err(|e| self.map_err(e))
+    }
+
+    fn check_prop_defined(&self, prop: &VclProp, facts: &PathFacts) -> Result<(), KernelError> {
+        match prop {
+            VclProp::Eq(a, b) => {
+                self.check_term_defined(a, facts)?;
+                self.check_term_defined(b, facts)
+            }
+            VclProp::BoolTrue(t) => self.check_term_defined(t, facts),
+            VclProp::Not(p) => self.check_prop_defined(p, facts),
+            VclProp::And(a, b) => {
+                self.check_prop_defined(a, facts)?;
+                let mut next_facts = facts.clone();
+                add_prop_to_facts(a, &mut next_facts);
+                self.check_prop_defined(b, &next_facts)
+            }
+            VclProp::Implies(a, b) => {
+                self.check_prop_defined(a, facts)?;
+                let mut next_facts = facts.clone();
+                add_prop_to_facts(a, &mut next_facts);
+                self.check_prop_defined(b, &next_facts)
+            }
+            VclProp::Forall { var, body, .. } => {
+                let mut shadowed = BTreeSet::new();
+                shadowed.insert(*var);
+                let inner_facts = facts.without_vars(&shadowed);
+                self.check_prop_defined(body, &inner_facts)
+            }
+        }
+    }
+
+    fn subst_term_checked(
+        &self,
+        term: &VclTerm,
+        var: VarId,
+        replacement: &VclTerm,
+        scope: &BTreeMap<VarId, VclType>,
+        hyps: &BTreeMap<String, VclProp>,
+    ) -> Result<VclTerm, KernelError> {
+        let mut map = BTreeMap::new();
+        map.insert(var, replacement.clone());
+        self.subst_term_many_checked(term, &map, scope, hyps)
+    }
+
+    fn subst_term_many_checked(
+        &self,
+        term: &VclTerm,
+        subst: &BTreeMap<VarId, VclTerm>,
+        scope: &BTreeMap<VarId, VclType>,
+        hyps: &BTreeMap<String, VclProp>,
+    ) -> Result<VclTerm, KernelError> {
+        if subst.is_empty() {
+            return Ok(term.clone());
+        }
+        let mut used = BTreeSet::new();
+        collect_context_vars(scope, hyps, &mut used);
+        collect_all_vars_term(term, &mut used);
+        for (k, v) in subst {
+            used.insert(*k);
+            collect_all_vars_term(v, &mut used);
+        }
+        let mut alloc = FreshVarAllocator::new(used);
+        try_subst_term_with_alloc(term, subst, &mut alloc).map_err(|e| self.map_err(e))
+    }
+
+    fn subst_prop_checked(
+        &self,
+        prop: &VclProp,
+        var: VarId,
+        replacement: &VclTerm,
+        scope: &BTreeMap<VarId, VclType>,
+        hyps: &BTreeMap<String, VclProp>,
+    ) -> Result<VclProp, KernelError> {
+        let mut map = BTreeMap::new();
+        map.insert(var, replacement.clone());
+        self.subst_prop_many_checked(prop, &map, scope, hyps)
+    }
+
+    fn subst_prop_many_checked(
+        &self,
+        prop: &VclProp,
+        subst: &BTreeMap<VarId, VclTerm>,
+        scope: &BTreeMap<VarId, VclType>,
+        hyps: &BTreeMap<String, VclProp>,
+    ) -> Result<VclProp, KernelError> {
+        if subst.is_empty() {
+            return Ok(prop.clone());
+        }
+        let mut used = BTreeSet::new();
+        collect_context_vars(scope, hyps, &mut used);
+        collect_all_vars_prop(prop, &mut used);
+        for (k, v) in subst {
+            used.insert(*k);
+            collect_all_vars_term(v, &mut used);
+        }
+        let mut alloc = FreshVarAllocator::new(used);
+        try_subst_prop_with_alloc(prop, subst, &mut alloc).map_err(|e| self.map_err(e))
     }
 
     fn tc_term(
@@ -363,6 +561,8 @@ impl<'a> ProofChecker<'a> {
             ProofStep::Refl(term) => {
                 self.rules_used.insert("Refl".to_string());
                 let _ = self.tc_term(term, scope, "Refl")?;
+                let facts = self.facts_from_hyps(hyps);
+                self.check_term_defined(term, &facts)?;
                 Ok(VclProp::Eq(term.clone(), term.clone()))
             }
 
@@ -415,8 +615,11 @@ impl<'a> ProofChecker<'a> {
                 }
 
                 let _ = self.tc_term(template, &template_scope, "Cong template")?;
-                let lhs_term = subst_term_many(template, &lhs_map);
-                let rhs_term = subst_term_many(template, &rhs_map);
+                let lhs_term = self.subst_term_many_checked(template, &lhs_map, scope, hyps)?;
+                let rhs_term = self.subst_term_many_checked(template, &rhs_map, scope, hyps)?;
+                let facts = self.facts_from_hyps(hyps);
+                self.check_term_defined(&lhs_term, &facts)?;
+                self.check_term_defined(&rhs_term, &facts)?;
                 Ok(VclProp::Eq(lhs_term, rhs_term))
             }
 
@@ -450,6 +653,9 @@ impl<'a> ProofChecker<'a> {
                         self.reject(format!("StepReduce type mismatch: {from_ty} vs {to_ty}"))
                     );
                 }
+                let facts = self.facts_from_hyps(hyps);
+                self.check_term_defined(from, &facts)?;
+                self.check_term_defined(to, &facts)?;
                 self.verify_reduce_rule(from, to, &from_ty, rule, scope, hyps)?;
                 Ok(VclProp::Eq(from.clone(), to.clone()))
             }
@@ -541,6 +747,8 @@ impl<'a> ProofChecker<'a> {
             } => {
                 self.rules_used.insert("ImplIntro".to_string());
                 self.tc_prop(antecedent, scope)?;
+                let facts = self.facts_from_hyps(hyps);
+                self.check_prop_defined(antecedent, &facts)?;
                 let mut inner_hyps = hyps.clone();
                 inner_hyps.insert(hyp_name.clone(), antecedent.clone());
                 let consequent = self.check_step(body, scope, &inner_hyps)?;
@@ -622,7 +830,9 @@ impl<'a> ProofChecker<'a> {
                         "ForallElim witness type mismatch: expected {ty}, got {witness_ty}"
                     )));
                 }
-                Ok(subst_prop(&body, var, witness))
+                let facts = self.facts_from_hyps(hyps);
+                self.check_term_defined(witness, &facts)?;
+                self.subst_prop_checked(&body, var, witness, scope, hyps)
             }
 
             ProofStep::Cut {
@@ -633,6 +843,8 @@ impl<'a> ProofChecker<'a> {
             } => {
                 self.rules_used.insert("Cut".to_string());
                 self.tc_prop(prop, scope)?;
+                let facts = self.facts_from_hyps(hyps);
+                self.check_prop_defined(prop, &facts)?;
                 let derived = self.check_step(proof, scope, hyps)?;
                 if !props_alpha_eq(&derived, prop) {
                     return Err(self.reject(format!(
@@ -657,6 +869,7 @@ impl<'a> ProofChecker<'a> {
                         args.len()
                     )));
                 }
+                let facts = self.facts_from_hyps(hyps);
                 let mut subst = BTreeMap::new();
                 for (arg, (vid, pname, expected_ty)) in args.iter().zip(&lemma.params) {
                     let actual_ty =
@@ -666,12 +879,13 @@ impl<'a> ProofChecker<'a> {
                             "UseLemma '{name}' argument '{pname}' type mismatch: expected {expected_ty}, got {actual_ty}"
                         )));
                     }
+                    self.check_term_defined(arg, &facts)?;
                     subst.insert(*vid, arg.clone());
                 }
                 for r in &lemma.rules_used {
                     self.rules_used.insert(r.clone());
                 }
-                Ok(subst_prop_many(&lemma.statement, &subst))
+                self.subst_prop_many_checked(&lemma.statement, &subst, scope, hyps)
             }
 
             ProofStep::Contradiction {
@@ -681,6 +895,8 @@ impl<'a> ProofChecker<'a> {
             } => {
                 self.rules_used.insert("Contradiction".to_string());
                 self.tc_prop(target, scope)?;
+                let facts = self.facts_from_hyps(hyps);
+                self.check_prop_defined(target, &facts)?;
                 let pa = self.check_step(hyp_a, scope, hyps)?;
                 let pb = self.check_step(hyp_b, scope, hyps)?;
                 if is_contradictory_pair(&pa, &pb) {
@@ -704,6 +920,8 @@ impl<'a> ProofChecker<'a> {
                         self.reject(format!("CaseSplit condition must be Bool, got {cond_ty}"))
                     );
                 }
+                let facts = self.facts_from_hyps(hyps);
+                self.check_term_defined(cond, &facts)?;
 
                 let mut then_hyps = hyps.clone();
                 then_hyps.insert(
@@ -730,6 +948,8 @@ impl<'a> ProofChecker<'a> {
             ProofStep::MatchSplit { scrutinee, arms } => {
                 self.rules_used.insert("MatchSplit".to_string());
                 let scrut_ty = self.tc_term(scrutinee, scope, "MatchSplit scrutinee")?;
+                let facts = self.facts_from_hyps(hyps);
+                self.check_term_defined(scrutinee, &facts)?;
                 if arms.is_empty() {
                     return Err(self.reject("MatchSplit requires at least one arm"));
                 }
@@ -745,9 +965,12 @@ impl<'a> ProofChecker<'a> {
                 let mut common_prop: Option<VclProp> = None;
 
                 for arm in arms {
-                    let mut fresh_counter =
-                        max_var_id_in_match_split_arm(scope, hyps, scrutinee, arm)
-                            .saturating_add(1);
+                    let mut used = BTreeSet::new();
+                    collect_context_vars(scope, hyps, &mut used);
+                    collect_all_vars_term(scrutinee, &mut used);
+                    collect_pattern_vars(&arm.pattern, &mut used);
+                    collect_all_vars_step(&arm.proof, &mut used);
+                    let mut alloc = FreshVarAllocator::new(used);
                     let mut arm_bindings = BTreeMap::new();
                     let mut arm_local_vars = BTreeSet::new();
 
@@ -758,7 +981,7 @@ impl<'a> ProofChecker<'a> {
                         hyps,
                         &mut arm_bindings,
                         &mut arm_local_vars,
-                        &mut fresh_counter,
+                        &mut alloc,
                     )?;
 
                     if !covered_ctors.insert(ctor_key) {
@@ -826,6 +1049,7 @@ impl<'a> ProofChecker<'a> {
                     )));
                 }
 
+                let facts = self.facts_from_hyps(hyps);
                 let mut subst = BTreeMap::new();
                 for (arg, (vid, pname, expected_ty)) in args.iter().zip(&def.params) {
                     let actual_ty = self.tc_term(
@@ -839,6 +1063,7 @@ impl<'a> ProofChecker<'a> {
                             def.name
                         )));
                     }
+                    self.check_term_defined(arg, &facts)?;
                     subst.insert(*vid, arg.clone());
                 }
 
@@ -853,7 +1078,8 @@ impl<'a> ProofChecker<'a> {
                 }
 
                 for (req_term, pre_proof) in reqs.iter().zip(precond_proofs) {
-                    let expected_req = subst_term_many(req_term, &subst);
+                    let expected_req =
+                        self.subst_term_many_checked(req_term, &subst, scope, hyps)?;
                     let derived = self.check_step(pre_proof, scope, hyps)?;
                     let ok = match &derived {
                         VclProp::BoolTrue(t) => terms_alpha_eq(t, &expected_req),
@@ -881,7 +1107,7 @@ impl<'a> ProofChecker<'a> {
                     }
                 }
 
-                let unfolded = subst_term_many(&def.body, &subst);
+                let unfolded = self.subst_term_many_checked(&def.body, &subst, scope, hyps)?;
                 Ok(VclProp::Eq(
                     VclTerm::Call {
                         callee: *callee,
@@ -908,6 +1134,8 @@ impl<'a> ProofChecker<'a> {
                 };
                 let base_prop = self.check_step(base_proof, scope, hyps)?;
                 self.tc_prop(result_prop, scope)?;
+                let facts = self.facts_from_hyps(hyps);
+                self.check_prop_defined(result_prop, &facts)?;
 
                 if !can_rewrite_prop(
                     &base_prop,
@@ -931,6 +1159,8 @@ impl<'a> ProofChecker<'a> {
             } => {
                 self.rules_used.insert("LinearArith".to_string());
                 self.tc_prop(goal, scope)?;
+                let facts = self.facts_from_hyps(hyps);
+                self.check_prop_defined(goal, &facts)?;
                 self.verify_linear_arith(goal, weighted_hyps, scope, hyps)?;
                 Ok(goal.clone())
             }
@@ -954,6 +1184,10 @@ impl<'a> ProofChecker<'a> {
                 let mut pred_scope = scope.clone();
                 pred_scope.insert(*var, list_ty.clone());
                 self.tc_prop(predicate, &pred_scope)?;
+                let mut pred_shadow = BTreeSet::new();
+                pred_shadow.insert(*var);
+                let pred_facts = self.facts_from_hyps(hyps).without_vars(&pred_shadow);
+                self.check_prop_defined(predicate, &pred_facts)?;
 
                 // Base case: P([])
                 let nil_term = VclTerm::ListLit {
@@ -961,7 +1195,8 @@ impl<'a> ProofChecker<'a> {
                     items: vec![],
                     origin: None,
                 };
-                let expected_base = subst_prop(predicate, *var, &nil_term);
+                let expected_base =
+                    self.subst_prop_checked(predicate, *var, &nil_term, scope, hyps)?;
                 let actual_base = self.check_step(base, scope, hyps)?;
                 if !props_alpha_eq(&actual_base, &expected_base) {
                     return Err(self
@@ -985,14 +1220,21 @@ impl<'a> ProofChecker<'a> {
                     )));
                 }
 
-                let ih_prop = subst_prop(predicate, *var, &VclTerm::var(*tail_var));
-                let cons_term =
-                    VclTerm::list_cons(VclTerm::var(*head_var), VclTerm::var(*tail_var));
-                let expected_step = subst_prop(predicate, *var, &cons_term);
-
                 let mut step_scope = scope.clone();
                 step_scope.insert(*head_var, elem_ty.clone());
                 step_scope.insert(*tail_var, list_ty.clone());
+
+                let ih_prop = self.subst_prop_checked(
+                    predicate,
+                    *var,
+                    &VclTerm::var(*tail_var),
+                    &step_scope,
+                    hyps,
+                )?;
+                let cons_term =
+                    VclTerm::list_cons(VclTerm::var(*head_var), VclTerm::var(*tail_var));
+                let expected_step =
+                    self.subst_prop_checked(predicate, *var, &cons_term, &step_scope, hyps)?;
 
                 let mut step_hyps = hyps.clone();
                 step_hyps.insert(ih_name.clone(), ih_prop);
@@ -1041,6 +1283,10 @@ impl<'a> ProofChecker<'a> {
                 let mut pred_scope = scope.clone();
                 pred_scope.insert(*var, map_ty.clone());
                 self.tc_prop(predicate, &pred_scope)?;
+                let mut pred_shadow = BTreeSet::new();
+                pred_shadow.insert(*var);
+                let pred_facts = self.facts_from_hyps(hyps).without_vars(&pred_shadow);
+                self.check_prop_defined(predicate, &pred_facts)?;
 
                 // Base case: P(Map{})
                 let empty_map = VclTerm::MapLit {
@@ -1049,7 +1295,8 @@ impl<'a> ProofChecker<'a> {
                     entries: vec![],
                     origin: None,
                 };
-                let expected_base = subst_prop(predicate, *var, &empty_map);
+                let expected_base =
+                    self.subst_prop_checked(predicate, *var, &empty_map, scope, hyps)?;
                 let actual_base = self.check_step(base, scope, hyps)?;
                 if !props_alpha_eq(&actual_base, &expected_base) {
                     return Err(
@@ -1078,6 +1325,11 @@ impl<'a> ProofChecker<'a> {
                     }
                 }
 
+                let mut step_scope = scope.clone();
+                step_scope.insert(*rest_var, map_ty.clone());
+                step_scope.insert(*key_var, key_ty.clone());
+                step_scope.insert(*val_var, val_ty.clone());
+
                 let fresh_prop = VclProp::Eq(
                     VclTerm::Container {
                         op: VclContainerOp::MapContains {
@@ -1088,7 +1340,13 @@ impl<'a> ProofChecker<'a> {
                     },
                     VclTerm::bool_lit(false),
                 );
-                let ih_prop = subst_prop(predicate, *var, &VclTerm::var(*rest_var));
+                let ih_prop = self.subst_prop_checked(
+                    predicate,
+                    *var,
+                    &VclTerm::var(*rest_var),
+                    &step_scope,
+                    hyps,
+                )?;
                 let insert_term = VclTerm::Container {
                     op: VclContainerOp::MapSet {
                         map: Box::new(VclTerm::var(*rest_var)),
@@ -1097,12 +1355,8 @@ impl<'a> ProofChecker<'a> {
                     },
                     origin: None,
                 };
-                let expected_step = subst_prop(predicate, *var, &insert_term);
-
-                let mut step_scope = scope.clone();
-                step_scope.insert(*rest_var, map_ty.clone());
-                step_scope.insert(*key_var, key_ty.clone());
-                step_scope.insert(*val_var, val_ty.clone());
+                let expected_step =
+                    self.subst_prop_checked(predicate, *var, &insert_term, &step_scope, hyps)?;
 
                 let mut step_hyps = hyps.clone();
                 step_hyps.insert(fresh_name.clone(), fresh_prop);
@@ -1130,7 +1384,7 @@ impl<'a> ProofChecker<'a> {
         to: &VclTerm,
         from_ty: &VclType,
         rule: &ReduceRule,
-        _scope: &BTreeMap<VarId, VclType>,
+        scope: &BTreeMap<VarId, VclType>,
         hyps: &BTreeMap<String, VclProp>,
     ) -> Result<(), KernelError> {
         let check_eq = |expected: &VclTerm, rule_name: &str| -> Result<(), KernelError> {
@@ -1146,7 +1400,7 @@ impl<'a> ProofChecker<'a> {
         match rule {
             ReduceRule::LetBeta => match from {
                 VclTerm::Let { var, val, body, .. } => {
-                    let reduced = subst_term(body, *var, val);
+                    let reduced = self.subst_term_checked(body, *var, val, scope, hyps)?;
                     check_eq(&reduced, "LetBeta")
                 }
                 _ => Err(self.reject("LetBeta requires a `let` term")),
@@ -1240,7 +1494,9 @@ impl<'a> ProofChecker<'a> {
                                         "MatchCtor cannot reduce a guarded match arm",
                                     ));
                                 }
-                                let reduced = subst_term_many(&arm.body, &bindings);
+                                let reduced = self.subst_term_many_checked(
+                                    &arm.body, &bindings, scope, hyps,
+                                )?;
                                 return check_eq(&reduced, "MatchCtor");
                             }
                         }
@@ -1471,9 +1727,13 @@ impl<'a> ProofChecker<'a> {
                     let VclType::Step { ret_ty, state_ty } = from_ty else {
                         return Err(self.reject("FoldUntilCons expects Step return type"));
                     };
-                    let fresh_base = max_var_id_term(from).max(max_var_id_term(to)).saturating_add(1);
-                    let r_var = VarId(fresh_base);
-                    let s2_var = VarId(fresh_base.saturating_add(1));
+                    let mut used = BTreeSet::new();
+                    collect_context_vars(scope, hyps, &mut used);
+                    collect_all_vars_term(from, &mut used);
+                    collect_all_vars_term(to, &mut used);
+                    let mut alloc = FreshVarAllocator::new(used);
+                    let r_var = alloc.alloc().map_err(|e| self.map_err(e))?;
+                    let s2_var = alloc.alloc().map_err(|e| self.map_err(e))?;
 
                     let mut call_args = env_args.clone();
                     call_args.push((**init).clone());
@@ -1801,7 +2061,7 @@ impl<'a> ProofChecker<'a> {
         hyps: &BTreeMap<String, VclProp>,
         arm_bindings: &mut BTreeMap<VarId, VclType>,
         arm_local_vars: &mut BTreeSet<VarId>,
-        fresh_counter: &mut u32,
+        alloc: &mut FreshVarAllocator,
     ) -> Result<(usize, VclTerm), KernelError> {
         match (scrut_ty, pat) {
             (VclType::Bool, VclPattern::Lit(VclValue::Bool(b))) => {
@@ -1823,7 +2083,7 @@ impl<'a> ProofChecker<'a> {
                     hyps,
                     arm_bindings,
                     arm_local_vars,
-                    fresh_counter,
+                    alloc,
                 )?;
                 Ok((
                     1,
@@ -1842,7 +2102,7 @@ impl<'a> ProofChecker<'a> {
                     hyps,
                     arm_bindings,
                     arm_local_vars,
-                    fresh_counter,
+                    alloc,
                 )?;
                 Ok((
                     0,
@@ -1862,7 +2122,7 @@ impl<'a> ProofChecker<'a> {
                     hyps,
                     arm_bindings,
                     arm_local_vars,
-                    fresh_counter,
+                    alloc,
                 )?;
                 Ok((
                     1,
@@ -1909,7 +2169,7 @@ impl<'a> ProofChecker<'a> {
                             hyps,
                             arm_bindings,
                             arm_local_vars,
-                            fresh_counter,
+                            alloc,
                         )?;
                         Some(Box::new(inner_term))
                     }
@@ -1945,7 +2205,7 @@ impl<'a> ProofChecker<'a> {
         hyps: &BTreeMap<String, VclProp>,
         arm_bindings: &mut BTreeMap<VarId, VclType>,
         arm_local_vars: &mut BTreeSet<VarId>,
-        fresh_counter: &mut u32,
+        alloc: &mut FreshVarAllocator,
     ) -> Result<VclTerm, KernelError> {
         match pat {
             VclPattern::Bind(vid) => {
@@ -1968,8 +2228,7 @@ impl<'a> ProofChecker<'a> {
                 if *expected_ty == VclType::Unit {
                     Ok(VclTerm::unit_lit())
                 } else {
-                    let fresh = VarId(*fresh_counter);
-                    *fresh_counter = fresh_counter.saturating_add(1);
+                    let fresh = alloc.alloc().map_err(|e| self.map_err(e))?;
                     arm_local_vars.insert(fresh);
                     arm_bindings.insert(fresh, expected_ty.clone());
                     Ok(VclTerm::var(fresh))
@@ -1996,7 +2255,7 @@ impl<'a> ProofChecker<'a> {
                         hyps,
                         arm_bindings,
                         arm_local_vars,
-                        fresh_counter,
+                        alloc,
                     )?);
                 }
                 Ok(VclTerm::TupleLit {
@@ -2220,13 +2479,134 @@ impl<'a> ProofChecker<'a> {
     }
 }
 
-/// Independently verify all helper definitions, lemmas, and theorems in `proof_mod`,
-/// emitting one `UniversalCertificate` per verified theorem bound to the original `env`.
+/// Close a theorem statement over its declared universally quantified parameters in order.
+pub fn close_theorem_prop(params: &[(VarId, String, VclType)], statement: &VclProp) -> VclProp {
+    let mut prop = statement.clone();
+    for (vid, _, ty) in params.iter().rev() {
+        prop = VclProp::Forall {
+            var: *vid,
+            ty: ty.clone(),
+            body: Box::new(prop),
+        };
+    }
+    prop
+}
+
+fn admitted_to_vcl_env(env: &AdmittedEnv) -> VclEnv {
+    VclEnv {
+        structs: env.structs.values().cloned().collect(),
+        enums: env.enums.values().cloned().collect(),
+        defs: env.defs.values().map(|a| a.def.clone()).collect(),
+    }
+}
+
+/// Independently verify all helper definitions, lemmas, and theorems in `proof_mod`
+/// without any contract-law obligations (every verified theorem is issued as `UserTheorem`).
 pub fn check_proof(
     env: &AdmittedEnv,
     proof_mod: &ProofModule,
     max_eval_steps: u64,
 ) -> Result<Vec<UniversalCertificate>, KernelError> {
+    check_proof_against_obligations(env, &[], proof_mod, max_eval_steps)
+}
+
+/// Independently verify all helper definitions, lemmas, and theorems in `proof_mod`
+/// against independently generated source `obligations`, emitting one `UniversalCertificate`
+/// per verified theorem bound to the original `env`.
+pub fn check_proof_against_obligations(
+    env: &AdmittedEnv,
+    obligations: &[ProofObligation],
+    proof_mod: &ProofModule,
+    max_eval_steps: u64,
+) -> Result<Vec<UniversalCertificate>, KernelError> {
+    // 0. Validate every obligation strictly in the original program `env`
+    //    (closed, well-typed, well-defined, non-duplicate, non-ambiguous, no helper_defs).
+    let base_pretty_env = admitted_to_vcl_env(env);
+    let empty_lemmas = BTreeMap::new();
+    let mut seen_ob_ids = BTreeSet::new();
+    let mut seen_ob_display_ids = BTreeSet::new();
+    let mut seen_ob_short_keys = BTreeSet::new();
+    let mut validated_obligations: Vec<(&ProofObligation, String)> =
+        Vec::with_capacity(obligations.len());
+
+    for ob in obligations {
+        let ob_label = ob.id.display_id();
+        if ob.id.property_kind != PropertyKind::ContractLaw {
+            return Err(KernelError::ProofRejected {
+                theorem: ob_label,
+                reason: format!(
+                    "ProofObligation must have kind ContractLaw, got {}",
+                    ob.id.property_kind
+                ),
+            });
+        }
+        if !seen_ob_ids.insert(&ob.id) {
+            return Err(KernelError::ProofRejected {
+                theorem: ob_label.clone(),
+                reason: format!("duplicate ProofObligation '{ob_label}'"),
+            });
+        }
+        if !seen_ob_display_ids.insert(ob_label.clone()) {
+            return Err(KernelError::ProofRejected {
+                theorem: ob_label.clone(),
+                reason: format!("ambiguous ProofObligation display id '{ob_label}'"),
+            });
+        }
+        let short_key = (ob.target_def, ob.id.theorem_key());
+        if !seen_ob_short_keys.insert(short_key) {
+            return Err(KernelError::ProofRejected {
+                theorem: ob_label.clone(),
+                reason: format!(
+                    "ambiguous ProofObligation theorem key '{}' for DefId({})",
+                    ob.id.theorem_key(),
+                    ob.target_def.0
+                ),
+            });
+        }
+        let target_adef = env
+            .get(ob.target_def)
+            .ok_or_else(|| KernelError::ProofRejected {
+                theorem: ob_label.clone(),
+                reason: format!(
+                    "ProofObligation target DefId({}) does not exist in admitted environment",
+                    ob.target_def.0
+                ),
+            })?;
+        if target_adef.def.name != ob.id.target_name {
+            return Err(KernelError::ProofRejected {
+                theorem: ob_label.clone(),
+                reason: format!(
+                    "ProofObligation target name '{}' does not match DefId({}) name '{}'",
+                    ob.id.target_name, ob.target_def.0, target_adef.def.name
+                ),
+            });
+        }
+        if target_adef.def.version != ob.id.target_version {
+            return Err(KernelError::ProofRejected {
+                theorem: ob_label.clone(),
+                reason: format!(
+                    "ProofObligation target version {:?} does not match DefId({}) version {:?}",
+                    ob.id.target_version, ob.target_def.0, target_adef.def.version
+                ),
+            });
+        }
+
+        let ob_checker = ProofChecker {
+            extended_env: env,
+            reg: TypeRegistry::from_admitted(env),
+            verified_lemmas: &empty_lemmas,
+            theorem_name: &ob_label,
+            max_eval_steps,
+            rules_used: BTreeSet::new(),
+        };
+        let empty_scope = BTreeMap::new();
+        ob_checker.tc_prop(&ob.goal, &empty_scope)?;
+        ob_checker.check_prop_defined(&ob.goal, &PathFacts::default())?;
+
+        let ob_digest = compute_obligation_digest(env, ob);
+        validated_obligations.push((ob, ob_digest));
+    }
+
     // 1. Conservative definitional extension check for helper_defs.
     let owned_extended: Option<AdmittedEnv> = if proof_mod.helper_defs.is_empty() {
         None
@@ -2257,6 +2637,11 @@ pub fn check_proof(
     };
 
     let extended_env = owned_extended.as_ref().unwrap_or(env);
+    let ext_pretty_env = if owned_extended.is_some() {
+        admitted_to_vcl_env(extended_env)
+    } else {
+        base_pretty_env.clone()
+    };
     let proof_digest = compute_proof_digest(proof_mod);
 
     // 2. Verify lemmas strictly in declaration order (no forward or cyclic references).
@@ -2292,6 +2677,7 @@ pub fn check_proof(
         }
 
         checker.tc_prop(&lemma.statement, &scope)?;
+        checker.check_prop_defined(&lemma.statement, &PathFacts::default())?;
         let derived = checker.check_step(&lemma.proof, &scope, &BTreeMap::new())?;
         if !props_alpha_eq(&derived, &lemma.statement) {
             return Err(checker.reject(format!(
@@ -2353,6 +2739,7 @@ pub fn check_proof(
         };
 
         let mut scope = BTreeMap::new();
+        let mut var_names = BTreeMap::new();
         for (vid, pname, ty) in &thm.params {
             checker
                 .reg
@@ -2363,9 +2750,11 @@ pub fn check_proof(
                     checker.reject(format!("duplicate parameter '{pname}' VarId({})", vid.0))
                 );
             }
+            var_names.insert(*vid, pname.clone());
         }
 
         checker.tc_prop(&thm.statement, &scope)?;
+        checker.check_prop_defined(&thm.statement, &PathFacts::default())?;
         let derived = checker.check_step(&thm.proof, &scope, &BTreeMap::new())?;
         if !props_alpha_eq(&derived, &thm.statement) {
             return Err(checker.reject(format!(
@@ -2374,9 +2763,67 @@ pub fn check_proof(
             )));
         }
 
+        let closed_proved = close_theorem_prop(&thm.params, &thm.statement);
+        let matching_obs: Vec<&(&ProofObligation, String)> = validated_obligations
+            .iter()
+            .filter(|(ob, _)| {
+                ob.target_def == thm.target_def
+                    && (ob.id.theorem_key() == thm.theorem_id
+                        || ob.id.display_id() == thm.theorem_id)
+            })
+            .collect();
+
+        if matching_obs.len() > 1 {
+            return Err(checker.reject(format!(
+                "theorem '{}' ambiguously matches {} source obligations",
+                thm.theorem_id,
+                matching_obs.len()
+            )));
+        }
+
+        let (property_kind, obligation_id, obligation_digest, proved_proposition, assumptions) =
+            if let Some(&(ob, ob_digest)) = matching_obs.first() {
+                if !props_alpha_eq(&closed_proved, &ob.goal) {
+                    return Err(checker.reject(format!(
+                        "theorem '{}' proved proposition does not match contract law obligation '{}': expected {}, proved {}",
+                        thm.theorem_id,
+                        ob.id.display_id(),
+                        format_prop(&ob.goal, &base_pretty_env, &BTreeMap::new()),
+                        format_prop(&closed_proved, &ext_pretty_env, &var_names),
+                    )));
+                }
+                (
+                    PropertyKind::ContractLaw,
+                    Some(ob.id.clone()),
+                    Some(ob_digest.clone()),
+                    format_prop(&closed_proved, &base_pretty_env, &var_names),
+                    vec![
+                        "SIR-to-VCL lowering faithfully preserves source program semantics"
+                            .to_string(),
+                        "Frontend and SIR-to-VCL lowering faithfully translate source contract/law obligation into VCL goal"
+                            .to_string(),
+                    ],
+                )
+            } else {
+                (
+                    PropertyKind::UserTheorem,
+                    None,
+                    None,
+                    format_prop(&closed_proved, &ext_pretty_env, &var_names),
+                    vec![
+                        "SIR-to-VCL lowering faithfully preserves source program semantics"
+                            .to_string(),
+                    ],
+                )
+            };
+
         certs.push(UniversalCertificate {
             vcl_version: VCL_VERSION.to_string(),
+            property_kind,
             theorem_id: thm.theorem_id.clone(),
+            obligation_id,
+            obligation_digest,
+            proved_proposition,
             target_def: thm.target_def,
             target_name: target_adef.def.name.clone(),
             target_version: target_adef.def.version.clone(),
@@ -2384,14 +2831,83 @@ pub fn check_proof(
             env_digest: env.env_digest().to_string(),
             proof_digest: proof_digest.clone(),
             scope: "UniversalProved".to_string(),
-            assumptions: vec![
-                "SIR-to-VCL lowering faithfully preserves source program semantics".to_string(),
-            ],
+            assumptions,
             rules_used: checker.rules_used.into_iter().collect(),
         });
     }
 
     Ok(certs)
+}
+
+fn add_prop_to_facts(prop: &VclProp, facts: &mut PathFacts) {
+    match prop {
+        VclProp::BoolTrue(t) => {
+            *facts = facts.with_true_cond(t);
+        }
+        VclProp::Not(inner) => match inner.as_ref() {
+            VclProp::BoolTrue(t) => {
+                *facts = facts.with_false_cond(t);
+            }
+            VclProp::Eq(a, b) => {
+                let ne_term = VclTerm::Binary {
+                    op: VclBinOp::Ne,
+                    lhs: Box::new(a.clone()),
+                    rhs: Box::new(b.clone()),
+                    origin: None,
+                };
+                *facts = facts.with_true_cond(&ne_term);
+            }
+            _ => {}
+        },
+        VclProp::And(a, b) => {
+            add_prop_to_facts(a, facts);
+            add_prop_to_facts(b, facts);
+        }
+        VclProp::Eq(a, b) => match (a, b) {
+            (
+                t,
+                VclTerm::Lit {
+                    value: VclValue::Bool(true),
+                    ..
+                },
+            )
+            | (
+                VclTerm::Lit {
+                    value: VclValue::Bool(true),
+                    ..
+                },
+                t,
+            ) => {
+                *facts = facts.with_true_cond(t);
+            }
+            (
+                t,
+                VclTerm::Lit {
+                    value: VclValue::Bool(false),
+                    ..
+                },
+            )
+            | (
+                VclTerm::Lit {
+                    value: VclValue::Bool(false),
+                    ..
+                },
+                t,
+            ) => {
+                *facts = facts.with_false_cond(t);
+            }
+            _ => {
+                let eq_term = VclTerm::Binary {
+                    op: VclBinOp::Eq,
+                    lhs: Box::new(a.clone()),
+                    rhs: Box::new(b.clone()),
+                    origin: None,
+                };
+                *facts = facts.with_true_cond(&eq_term);
+            }
+        },
+        VclProp::Implies(_, _) | VclProp::Forall { .. } => {}
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -4145,28 +4661,6 @@ fn free_vars_term(term: &VclTerm) -> BTreeSet<VarId> {
     out
 }
 
-fn collect_pattern_vars(pat: &VclPattern, out: &mut BTreeSet<VarId>) {
-    match pat {
-        VclPattern::Wildcard | VclPattern::Lit(_) | VclPattern::OptionNone => {}
-        VclPattern::Bind(v) => {
-            out.insert(*v);
-        }
-        VclPattern::Tuple(ps) => {
-            for p in ps {
-                collect_pattern_vars(p, out);
-            }
-        }
-        VclPattern::OptionSome(p) | VclPattern::StepContinue(p) | VclPattern::StepReturn(p) => {
-            collect_pattern_vars(p, out)
-        }
-        VclPattern::EnumVariant { payload, .. } => {
-            if let Some(p) = payload {
-                collect_pattern_vars(p, out);
-            }
-        }
-    }
-}
-
 fn collect_free_vars_term(term: &VclTerm, bound: &BTreeSet<VarId>, out: &mut BTreeSet<VarId>) {
     match term {
         VclTerm::Lit { .. } | VclTerm::NoneLit { .. } => {}
@@ -4293,40 +4787,127 @@ fn collect_free_vars_term(term: &VclTerm, bound: &BTreeSet<VarId>, out: &mut BTr
     }
 }
 
-pub fn subst_term(term: &VclTerm, var: VarId, replacement: &VclTerm) -> VclTerm {
+/// Strict fallible fresh-variable allocator.
+/// Guarantees every allocated `VarId` is disjoint from the reserved set, immediately registers
+/// each allocated ID, and explicitly fails if the `VarId` space is exhausted (never saturating,
+/// never silently wrapping onto a used ID, and never panicking).
+#[derive(Debug, Clone)]
+pub(crate) struct FreshVarAllocator {
+    used: BTreeSet<VarId>,
+    next_hint: u32,
+    max_id: u32,
+}
+
+impl FreshVarAllocator {
+    pub(crate) fn new(used: BTreeSet<VarId>) -> Self {
+        Self::with_max_id(used, u32::MAX)
+    }
+
+    pub(crate) fn with_max_id(used: BTreeSet<VarId>, max_id: u32) -> Self {
+        let next_hint = used
+            .iter()
+            .rev()
+            .find(|v| v.0 <= max_id)
+            .and_then(|v| v.0.checked_add(1))
+            .filter(|&h| h <= max_id)
+            .unwrap_or(0);
+        Self {
+            used,
+            next_hint,
+            max_id,
+        }
+    }
+
+    pub(crate) fn alloc(&mut self) -> Result<VarId, KernelError> {
+        let start = if self.next_hint <= self.max_id {
+            self.next_hint
+        } else {
+            0
+        };
+        let candidate = (start..=self.max_id)
+            .chain(0..start)
+            .find(|&id| !self.used.contains(&VarId(id)));
+        let Some(id) = candidate else {
+            return Err(KernelError::ProofRejected {
+                theorem: String::new(),
+                reason: "fresh variable ID space exhausted".to_string(),
+            });
+        };
+        let vid = VarId(id);
+        self.used.insert(vid);
+        self.next_hint = if id < self.max_id { id + 1 } else { 0 };
+        Ok(vid)
+    }
+}
+
+pub fn try_subst_term(
+    term: &VclTerm,
+    var: VarId,
+    replacement: &VclTerm,
+) -> Result<VclTerm, KernelError> {
     let mut map = BTreeMap::new();
     map.insert(var, replacement.clone());
-    subst_term_many(term, &map)
+    try_subst_term_many(term, &map)
+}
+
+pub fn try_subst_prop(
+    prop: &VclProp,
+    var: VarId,
+    replacement: &VclTerm,
+) -> Result<VclProp, KernelError> {
+    let mut map = BTreeMap::new();
+    map.insert(var, replacement.clone());
+    try_subst_prop_many(prop, &map)
+}
+
+pub fn try_subst_term_many(
+    term: &VclTerm,
+    subst: &BTreeMap<VarId, VclTerm>,
+) -> Result<VclTerm, KernelError> {
+    if subst.is_empty() {
+        return Ok(term.clone());
+    }
+    let mut used = BTreeSet::new();
+    collect_all_vars_term(term, &mut used);
+    for (k, v) in subst {
+        used.insert(*k);
+        collect_all_vars_term(v, &mut used);
+    }
+    let mut alloc = FreshVarAllocator::new(used);
+    try_subst_term_with_alloc(term, subst, &mut alloc)
+}
+
+pub fn try_subst_prop_many(
+    prop: &VclProp,
+    subst: &BTreeMap<VarId, VclTerm>,
+) -> Result<VclProp, KernelError> {
+    if subst.is_empty() {
+        return Ok(prop.clone());
+    }
+    let mut used = BTreeSet::new();
+    collect_all_vars_prop(prop, &mut used);
+    for (k, v) in subst {
+        used.insert(*k);
+        collect_all_vars_term(v, &mut used);
+    }
+    let mut alloc = FreshVarAllocator::new(used);
+    try_subst_prop_with_alloc(prop, subst, &mut alloc)
+}
+
+pub fn subst_term(term: &VclTerm, var: VarId, replacement: &VclTerm) -> VclTerm {
+    try_subst_term(term, var, replacement).expect("fresh variable ID space exhausted")
 }
 
 pub fn subst_prop(prop: &VclProp, var: VarId, replacement: &VclTerm) -> VclProp {
-    let mut map = BTreeMap::new();
-    map.insert(var, replacement.clone());
-    subst_prop_many(prop, &map)
+    try_subst_prop(prop, var, replacement).expect("fresh variable ID space exhausted")
 }
 
 pub fn subst_term_many(term: &VclTerm, subst: &BTreeMap<VarId, VclTerm>) -> VclTerm {
-    if subst.is_empty() {
-        return term.clone();
-    }
-    let mut fresh_counter = max_var_id_term(term);
-    for (k, v) in subst {
-        fresh_counter = fresh_counter.max(k.0).max(max_var_id_term(v));
-    }
-    fresh_counter = fresh_counter.saturating_add(1);
-    subst_term_inner(term, subst, &mut fresh_counter)
+    try_subst_term_many(term, subst).expect("fresh variable ID space exhausted")
 }
 
 pub fn subst_prop_many(prop: &VclProp, subst: &BTreeMap<VarId, VclTerm>) -> VclProp {
-    if subst.is_empty() {
-        return prop.clone();
-    }
-    let mut fresh_counter = max_var_id_prop(prop);
-    for (k, v) in subst {
-        fresh_counter = fresh_counter.max(k.0).max(max_var_id_term(v));
-    }
-    fresh_counter = fresh_counter.saturating_add(1);
-    subst_prop_inner(prop, subst, &mut fresh_counter)
+    try_subst_prop_many(prop, subst).expect("fresh variable ID space exhausted")
 }
 
 fn free_vars_of_subst(subst: &BTreeMap<VarId, VclTerm>) -> BTreeSet<VarId> {
@@ -4337,115 +4918,122 @@ fn free_vars_of_subst(subst: &BTreeMap<VarId, VclTerm>) -> BTreeSet<VarId> {
     out
 }
 
-fn subst_prop_inner(
+pub(crate) fn try_subst_prop_with_alloc(
     prop: &VclProp,
     subst: &BTreeMap<VarId, VclTerm>,
-    fresh_counter: &mut u32,
-) -> VclProp {
+    alloc: &mut FreshVarAllocator,
+) -> Result<VclProp, KernelError> {
     match prop {
-        VclProp::Eq(a, b) => VclProp::Eq(
-            subst_term_inner(a, subst, fresh_counter),
-            subst_term_inner(b, subst, fresh_counter),
-        ),
-        VclProp::BoolTrue(t) => VclProp::BoolTrue(subst_term_inner(t, subst, fresh_counter)),
-        VclProp::Not(p) => VclProp::Not(Box::new(subst_prop_inner(p, subst, fresh_counter))),
-        VclProp::And(a, b) => VclProp::And(
-            Box::new(subst_prop_inner(a, subst, fresh_counter)),
-            Box::new(subst_prop_inner(b, subst, fresh_counter)),
-        ),
-        VclProp::Implies(a, b) => VclProp::Implies(
-            Box::new(subst_prop_inner(a, subst, fresh_counter)),
-            Box::new(subst_prop_inner(b, subst, fresh_counter)),
-        ),
+        VclProp::Eq(a, b) => Ok(VclProp::Eq(
+            try_subst_term_with_alloc(a, subst, alloc)?,
+            try_subst_term_with_alloc(b, subst, alloc)?,
+        )),
+        VclProp::BoolTrue(t) => Ok(VclProp::BoolTrue(try_subst_term_with_alloc(
+            t, subst, alloc,
+        )?)),
+        VclProp::Not(p) => Ok(VclProp::Not(Box::new(try_subst_prop_with_alloc(
+            p, subst, alloc,
+        )?))),
+        VclProp::And(a, b) => Ok(VclProp::And(
+            Box::new(try_subst_prop_with_alloc(a, subst, alloc)?),
+            Box::new(try_subst_prop_with_alloc(b, subst, alloc)?),
+        )),
+        VclProp::Implies(a, b) => Ok(VclProp::Implies(
+            Box::new(try_subst_prop_with_alloc(a, subst, alloc)?),
+            Box::new(try_subst_prop_with_alloc(b, subst, alloc)?),
+        )),
         VclProp::Forall { var, ty, body } => {
             let mut inner_subst = subst.clone();
             inner_subst.remove(var);
             let inner_fv = free_vars_of_subst(&inner_subst);
             if inner_fv.contains(var) {
-                let fresh = VarId(*fresh_counter);
-                *fresh_counter = fresh_counter.saturating_add(1);
+                let fresh = alloc.alloc()?;
                 inner_subst.insert(*var, VclTerm::var(fresh));
-                VclProp::Forall {
+                Ok(VclProp::Forall {
                     var: fresh,
                     ty: ty.clone(),
-                    body: Box::new(subst_prop_inner(body, &inner_subst, fresh_counter)),
-                }
+                    body: Box::new(try_subst_prop_with_alloc(body, &inner_subst, alloc)?),
+                })
             } else {
-                VclProp::Forall {
+                Ok(VclProp::Forall {
                     var: *var,
                     ty: ty.clone(),
-                    body: Box::new(subst_prop_inner(body, &inner_subst, fresh_counter)),
-                }
+                    body: Box::new(try_subst_prop_with_alloc(body, &inner_subst, alloc)?),
+                })
             }
         }
     }
 }
 
-fn rename_pattern_for_capture(
+fn try_rename_pattern_for_capture(
     pat: &VclPattern,
     avoid: &BTreeSet<VarId>,
     inner_subst: &mut BTreeMap<VarId, VclTerm>,
-    fresh_counter: &mut u32,
-) -> VclPattern {
+    alloc: &mut FreshVarAllocator,
+) -> Result<VclPattern, KernelError> {
     match pat {
-        VclPattern::Wildcard | VclPattern::Lit(_) | VclPattern::OptionNone => pat.clone(),
+        VclPattern::Wildcard | VclPattern::Lit(_) | VclPattern::OptionNone => Ok(pat.clone()),
         VclPattern::Bind(vid) => {
             if avoid.contains(vid) {
-                let fresh = VarId(*fresh_counter);
-                *fresh_counter = fresh_counter.saturating_add(1);
+                let fresh = alloc.alloc()?;
                 inner_subst.insert(*vid, VclTerm::var(fresh));
-                VclPattern::Bind(fresh)
+                Ok(VclPattern::Bind(fresh))
             } else {
-                VclPattern::Bind(*vid)
+                Ok(VclPattern::Bind(*vid))
             }
         }
-        VclPattern::Tuple(ps) => VclPattern::Tuple(
-            ps.iter()
-                .map(|p| rename_pattern_for_capture(p, avoid, inner_subst, fresh_counter))
-                .collect(),
-        ),
-        VclPattern::OptionSome(p) => VclPattern::OptionSome(Box::new(rename_pattern_for_capture(
-            p,
-            avoid,
-            inner_subst,
-            fresh_counter,
+        VclPattern::Tuple(ps) => {
+            let mut out = Vec::with_capacity(ps.len());
+            for p in ps {
+                out.push(try_rename_pattern_for_capture(
+                    p,
+                    avoid,
+                    inner_subst,
+                    alloc,
+                )?);
+            }
+            Ok(VclPattern::Tuple(out))
+        }
+        VclPattern::OptionSome(p) => Ok(VclPattern::OptionSome(Box::new(
+            try_rename_pattern_for_capture(p, avoid, inner_subst, alloc)?,
         ))),
         VclPattern::EnumVariant {
             enum_id,
             variant_idx,
             payload,
-        } => VclPattern::EnumVariant {
-            enum_id: *enum_id,
-            variant_idx: *variant_idx,
-            payload: payload.as_ref().map(|p| {
-                Box::new(rename_pattern_for_capture(
+        } => {
+            let new_payload = match payload {
+                Some(p) => Some(Box::new(try_rename_pattern_for_capture(
                     p,
                     avoid,
                     inner_subst,
-                    fresh_counter,
-                ))
-            }),
-        },
-        VclPattern::StepContinue(p) => VclPattern::StepContinue(Box::new(
-            rename_pattern_for_capture(p, avoid, inner_subst, fresh_counter),
-        )),
-        VclPattern::StepReturn(p) => VclPattern::StepReturn(Box::new(rename_pattern_for_capture(
-            p,
-            avoid,
-            inner_subst,
-            fresh_counter,
+                    alloc,
+                )?)),
+                None => None,
+            };
+            Ok(VclPattern::EnumVariant {
+                enum_id: *enum_id,
+                variant_idx: *variant_idx,
+                payload: new_payload,
+            })
+        }
+        VclPattern::StepContinue(p) => Ok(VclPattern::StepContinue(Box::new(
+            try_rename_pattern_for_capture(p, avoid, inner_subst, alloc)?,
+        ))),
+        VclPattern::StepReturn(p) => Ok(VclPattern::StepReturn(Box::new(
+            try_rename_pattern_for_capture(p, avoid, inner_subst, alloc)?,
         ))),
     }
 }
 
-fn subst_term_inner(
+pub(crate) fn try_subst_term_with_alloc(
     term: &VclTerm,
     subst: &BTreeMap<VarId, VclTerm>,
-    fresh_counter: &mut u32,
-) -> VclTerm {
+    alloc: &mut FreshVarAllocator,
+) -> Result<VclTerm, KernelError> {
     match term {
-        VclTerm::Lit { .. } | VclTerm::NoneLit { .. } => term.clone(),
-        VclTerm::Var { id, .. } => subst.get(id).cloned().unwrap_or_else(|| term.clone()),
+        VclTerm::Lit { .. } | VclTerm::NoneLit { .. } => Ok(term.clone()),
+        VclTerm::Var { id, .. } => Ok(subst.get(id).cloned().unwrap_or_else(|| term.clone())),
         VclTerm::Let {
             var,
             ty,
@@ -4453,185 +5041,201 @@ fn subst_term_inner(
             body,
             origin,
         } => {
-            let new_val = subst_term_inner(val, subst, fresh_counter);
+            let new_val = try_subst_term_with_alloc(val, subst, alloc)?;
             let mut inner_subst = subst.clone();
             inner_subst.remove(var);
             let inner_fv = free_vars_of_subst(&inner_subst);
             let new_var = if inner_fv.contains(var) {
-                let fresh = VarId(*fresh_counter);
-                *fresh_counter = fresh_counter.saturating_add(1);
+                let fresh = alloc.alloc()?;
                 inner_subst.insert(*var, VclTerm::var(fresh));
                 fresh
             } else {
                 *var
             };
-            let new_body = subst_term_inner(body, &inner_subst, fresh_counter);
-            VclTerm::Let {
+            let new_body = try_subst_term_with_alloc(body, &inner_subst, alloc)?;
+            Ok(VclTerm::Let {
                 var: new_var,
                 ty: ty.clone(),
                 val: Box::new(new_val),
                 body: Box::new(new_body),
                 origin: origin.clone(),
-            }
+            })
         }
-        VclTerm::Unary { op, expr, origin } => VclTerm::Unary {
+        VclTerm::Unary { op, expr, origin } => Ok(VclTerm::Unary {
             op: *op,
-            expr: Box::new(subst_term_inner(expr, subst, fresh_counter)),
+            expr: Box::new(try_subst_term_with_alloc(expr, subst, alloc)?),
             origin: origin.clone(),
-        },
+        }),
         VclTerm::Binary {
             op,
             lhs,
             rhs,
             origin,
-        } => VclTerm::Binary {
+        } => Ok(VclTerm::Binary {
             op: *op,
-            lhs: Box::new(subst_term_inner(lhs, subst, fresh_counter)),
-            rhs: Box::new(subst_term_inner(rhs, subst, fresh_counter)),
+            lhs: Box::new(try_subst_term_with_alloc(lhs, subst, alloc)?),
+            rhs: Box::new(try_subst_term_with_alloc(rhs, subst, alloc)?),
             origin: origin.clone(),
-        },
+        }),
         VclTerm::If {
             cond,
             then_branch,
             else_branch,
             origin,
-        } => VclTerm::If {
-            cond: Box::new(subst_term_inner(cond, subst, fresh_counter)),
-            then_branch: Box::new(subst_term_inner(then_branch, subst, fresh_counter)),
-            else_branch: Box::new(subst_term_inner(else_branch, subst, fresh_counter)),
+        } => Ok(VclTerm::If {
+            cond: Box::new(try_subst_term_with_alloc(cond, subst, alloc)?),
+            then_branch: Box::new(try_subst_term_with_alloc(then_branch, subst, alloc)?),
+            else_branch: Box::new(try_subst_term_with_alloc(else_branch, subst, alloc)?),
             origin: origin.clone(),
-        },
+        }),
         VclTerm::Call {
             callee,
             args,
             origin,
-        } => VclTerm::Call {
-            callee: *callee,
-            args: args
-                .iter()
-                .map(|a| subst_term_inner(a, subst, fresh_counter))
-                .collect(),
-            origin: origin.clone(),
-        },
-        VclTerm::TupleLit { items, origin } => VclTerm::TupleLit {
-            items: items
-                .iter()
-                .map(|i| subst_term_inner(i, subst, fresh_counter))
-                .collect(),
-            origin: origin.clone(),
-        },
+        } => {
+            let mut new_args = Vec::with_capacity(args.len());
+            for a in args {
+                new_args.push(try_subst_term_with_alloc(a, subst, alloc)?);
+            }
+            Ok(VclTerm::Call {
+                callee: *callee,
+                args: new_args,
+                origin: origin.clone(),
+            })
+        }
+        VclTerm::TupleLit { items, origin } => {
+            let mut new_items = Vec::with_capacity(items.len());
+            for i in items {
+                new_items.push(try_subst_term_with_alloc(i, subst, alloc)?);
+            }
+            Ok(VclTerm::TupleLit {
+                items: new_items,
+                origin: origin.clone(),
+            })
+        }
         VclTerm::TupleProj {
             tuple,
             index,
             origin,
-        } => VclTerm::TupleProj {
-            tuple: Box::new(subst_term_inner(tuple, subst, fresh_counter)),
+        } => Ok(VclTerm::TupleProj {
+            tuple: Box::new(try_subst_term_with_alloc(tuple, subst, alloc)?),
             index: *index,
             origin: origin.clone(),
-        },
+        }),
         VclTerm::SomeLit {
             elem_ty,
             value,
             origin,
-        } => VclTerm::SomeLit {
+        } => Ok(VclTerm::SomeLit {
             elem_ty: elem_ty.clone(),
-            value: Box::new(subst_term_inner(value, subst, fresh_counter)),
+            value: Box::new(try_subst_term_with_alloc(value, subst, alloc)?),
             origin: origin.clone(),
-        },
+        }),
         VclTerm::ListLit {
             elem_ty,
             items,
             origin,
-        } => VclTerm::ListLit {
-            elem_ty: elem_ty.clone(),
-            items: items
-                .iter()
-                .map(|i| subst_term_inner(i, subst, fresh_counter))
-                .collect(),
+        } => {
+            let mut new_items = Vec::with_capacity(items.len());
+            for i in items {
+                new_items.push(try_subst_term_with_alloc(i, subst, alloc)?);
+            }
+            Ok(VclTerm::ListLit {
+                elem_ty: elem_ty.clone(),
+                items: new_items,
+                origin: origin.clone(),
+            })
+        }
+        VclTerm::ListCons { head, tail, origin } => Ok(VclTerm::ListCons {
+            head: Box::new(try_subst_term_with_alloc(head, subst, alloc)?),
+            tail: Box::new(try_subst_term_with_alloc(tail, subst, alloc)?),
             origin: origin.clone(),
-        },
-        VclTerm::ListCons { head, tail, origin } => VclTerm::ListCons {
-            head: Box::new(subst_term_inner(head, subst, fresh_counter)),
-            tail: Box::new(subst_term_inner(tail, subst, fresh_counter)),
-            origin: origin.clone(),
-        },
+        }),
         VclTerm::MapLit {
             key_ty,
             val_ty,
             entries,
             origin,
-        } => VclTerm::MapLit {
-            key_ty: key_ty.clone(),
-            val_ty: val_ty.clone(),
-            entries: entries
-                .iter()
-                .map(|(k, v)| {
-                    (
-                        subst_term_inner(k, subst, fresh_counter),
-                        subst_term_inner(v, subst, fresh_counter),
-                    )
-                })
-                .collect(),
-            origin: origin.clone(),
-        },
-        VclTerm::StructLit { id, fields, origin } => VclTerm::StructLit {
-            id: *id,
-            fields: fields
-                .iter()
-                .map(|f| subst_term_inner(f, subst, fresh_counter))
-                .collect(),
-            origin: origin.clone(),
-        },
+        } => {
+            let mut new_entries = Vec::with_capacity(entries.len());
+            for (k, v) in entries {
+                new_entries.push((
+                    try_subst_term_with_alloc(k, subst, alloc)?,
+                    try_subst_term_with_alloc(v, subst, alloc)?,
+                ));
+            }
+            Ok(VclTerm::MapLit {
+                key_ty: key_ty.clone(),
+                val_ty: val_ty.clone(),
+                entries: new_entries,
+                origin: origin.clone(),
+            })
+        }
+        VclTerm::StructLit { id, fields, origin } => {
+            let mut new_fields = Vec::with_capacity(fields.len());
+            for f in fields {
+                new_fields.push(try_subst_term_with_alloc(f, subst, alloc)?);
+            }
+            Ok(VclTerm::StructLit {
+                id: *id,
+                fields: new_fields,
+                origin: origin.clone(),
+            })
+        }
         VclTerm::FieldProj {
             base,
             field_idx,
             origin,
-        } => VclTerm::FieldProj {
-            base: Box::new(subst_term_inner(base, subst, fresh_counter)),
+        } => Ok(VclTerm::FieldProj {
+            base: Box::new(try_subst_term_with_alloc(base, subst, alloc)?),
             field_idx: *field_idx,
             origin: origin.clone(),
-        },
+        }),
         VclTerm::EnumLit {
             id,
             variant_idx,
             payload,
             origin,
-        } => VclTerm::EnumLit {
-            id: *id,
-            variant_idx: *variant_idx,
-            payload: payload
-                .as_ref()
-                .map(|p| Box::new(subst_term_inner(p, subst, fresh_counter))),
-            origin: origin.clone(),
-        },
+        } => {
+            let new_payload = match payload {
+                Some(p) => Some(Box::new(try_subst_term_with_alloc(p, subst, alloc)?)),
+                None => None,
+            };
+            Ok(VclTerm::EnumLit {
+                id: *id,
+                variant_idx: *variant_idx,
+                payload: new_payload,
+                origin: origin.clone(),
+            })
+        }
         VclTerm::StepContinue {
             ret_ty,
             state_ty,
             state,
             origin,
-        } => VclTerm::StepContinue {
+        } => Ok(VclTerm::StepContinue {
             ret_ty: ret_ty.clone(),
             state_ty: state_ty.clone(),
-            state: Box::new(subst_term_inner(state, subst, fresh_counter)),
+            state: Box::new(try_subst_term_with_alloc(state, subst, alloc)?),
             origin: origin.clone(),
-        },
+        }),
         VclTerm::StepReturn {
             ret_ty,
             state_ty,
             value,
             origin,
-        } => VclTerm::StepReturn {
+        } => Ok(VclTerm::StepReturn {
             ret_ty: ret_ty.clone(),
             state_ty: state_ty.clone(),
-            value: Box::new(subst_term_inner(value, subst, fresh_counter)),
+            value: Box::new(try_subst_term_with_alloc(value, subst, alloc)?),
             origin: origin.clone(),
-        },
+        }),
         VclTerm::Match {
             scrutinee,
             arms,
             origin,
         } => {
-            let new_scrut = subst_term_inner(scrutinee, subst, fresh_counter);
+            let new_scrut = try_subst_term_with_alloc(scrutinee, subst, alloc)?;
             let mut new_arms = Vec::with_capacity(arms.len());
             for arm in arms {
                 let mut pat_vars = BTreeSet::new();
@@ -4641,253 +5245,262 @@ fn subst_term_inner(
                     inner_subst.remove(pv);
                 }
                 let avoid = free_vars_of_subst(&inner_subst);
-                let new_pat = rename_pattern_for_capture(
-                    &arm.pattern,
-                    &avoid,
-                    &mut inner_subst,
-                    fresh_counter,
-                );
-                let new_guard = arm
-                    .guard
-                    .as_ref()
-                    .map(|g| subst_term_inner(g, &inner_subst, fresh_counter));
-                let new_body = subst_term_inner(&arm.body, &inner_subst, fresh_counter);
+                let new_pat =
+                    try_rename_pattern_for_capture(&arm.pattern, &avoid, &mut inner_subst, alloc)?;
+                let new_guard = match &arm.guard {
+                    Some(g) => Some(try_subst_term_with_alloc(g, &inner_subst, alloc)?),
+                    None => None,
+                };
+                let new_body = try_subst_term_with_alloc(&arm.body, &inner_subst, alloc)?;
                 new_arms.push(VclMatchArm {
                     pattern: new_pat,
                     guard: new_guard,
                     body: new_body,
                 });
             }
-            VclTerm::Match {
+            Ok(VclTerm::Match {
                 scrutinee: Box::new(new_scrut),
                 arms: new_arms,
                 origin: origin.clone(),
-            }
+            })
         }
-        VclTerm::Container { op, origin } => VclTerm::Container {
-            op: subst_container_op(op, subst, fresh_counter),
+        VclTerm::Container { op, origin } => Ok(VclTerm::Container {
+            op: try_subst_container_op(op, subst, alloc)?,
             origin: origin.clone(),
-        },
+        }),
         VclTerm::FoldUntil {
             coll,
             init,
             step_def,
             env_args,
             origin,
-        } => VclTerm::FoldUntil {
-            coll: Box::new(subst_term_inner(coll, subst, fresh_counter)),
-            init: Box::new(subst_term_inner(init, subst, fresh_counter)),
-            step_def: *step_def,
-            env_args: env_args
-                .iter()
-                .map(|a| subst_term_inner(a, subst, fresh_counter))
-                .collect(),
-            origin: origin.clone(),
-        },
+        } => {
+            let mut new_env = Vec::with_capacity(env_args.len());
+            for a in env_args {
+                new_env.push(try_subst_term_with_alloc(a, subst, alloc)?);
+            }
+            Ok(VclTerm::FoldUntil {
+                coll: Box::new(try_subst_term_with_alloc(coll, subst, alloc)?),
+                init: Box::new(try_subst_term_with_alloc(init, subst, alloc)?),
+                step_def: *step_def,
+                env_args: new_env,
+                origin: origin.clone(),
+            })
+        }
         VclTerm::ListFold {
             coll,
             init,
             step_def,
             env_args,
             origin,
-        } => VclTerm::ListFold {
-            coll: Box::new(subst_term_inner(coll, subst, fresh_counter)),
-            init: Box::new(subst_term_inner(init, subst, fresh_counter)),
-            step_def: *step_def,
-            env_args: env_args
-                .iter()
-                .map(|a| subst_term_inner(a, subst, fresh_counter))
-                .collect(),
-            origin: origin.clone(),
-        },
+        } => {
+            let mut new_env = Vec::with_capacity(env_args.len());
+            for a in env_args {
+                new_env.push(try_subst_term_with_alloc(a, subst, alloc)?);
+            }
+            Ok(VclTerm::ListFold {
+                coll: Box::new(try_subst_term_with_alloc(coll, subst, alloc)?),
+                init: Box::new(try_subst_term_with_alloc(init, subst, alloc)?),
+                step_def: *step_def,
+                env_args: new_env,
+                origin: origin.clone(),
+            })
+        }
         VclTerm::ListMap {
             list,
             map_def,
             env_args,
             origin,
-        } => VclTerm::ListMap {
-            list: Box::new(subst_term_inner(list, subst, fresh_counter)),
-            map_def: *map_def,
-            env_args: env_args
-                .iter()
-                .map(|a| subst_term_inner(a, subst, fresh_counter))
-                .collect(),
-            origin: origin.clone(),
-        },
+        } => {
+            let mut new_env = Vec::with_capacity(env_args.len());
+            for a in env_args {
+                new_env.push(try_subst_term_with_alloc(a, subst, alloc)?);
+            }
+            Ok(VclTerm::ListMap {
+                list: Box::new(try_subst_term_with_alloc(list, subst, alloc)?),
+                map_def: *map_def,
+                env_args: new_env,
+                origin: origin.clone(),
+            })
+        }
         VclTerm::ListFilter {
             list,
             pred_def,
             env_args,
             origin,
-        } => VclTerm::ListFilter {
-            list: Box::new(subst_term_inner(list, subst, fresh_counter)),
-            pred_def: *pred_def,
-            env_args: env_args
-                .iter()
-                .map(|a| subst_term_inner(a, subst, fresh_counter))
-                .collect(),
-            origin: origin.clone(),
-        },
+        } => {
+            let mut new_env = Vec::with_capacity(env_args.len());
+            for a in env_args {
+                new_env.push(try_subst_term_with_alloc(a, subst, alloc)?);
+            }
+            Ok(VclTerm::ListFilter {
+                list: Box::new(try_subst_term_with_alloc(list, subst, alloc)?),
+                pred_def: *pred_def,
+                env_args: new_env,
+                origin: origin.clone(),
+            })
+        }
         VclTerm::MapMapValues {
             map,
             map_def,
             env_args,
             origin,
-        } => VclTerm::MapMapValues {
-            map: Box::new(subst_term_inner(map, subst, fresh_counter)),
-            map_def: *map_def,
-            env_args: env_args
-                .iter()
-                .map(|a| subst_term_inner(a, subst, fresh_counter))
-                .collect(),
-            origin: origin.clone(),
-        },
+        } => {
+            let mut new_env = Vec::with_capacity(env_args.len());
+            for a in env_args {
+                new_env.push(try_subst_term_with_alloc(a, subst, alloc)?);
+            }
+            Ok(VclTerm::MapMapValues {
+                map: Box::new(try_subst_term_with_alloc(map, subst, alloc)?),
+                map_def: *map_def,
+                env_args: new_env,
+                origin: origin.clone(),
+            })
+        }
     }
 }
 
-fn subst_container_op(
+fn try_subst_container_op(
     op: &VclContainerOp,
     subst: &BTreeMap<VarId, VclTerm>,
-    fresh_counter: &mut u32,
-) -> VclContainerOp {
-    let sub = |t: &VclTerm, fc: &mut u32| Box::new(subst_term_inner(t, subst, fc));
-    match op {
+    alloc: &mut FreshVarAllocator,
+) -> Result<VclContainerOp, KernelError> {
+    let sub = |t: &VclTerm, a: &mut FreshVarAllocator| -> Result<Box<VclTerm>, KernelError> {
+        Ok(Box::new(try_subst_term_with_alloc(t, subst, a)?))
+    };
+    Ok(match op {
         VclContainerOp::ListConcat { lhs, rhs } => VclContainerOp::ListConcat {
-            lhs: sub(lhs, fresh_counter),
-            rhs: sub(rhs, fresh_counter),
+            lhs: sub(lhs, alloc)?,
+            rhs: sub(rhs, alloc)?,
         },
         VclContainerOp::ListLen { list } => VclContainerOp::ListLen {
-            list: sub(list, fresh_counter),
+            list: sub(list, alloc)?,
         },
         VclContainerOp::ListGet { list, index } => VclContainerOp::ListGet {
-            list: sub(list, fresh_counter),
-            index: sub(index, fresh_counter),
+            list: sub(list, alloc)?,
+            index: sub(index, alloc)?,
         },
         VclContainerOp::ListContains { list, elem } => VclContainerOp::ListContains {
-            list: sub(list, fresh_counter),
-            elem: sub(elem, fresh_counter),
+            list: sub(list, alloc)?,
+            elem: sub(elem, alloc)?,
         },
         VclContainerOp::ListPush { list, elem } => VclContainerOp::ListPush {
-            list: sub(list, fresh_counter),
-            elem: sub(elem, fresh_counter),
+            list: sub(list, alloc)?,
+            elem: sub(elem, alloc)?,
         },
         VclContainerOp::ListSumInt { list } => VclContainerOp::ListSumInt {
-            list: sub(list, fresh_counter),
+            list: sub(list, alloc)?,
         },
         VclContainerOp::MapLen { map } => VclContainerOp::MapLen {
-            map: sub(map, fresh_counter),
+            map: sub(map, alloc)?,
         },
         VclContainerOp::MapContains { map, key } => VclContainerOp::MapContains {
-            map: sub(map, fresh_counter),
-            key: sub(key, fresh_counter),
+            map: sub(map, alloc)?,
+            key: sub(key, alloc)?,
         },
         VclContainerOp::MapGet { map, key } => VclContainerOp::MapGet {
-            map: sub(map, fresh_counter),
-            key: sub(key, fresh_counter),
+            map: sub(map, alloc)?,
+            key: sub(key, alloc)?,
         },
         VclContainerOp::MapSet { map, key, val } => VclContainerOp::MapSet {
-            map: sub(map, fresh_counter),
-            key: sub(key, fresh_counter),
-            val: sub(val, fresh_counter),
+            map: sub(map, alloc)?,
+            key: sub(key, alloc)?,
+            val: sub(val, alloc)?,
         },
         VclContainerOp::MapRemove { map, key } => VclContainerOp::MapRemove {
-            map: sub(map, fresh_counter),
-            key: sub(key, fresh_counter),
+            map: sub(map, alloc)?,
+            key: sub(key, alloc)?,
         },
         VclContainerOp::MapKeys { map } => VclContainerOp::MapKeys {
-            map: sub(map, fresh_counter),
+            map: sub(map, alloc)?,
         },
         VclContainerOp::MapValues { map } => VclContainerOp::MapValues {
-            map: sub(map, fresh_counter),
+            map: sub(map, alloc)?,
         },
-    }
+    })
 }
 
 // -----------------------------------------------------------------------------
-// Max VarId Scanning (for guaranteed-fresh variable generation)
+// All-VarId Collection (free + bound) for FreshVarAllocator Reservation
 // -----------------------------------------------------------------------------
 
-fn max_var_id_in_match_split_arm(
+fn collect_context_vars(
     scope: &BTreeMap<VarId, VclType>,
     hyps: &BTreeMap<String, VclProp>,
-    scrutinee: &VclTerm,
-    arm: &MatchSplitArm,
-) -> u32 {
-    let mut m = scope.keys().map(|v| v.0).max().unwrap_or(0);
+    out: &mut BTreeSet<VarId>,
+) {
+    out.extend(scope.keys().copied());
     for p in hyps.values() {
-        m = m.max(max_var_id_prop(p));
-    }
-    m = m.max(max_var_id_term(scrutinee));
-    m = m.max(max_var_id_pattern(&arm.pattern));
-    m = m.max(max_var_id_step(&arm.proof));
-    m
-}
-
-fn max_var_id_pattern(pat: &VclPattern) -> u32 {
-    match pat {
-        VclPattern::Wildcard | VclPattern::Lit(_) | VclPattern::OptionNone => 0,
-        VclPattern::Bind(v) => v.0,
-        VclPattern::Tuple(ps) => ps.iter().map(max_var_id_pattern).max().unwrap_or(0),
-        VclPattern::OptionSome(p) | VclPattern::StepContinue(p) | VclPattern::StepReturn(p) => {
-            max_var_id_pattern(p)
-        }
-        VclPattern::EnumVariant { payload, .. } => {
-            payload.as_deref().map(max_var_id_pattern).unwrap_or(0)
-        }
+        collect_all_vars_prop(p, out);
     }
 }
 
-fn max_var_id_term(term: &VclTerm) -> u32 {
+fn collect_all_vars_term(term: &VclTerm, out: &mut BTreeSet<VarId>) {
     match term {
-        VclTerm::Lit { .. } | VclTerm::NoneLit { .. } => 0,
-        VclTerm::Var { id, .. } => id.0,
+        VclTerm::Lit { .. } | VclTerm::NoneLit { .. } => {}
+        VclTerm::Var { id, .. } => {
+            out.insert(*id);
+        }
         VclTerm::Let { var, val, body, .. } => {
-            var.0.max(max_var_id_term(val)).max(max_var_id_term(body))
+            out.insert(*var);
+            collect_all_vars_term(val, out);
+            collect_all_vars_term(body, out);
         }
         VclTerm::Unary { expr, .. }
         | VclTerm::TupleProj { tuple: expr, .. }
         | VclTerm::SomeLit { value: expr, .. }
         | VclTerm::FieldProj { base: expr, .. }
         | VclTerm::StepContinue { state: expr, .. }
-        | VclTerm::StepReturn { value: expr, .. } => max_var_id_term(expr),
+        | VclTerm::StepReturn { value: expr, .. } => collect_all_vars_term(expr, out),
         VclTerm::Binary { lhs, rhs, .. }
         | VclTerm::ListCons {
             head: lhs,
             tail: rhs,
             ..
-        } => max_var_id_term(lhs).max(max_var_id_term(rhs)),
+        } => {
+            collect_all_vars_term(lhs, out);
+            collect_all_vars_term(rhs, out);
+        }
         VclTerm::If {
             cond,
             then_branch,
             else_branch,
             ..
-        } => max_var_id_term(cond)
-            .max(max_var_id_term(then_branch))
-            .max(max_var_id_term(else_branch)),
+        } => {
+            collect_all_vars_term(cond, out);
+            collect_all_vars_term(then_branch, out);
+            collect_all_vars_term(else_branch, out);
+        }
         VclTerm::Call { args, .. }
         | VclTerm::TupleLit { items: args, .. }
         | VclTerm::ListLit { items: args, .. }
         | VclTerm::StructLit { fields: args, .. } => {
-            args.iter().map(max_var_id_term).max().unwrap_or(0)
+            for a in args {
+                collect_all_vars_term(a, out);
+            }
         }
-        VclTerm::MapLit { entries, .. } => entries
-            .iter()
-            .map(|(k, v)| max_var_id_term(k).max(max_var_id_term(v)))
-            .max()
-            .unwrap_or(0),
-        VclTerm::EnumLit { payload, .. } => payload.as_deref().map(max_var_id_term).unwrap_or(0),
+        VclTerm::MapLit { entries, .. } => {
+            for (k, v) in entries {
+                collect_all_vars_term(k, out);
+                collect_all_vars_term(v, out);
+            }
+        }
+        VclTerm::EnumLit { payload, .. } => {
+            if let Some(p) = payload {
+                collect_all_vars_term(p, out);
+            }
+        }
         VclTerm::Match {
             scrutinee, arms, ..
         } => {
-            let mut m = max_var_id_term(scrutinee);
+            collect_all_vars_term(scrutinee, out);
             for arm in arms {
-                m = m.max(max_var_id_pattern(&arm.pattern));
+                collect_pattern_vars(&arm.pattern, out);
                 if let Some(g) = &arm.guard {
-                    m = m.max(max_var_id_term(g));
+                    collect_all_vars_term(g, out);
                 }
-                m = m.max(max_var_id_term(&arm.body));
+                collect_all_vars_term(&arm.body, out);
             }
-            m
         }
         VclTerm::Container { op, .. } => match op {
             VclContainerOp::ListConcat { lhs: a, rhs: b }
@@ -4897,16 +5510,19 @@ fn max_var_id_term(term: &VclTerm) -> u32 {
             | VclContainerOp::MapContains { map: a, key: b }
             | VclContainerOp::MapGet { map: a, key: b }
             | VclContainerOp::MapRemove { map: a, key: b } => {
-                max_var_id_term(a).max(max_var_id_term(b))
+                collect_all_vars_term(a, out);
+                collect_all_vars_term(b, out);
             }
             VclContainerOp::ListLen { list: a }
             | VclContainerOp::ListSumInt { list: a }
             | VclContainerOp::MapLen { map: a }
             | VclContainerOp::MapKeys { map: a }
-            | VclContainerOp::MapValues { map: a } => max_var_id_term(a),
-            VclContainerOp::MapSet { map, key, val } => max_var_id_term(map)
-                .max(max_var_id_term(key))
-                .max(max_var_id_term(val)),
+            | VclContainerOp::MapValues { map: a } => collect_all_vars_term(a, out),
+            VclContainerOp::MapSet { map, key, val } => {
+                collect_all_vars_term(map, out);
+                collect_all_vars_term(key, out);
+                collect_all_vars_term(val, out);
+            }
         },
         VclTerm::FoldUntil {
             coll,
@@ -4919,110 +5535,159 @@ fn max_var_id_term(term: &VclTerm) -> u32 {
             init,
             env_args,
             ..
-        } => max_var_id_term(coll)
-            .max(max_var_id_term(init))
-            .max(env_args.iter().map(max_var_id_term).max().unwrap_or(0)),
+        } => {
+            collect_all_vars_term(coll, out);
+            collect_all_vars_term(init, out);
+            for a in env_args {
+                collect_all_vars_term(a, out);
+            }
+        }
         VclTerm::ListMap { list, env_args, .. } | VclTerm::ListFilter { list, env_args, .. } => {
-            max_var_id_term(list).max(env_args.iter().map(max_var_id_term).max().unwrap_or(0))
+            collect_all_vars_term(list, out);
+            for a in env_args {
+                collect_all_vars_term(a, out);
+            }
         }
         VclTerm::MapMapValues { map, env_args, .. } => {
-            max_var_id_term(map).max(env_args.iter().map(max_var_id_term).max().unwrap_or(0))
+            collect_all_vars_term(map, out);
+            for a in env_args {
+                collect_all_vars_term(a, out);
+            }
         }
     }
 }
 
-fn max_var_id_prop(prop: &VclProp) -> u32 {
+fn collect_all_vars_prop(prop: &VclProp, out: &mut BTreeSet<VarId>) {
     match prop {
-        VclProp::Eq(a, b) => max_var_id_term(a).max(max_var_id_term(b)),
-        VclProp::BoolTrue(t) => max_var_id_term(t),
-        VclProp::Not(p) => max_var_id_prop(p),
-        VclProp::And(a, b) | VclProp::Implies(a, b) => max_var_id_prop(a).max(max_var_id_prop(b)),
-        VclProp::Forall { var, body, .. } => var.0.max(max_var_id_prop(body)),
+        VclProp::Eq(a, b) => {
+            collect_all_vars_term(a, out);
+            collect_all_vars_term(b, out);
+        }
+        VclProp::BoolTrue(t) => collect_all_vars_term(t, out),
+        VclProp::Not(p) => collect_all_vars_prop(p, out),
+        VclProp::And(a, b) | VclProp::Implies(a, b) => {
+            collect_all_vars_prop(a, out);
+            collect_all_vars_prop(b, out);
+        }
+        VclProp::Forall { var, body, .. } => {
+            out.insert(*var);
+            collect_all_vars_prop(body, out);
+        }
     }
 }
 
-fn max_var_id_step(step: &ProofStep) -> u32 {
+fn collect_all_vars_step(step: &ProofStep, out: &mut BTreeSet<VarId>) {
     match step {
-        ProofStep::Refl(t) => max_var_id_term(t),
+        ProofStep::Refl(t) => collect_all_vars_term(t, out),
         ProofStep::Sym(p)
         | ProofStep::BoolTrueIntro(p)
         | ProofStep::BoolTrueElim(p)
         | ProofStep::BoolEqElim(p)
         | ProofStep::BoolEqIntro(p)
         | ProofStep::AndElimLeft(p)
-        | ProofStep::AndElimRight(p) => max_var_id_step(p),
+        | ProofStep::AndElimRight(p) => collect_all_vars_step(p, out),
         ProofStep::Trans(a, b) | ProofStep::AndIntro(a, b) => {
-            max_var_id_step(a).max(max_var_id_step(b))
+            collect_all_vars_step(a, out);
+            collect_all_vars_step(b, out);
         }
         ProofStep::Cong { template, holes } => {
-            let mut m = max_var_id_term(template);
+            collect_all_vars_term(template, out);
             for (v, p) in holes {
-                m = m.max(v.0).max(max_var_id_step(p));
+                out.insert(*v);
+                collect_all_vars_step(p, out);
             }
-            m
         }
-        ProofStep::EvalEq { lhs, rhs } => max_var_id_term(lhs).max(max_var_id_term(rhs)),
-        ProofStep::StepReduce { from, to, .. } => max_var_id_term(from).max(max_var_id_term(to)),
-        ProofStep::Assume(_) => 0,
+        ProofStep::EvalEq { lhs, rhs } => {
+            collect_all_vars_term(lhs, out);
+            collect_all_vars_term(rhs, out);
+        }
+        ProofStep::StepReduce { from, to, .. } => {
+            collect_all_vars_term(from, out);
+            collect_all_vars_term(to, out);
+        }
+        ProofStep::Assume(_) => {}
         ProofStep::ImplIntro {
             antecedent, body, ..
-        } => max_var_id_prop(antecedent).max(max_var_id_step(body)),
-        ProofStep::ModusPonens { imp, ant } => max_var_id_step(imp).max(max_var_id_step(ant)),
-        ProofStep::ForallIntro { var, body, .. } => var.0.max(max_var_id_step(body)),
+        } => {
+            collect_all_vars_prop(antecedent, out);
+            collect_all_vars_step(body, out);
+        }
+        ProofStep::ModusPonens { imp, ant } => {
+            collect_all_vars_step(imp, out);
+            collect_all_vars_step(ant, out);
+        }
+        ProofStep::ForallIntro { var, body, .. } => {
+            out.insert(*var);
+            collect_all_vars_step(body, out);
+        }
         ProofStep::ForallElim {
             forall_proof,
             witness,
-        } => max_var_id_step(forall_proof).max(max_var_id_term(witness)),
+        } => {
+            collect_all_vars_step(forall_proof, out);
+            collect_all_vars_term(witness, out);
+        }
         ProofStep::Cut {
             prop, proof, cont, ..
-        } => max_var_id_prop(prop)
-            .max(max_var_id_step(proof))
-            .max(max_var_id_step(cont)),
-        ProofStep::UseLemma { args, .. } => args.iter().map(max_var_id_term).max().unwrap_or(0),
+        } => {
+            collect_all_vars_prop(prop, out);
+            collect_all_vars_step(proof, out);
+            collect_all_vars_step(cont, out);
+        }
+        ProofStep::UseLemma { args, .. } => {
+            for a in args {
+                collect_all_vars_term(a, out);
+            }
+        }
         ProofStep::Contradiction {
             hyp_a,
             hyp_b,
             target,
-        } => max_var_id_step(hyp_a)
-            .max(max_var_id_step(hyp_b))
-            .max(max_var_id_prop(target)),
+        } => {
+            collect_all_vars_step(hyp_a, out);
+            collect_all_vars_step(hyp_b, out);
+            collect_all_vars_prop(target, out);
+        }
         ProofStep::CaseSplit {
             cond,
             then_proof,
             else_proof,
             ..
-        } => max_var_id_term(cond)
-            .max(max_var_id_step(then_proof))
-            .max(max_var_id_step(else_proof)),
+        } => {
+            collect_all_vars_term(cond, out);
+            collect_all_vars_step(then_proof, out);
+            collect_all_vars_step(else_proof, out);
+        }
         ProofStep::MatchSplit { scrutinee, arms } => {
-            let mut m = max_var_id_term(scrutinee);
+            collect_all_vars_term(scrutinee, out);
             for a in arms {
-                m = m
-                    .max(max_var_id_pattern(&a.pattern))
-                    .max(max_var_id_step(&a.proof));
+                collect_pattern_vars(&a.pattern, out);
+                collect_all_vars_step(&a.proof, out);
             }
-            m
         }
         ProofStep::DefUnfold {
             args,
             precond_proofs,
             ..
-        } => args.iter().map(max_var_id_term).max().unwrap_or(0).max(
-            precond_proofs
-                .iter()
-                .map(max_var_id_step)
-                .max()
-                .unwrap_or(0),
-        ),
+        } => {
+            for a in args {
+                collect_all_vars_term(a, out);
+            }
+            for p in precond_proofs {
+                collect_all_vars_step(p, out);
+            }
+        }
         ProofStep::Rewrite {
             eq_proof,
             base_proof,
             result_prop,
             ..
-        } => max_var_id_step(eq_proof)
-            .max(max_var_id_step(base_proof))
-            .max(max_var_id_prop(result_prop)),
-        ProofStep::LinearArith { goal, .. } => max_var_id_prop(goal),
+        } => {
+            collect_all_vars_step(eq_proof, out);
+            collect_all_vars_step(base_proof, out);
+            collect_all_vars_prop(result_prop, out);
+        }
+        ProofStep::LinearArith { goal, .. } => collect_all_vars_prop(goal, out),
         ProofStep::ListInduct {
             var,
             predicate,
@@ -5031,13 +5696,14 @@ fn max_var_id_step(step: &ProofStep) -> u32 {
             tail_var,
             step,
             ..
-        } => var
-            .0
-            .max(head_var.0)
-            .max(tail_var.0)
-            .max(max_var_id_prop(predicate))
-            .max(max_var_id_step(base))
-            .max(max_var_id_step(step)),
+        } => {
+            out.insert(*var);
+            out.insert(*head_var);
+            out.insert(*tail_var);
+            collect_all_vars_prop(predicate, out);
+            collect_all_vars_step(base, out);
+            collect_all_vars_step(step, out);
+        }
         ProofStep::MapInduct {
             var,
             predicate,
@@ -5047,14 +5713,15 @@ fn max_var_id_step(step: &ProofStep) -> u32 {
             val_var,
             step,
             ..
-        } => var
-            .0
-            .max(rest_var.0)
-            .max(key_var.0)
-            .max(val_var.0)
-            .max(max_var_id_prop(predicate))
-            .max(max_var_id_step(base))
-            .max(max_var_id_step(step)),
+        } => {
+            out.insert(*var);
+            out.insert(*rest_var);
+            out.insert(*key_var);
+            out.insert(*val_var);
+            collect_all_vars_prop(predicate, out);
+            collect_all_vars_step(base, out);
+            collect_all_vars_step(step, out);
+        }
     }
 }
 
@@ -5931,6 +6598,442 @@ fn encode_def(def: &VclDef, out: &mut Vec<u8>) {
         }
     }
     encode_term_canon(&def.body, &empty, &mut next_idx, out);
+}
+
+fn encode_def_ref_env(callee: DefId, env: &AdmittedEnv, out: &mut Vec<u8>) {
+    if let Some(adef) = env.get(callee) {
+        out.push(1);
+        push_bytes(out, adef.digest.as_bytes());
+    } else {
+        out.push(0);
+        push_u32(out, callee.0);
+    }
+}
+
+fn encode_term_alpha_canon_env(
+    term: &VclTerm,
+    env: &AdmittedEnv,
+    bound: &BTreeMap<VarId, u32>,
+    next_idx: &mut u32,
+    out: &mut Vec<u8>,
+) {
+    match term {
+        VclTerm::Lit { value, .. } => {
+            out.push(0);
+            encode_value_canon(value, out);
+        }
+        VclTerm::Var { id, .. } => {
+            if let Some(&bidx) = bound.get(id) {
+                out.push(1);
+                push_u32(out, bidx);
+            } else {
+                out.push(2);
+                push_u32(out, id.0);
+            }
+        }
+        VclTerm::Let {
+            var, ty, val, body, ..
+        } => {
+            out.push(3);
+            encode_type_canon(ty, out);
+            encode_term_alpha_canon_env(val, env, bound, next_idx, out);
+            let idx = *next_idx;
+            *next_idx += 1;
+            let mut inner = bound.clone();
+            inner.insert(*var, idx);
+            encode_term_alpha_canon_env(body, env, &inner, next_idx, out);
+        }
+        VclTerm::Unary { op, expr, .. } => {
+            out.push(4);
+            out.push(match op {
+                VclUnaryOp::Neg => 0,
+                VclUnaryOp::Not => 1,
+            });
+            encode_term_alpha_canon_env(expr, env, bound, next_idx, out);
+        }
+        VclTerm::Binary { op, lhs, rhs, .. } => {
+            out.push(5);
+            out.push(match op {
+                VclBinOp::Add => 0,
+                VclBinOp::Sub => 1,
+                VclBinOp::Mul => 2,
+                VclBinOp::Div => 3,
+                VclBinOp::Mod => 4,
+                VclBinOp::Eq => 5,
+                VclBinOp::Ne => 6,
+                VclBinOp::Lt => 7,
+                VclBinOp::Le => 8,
+                VclBinOp::Gt => 9,
+                VclBinOp::Ge => 10,
+            });
+            encode_term_alpha_canon_env(lhs, env, bound, next_idx, out);
+            encode_term_alpha_canon_env(rhs, env, bound, next_idx, out);
+        }
+        VclTerm::If {
+            cond,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            out.push(6);
+            encode_term_alpha_canon_env(cond, env, bound, next_idx, out);
+            encode_term_alpha_canon_env(then_branch, env, bound, next_idx, out);
+            encode_term_alpha_canon_env(else_branch, env, bound, next_idx, out);
+        }
+        VclTerm::Call { callee, args, .. } => {
+            out.push(7);
+            encode_def_ref_env(*callee, env, out);
+            push_usize(out, args.len());
+            for a in args {
+                encode_term_alpha_canon_env(a, env, bound, next_idx, out);
+            }
+        }
+        VclTerm::TupleLit { items, .. } => {
+            out.push(8);
+            push_usize(out, items.len());
+            for i in items {
+                encode_term_alpha_canon_env(i, env, bound, next_idx, out);
+            }
+        }
+        VclTerm::TupleProj { tuple, index, .. } => {
+            out.push(9);
+            push_usize(out, *index);
+            encode_term_alpha_canon_env(tuple, env, bound, next_idx, out);
+        }
+        VclTerm::SomeLit { elem_ty, value, .. } => {
+            out.push(10);
+            encode_type_canon(elem_ty, out);
+            encode_term_alpha_canon_env(value, env, bound, next_idx, out);
+        }
+        VclTerm::NoneLit { elem_ty, .. } => {
+            out.push(11);
+            encode_type_canon(elem_ty, out);
+        }
+        VclTerm::ListLit { elem_ty, items, .. } => {
+            out.push(12);
+            encode_type_canon(elem_ty, out);
+            push_usize(out, items.len());
+            for i in items {
+                encode_term_alpha_canon_env(i, env, bound, next_idx, out);
+            }
+        }
+        VclTerm::ListCons { head, tail, .. } => {
+            out.push(13);
+            encode_term_alpha_canon_env(head, env, bound, next_idx, out);
+            encode_term_alpha_canon_env(tail, env, bound, next_idx, out);
+        }
+        VclTerm::MapLit {
+            key_ty,
+            val_ty,
+            entries,
+            ..
+        } => {
+            out.push(14);
+            encode_type_canon(key_ty, out);
+            encode_type_canon(val_ty, out);
+            push_usize(out, entries.len());
+            for (k, v) in entries {
+                encode_term_alpha_canon_env(k, env, bound, next_idx, out);
+                encode_term_alpha_canon_env(v, env, bound, next_idx, out);
+            }
+        }
+        VclTerm::StructLit { id, fields, .. } => {
+            out.push(15);
+            push_u32(out, id.0);
+            push_usize(out, fields.len());
+            for f in fields {
+                encode_term_alpha_canon_env(f, env, bound, next_idx, out);
+            }
+        }
+        VclTerm::FieldProj {
+            base, field_idx, ..
+        } => {
+            out.push(16);
+            push_usize(out, *field_idx);
+            encode_term_alpha_canon_env(base, env, bound, next_idx, out);
+        }
+        VclTerm::EnumLit {
+            id,
+            variant_idx,
+            payload,
+            ..
+        } => {
+            out.push(17);
+            push_u32(out, id.0);
+            push_usize(out, *variant_idx);
+            match payload {
+                None => out.push(0),
+                Some(p) => {
+                    out.push(1);
+                    encode_term_alpha_canon_env(p, env, bound, next_idx, out);
+                }
+            }
+        }
+        VclTerm::StepContinue {
+            ret_ty,
+            state_ty,
+            state,
+            ..
+        } => {
+            out.push(18);
+            encode_type_canon(ret_ty, out);
+            encode_type_canon(state_ty, out);
+            encode_term_alpha_canon_env(state, env, bound, next_idx, out);
+        }
+        VclTerm::StepReturn {
+            ret_ty,
+            state_ty,
+            value,
+            ..
+        } => {
+            out.push(19);
+            encode_type_canon(ret_ty, out);
+            encode_type_canon(state_ty, out);
+            encode_term_alpha_canon_env(value, env, bound, next_idx, out);
+        }
+        VclTerm::Match {
+            scrutinee, arms, ..
+        } => {
+            out.push(20);
+            encode_term_alpha_canon_env(scrutinee, env, bound, next_idx, out);
+            push_usize(out, arms.len());
+            for arm in arms {
+                let mut inner = bound.clone();
+                encode_pattern_canon(&arm.pattern, &mut inner, next_idx, out);
+                match &arm.guard {
+                    None => out.push(0),
+                    Some(g) => {
+                        out.push(1);
+                        encode_term_alpha_canon_env(g, env, &inner, next_idx, out);
+                    }
+                }
+                encode_term_alpha_canon_env(&arm.body, env, &inner, next_idx, out);
+            }
+        }
+        VclTerm::Container { op, .. } => {
+            out.push(21);
+            match op {
+                VclContainerOp::ListConcat { lhs, rhs } => {
+                    out.push(0);
+                    encode_term_alpha_canon_env(lhs, env, bound, next_idx, out);
+                    encode_term_alpha_canon_env(rhs, env, bound, next_idx, out);
+                }
+                VclContainerOp::ListLen { list } => {
+                    out.push(1);
+                    encode_term_alpha_canon_env(list, env, bound, next_idx, out);
+                }
+                VclContainerOp::ListGet { list, index } => {
+                    out.push(2);
+                    encode_term_alpha_canon_env(list, env, bound, next_idx, out);
+                    encode_term_alpha_canon_env(index, env, bound, next_idx, out);
+                }
+                VclContainerOp::ListContains { list, elem } => {
+                    out.push(3);
+                    encode_term_alpha_canon_env(list, env, bound, next_idx, out);
+                    encode_term_alpha_canon_env(elem, env, bound, next_idx, out);
+                }
+                VclContainerOp::ListPush { list, elem } => {
+                    out.push(4);
+                    encode_term_alpha_canon_env(list, env, bound, next_idx, out);
+                    encode_term_alpha_canon_env(elem, env, bound, next_idx, out);
+                }
+                VclContainerOp::ListSumInt { list } => {
+                    out.push(5);
+                    encode_term_alpha_canon_env(list, env, bound, next_idx, out);
+                }
+                VclContainerOp::MapLen { map } => {
+                    out.push(6);
+                    encode_term_alpha_canon_env(map, env, bound, next_idx, out);
+                }
+                VclContainerOp::MapContains { map, key } => {
+                    out.push(7);
+                    encode_term_alpha_canon_env(map, env, bound, next_idx, out);
+                    encode_term_alpha_canon_env(key, env, bound, next_idx, out);
+                }
+                VclContainerOp::MapGet { map, key } => {
+                    out.push(8);
+                    encode_term_alpha_canon_env(map, env, bound, next_idx, out);
+                    encode_term_alpha_canon_env(key, env, bound, next_idx, out);
+                }
+                VclContainerOp::MapSet { map, key, val } => {
+                    out.push(9);
+                    encode_term_alpha_canon_env(map, env, bound, next_idx, out);
+                    encode_term_alpha_canon_env(key, env, bound, next_idx, out);
+                    encode_term_alpha_canon_env(val, env, bound, next_idx, out);
+                }
+                VclContainerOp::MapRemove { map, key } => {
+                    out.push(10);
+                    encode_term_alpha_canon_env(map, env, bound, next_idx, out);
+                    encode_term_alpha_canon_env(key, env, bound, next_idx, out);
+                }
+                VclContainerOp::MapKeys { map } => {
+                    out.push(11);
+                    encode_term_alpha_canon_env(map, env, bound, next_idx, out);
+                }
+                VclContainerOp::MapValues { map } => {
+                    out.push(12);
+                    encode_term_alpha_canon_env(map, env, bound, next_idx, out);
+                }
+            }
+        }
+        VclTerm::FoldUntil {
+            coll,
+            init,
+            step_def,
+            env_args,
+            ..
+        } => {
+            out.push(22);
+            encode_def_ref_env(*step_def, env, out);
+            encode_term_alpha_canon_env(coll, env, bound, next_idx, out);
+            encode_term_alpha_canon_env(init, env, bound, next_idx, out);
+            push_usize(out, env_args.len());
+            for a in env_args {
+                encode_term_alpha_canon_env(a, env, bound, next_idx, out);
+            }
+        }
+        VclTerm::ListFold {
+            coll,
+            init,
+            step_def,
+            env_args,
+            ..
+        } => {
+            out.push(23);
+            encode_def_ref_env(*step_def, env, out);
+            encode_term_alpha_canon_env(coll, env, bound, next_idx, out);
+            encode_term_alpha_canon_env(init, env, bound, next_idx, out);
+            push_usize(out, env_args.len());
+            for a in env_args {
+                encode_term_alpha_canon_env(a, env, bound, next_idx, out);
+            }
+        }
+        VclTerm::ListMap {
+            list,
+            map_def,
+            env_args,
+            ..
+        } => {
+            out.push(24);
+            encode_def_ref_env(*map_def, env, out);
+            encode_term_alpha_canon_env(list, env, bound, next_idx, out);
+            push_usize(out, env_args.len());
+            for a in env_args {
+                encode_term_alpha_canon_env(a, env, bound, next_idx, out);
+            }
+        }
+        VclTerm::ListFilter {
+            list,
+            pred_def,
+            env_args,
+            ..
+        } => {
+            out.push(25);
+            encode_def_ref_env(*pred_def, env, out);
+            encode_term_alpha_canon_env(list, env, bound, next_idx, out);
+            push_usize(out, env_args.len());
+            for a in env_args {
+                encode_term_alpha_canon_env(a, env, bound, next_idx, out);
+            }
+        }
+        VclTerm::MapMapValues {
+            map,
+            map_def,
+            env_args,
+            ..
+        } => {
+            out.push(26);
+            encode_def_ref_env(*map_def, env, out);
+            encode_term_alpha_canon_env(map, env, bound, next_idx, out);
+            push_usize(out, env_args.len());
+            for a in env_args {
+                encode_term_alpha_canon_env(a, env, bound, next_idx, out);
+            }
+        }
+    }
+}
+
+fn encode_prop_alpha_canon_env(
+    prop: &VclProp,
+    env: &AdmittedEnv,
+    bound: &BTreeMap<VarId, u32>,
+    next_idx: &mut u32,
+    out: &mut Vec<u8>,
+) {
+    match prop {
+        VclProp::Eq(a, b) => {
+            out.push(0);
+            encode_term_alpha_canon_env(a, env, bound, next_idx, out);
+            encode_term_alpha_canon_env(b, env, bound, next_idx, out);
+        }
+        VclProp::BoolTrue(t) => {
+            out.push(1);
+            encode_term_alpha_canon_env(t, env, bound, next_idx, out);
+        }
+        VclProp::Not(p) => {
+            out.push(2);
+            encode_prop_alpha_canon_env(p, env, bound, next_idx, out);
+        }
+        VclProp::And(a, b) => {
+            out.push(3);
+            encode_prop_alpha_canon_env(a, env, bound, next_idx, out);
+            encode_prop_alpha_canon_env(b, env, bound, next_idx, out);
+        }
+        VclProp::Implies(a, b) => {
+            out.push(4);
+            encode_prop_alpha_canon_env(a, env, bound, next_idx, out);
+            encode_prop_alpha_canon_env(b, env, bound, next_idx, out);
+        }
+        VclProp::Forall { var, ty, body } => {
+            out.push(5);
+            encode_type_canon(ty, out);
+            let idx = *next_idx;
+            *next_idx += 1;
+            let mut inner = bound.clone();
+            inner.insert(*var, idx);
+            encode_prop_alpha_canon_env(body, env, &inner, next_idx, out);
+        }
+    }
+}
+
+/// Compute a deterministic alpha-invariant SHA-256 digest of a `ProofObligation`
+/// covering `VCL_VERSION`, obligation identity (kind, contract/version, law, target/version),
+/// target semantic digest, admitted environment digest, and the alpha-normalized closed goal.
+pub fn compute_obligation_digest(env: &AdmittedEnv, obligation: &ProofObligation) -> String {
+    let mut buf = Vec::new();
+    push_bytes(&mut buf, VCL_VERSION.as_bytes());
+    push_bytes(&mut buf, b":obligation:");
+    buf.push(match obligation.id.property_kind {
+        PropertyKind::ContractLaw => 0,
+        PropertyKind::UserTheorem => 1,
+    });
+    push_bytes(&mut buf, obligation.id.target_name.as_bytes());
+    match &obligation.id.target_version {
+        None => buf.push(0),
+        Some(v) => {
+            buf.push(1);
+            push_bytes(&mut buf, v.as_bytes());
+        }
+    }
+    push_bytes(&mut buf, obligation.id.contract_name.as_bytes());
+    match &obligation.id.contract_version {
+        None => buf.push(0),
+        Some(v) => {
+            buf.push(1);
+            push_bytes(&mut buf, v.as_bytes());
+        }
+    }
+    push_bytes(&mut buf, obligation.id.law_name.as_bytes());
+    encode_def_ref_env(obligation.target_def, env, &mut buf);
+    push_bytes(&mut buf, env.env_digest().as_bytes());
+
+    let mut next_idx = 0u32;
+    let empty = BTreeMap::new();
+    encode_prop_alpha_canon_env(&obligation.goal, env, &empty, &mut next_idx, &mut buf);
+
+    let mut hasher = Sha256::new();
+    hasher.update(&buf);
+    hex_encode(&hasher.finalize())
 }
 
 /// Compute a deterministic SHA-256 digest covering the full `ProofModule`.

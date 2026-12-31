@@ -377,7 +377,7 @@ mod tests {
     fn map_remove_semantics_pretty_serde_and_admit() {
         use std::collections::BTreeMap;
 
-        assert_eq!(VCL_VERSION, "vcl-k1-v1");
+        assert_eq!(VCL_VERSION, "vcl-k1-v2");
 
         let ledger_ty = VclType::Map(Box::new(VclType::U64), Box::new(VclType::Int));
         let remove_def = VclDef {
@@ -1321,7 +1321,7 @@ mod tests {
             rhs: expected_rhs.clone(),
         };
         let cert = check_eval_eq(&env, &ok_goal, 500).expect("batch_ok passes DEC-003");
-        assert_eq!(cert.vcl_version, "vcl-k1-v1");
+        assert_eq!(cert.vcl_version, "vcl-k1-v2");
         assert_eq!(
             cert.canonical_value,
             VclValue::Tuple(vec![VclValue::Bool(true), outcome_reject_val.clone()])
@@ -1653,7 +1653,7 @@ mod tests {
         let certs = check_proof(&env, &proof_mod, 1000).expect("abs_ok proof must verify");
         assert_eq!(certs.len(), 1);
         let cert = &certs[0];
-        assert_eq!(cert.vcl_version, "vcl-k1-v1");
+        assert_eq!(cert.vcl_version, "vcl-k1-v2");
         assert_eq!(cert.theorem_id, "abs_ok::nonneg");
         assert_eq!(cert.target_def, DefId(0));
         assert_eq!(cert.target_name, "abs_ok");
@@ -3777,5 +3777,2366 @@ mod tests {
                 .iter()
                 .any(|r| r == "StepReduce::BoolEqRefl")
         );
+    }
+
+    // =========================================================================
+    // K1.2 Stage A1: Recursive Value Well-Formedness (T26 + composite values)
+    // =========================================================================
+
+    #[test]
+    fn k1_2_stage_a1_recursive_value_well_formedness_and_t26() {
+        use std::collections::BTreeMap;
+
+        let pair_id = StructId(0);
+        let single_id = EnumId(0);
+        let opt_like_id = EnumId(1);
+
+        let base_env = admit_env(&VclEnv {
+            structs: vec![VclStructDecl {
+                id: pair_id,
+                name: "Pair".to_string(),
+                fields: vec![
+                    ("a".to_string(), VclType::Int),
+                    ("b".to_string(), VclType::Bool),
+                ],
+            }],
+            enums: vec![
+                VclEnumDecl {
+                    id: single_id,
+                    name: "Single".to_string(),
+                    variants: vec![("Only".to_string(), None)],
+                },
+                VclEnumDecl {
+                    id: opt_like_id,
+                    name: "Tagged".to_string(),
+                    variants: vec![
+                        ("Empty".to_string(), None),
+                        ("Wrap".to_string(), Some(VclType::Int)),
+                    ],
+                },
+            ],
+            defs: vec![VclDef {
+                id: DefId(0),
+                name: "zero".to_string(),
+                version: None,
+                params: vec![],
+                ret_ty: VclType::Int,
+                requires: None,
+                body: VclTerm::int_lit(0),
+                origin: None,
+            }],
+        })
+        .unwrap();
+
+        // 1. T26: Nonexistent variant index 1 on Single { Only } must be rejected before MatchSplit,
+        // and valid variant index 0 must also fail to prove 0 = 1. Both direct & JSON round-trip agree.
+        for idx in [0usize, 1usize] {
+            let stmt = VclProp::Eq(VclTerm::int_lit(0), VclTerm::int_lit(1));
+            let pm = ProofModule {
+                module_name: "t26_check".to_string(),
+                helper_defs: vec![],
+                lemmas: vec![],
+                theorems: vec![TheoremDecl {
+                    theorem_id: "zero::t26".to_string(),
+                    target_def: DefId(0),
+                    expected_target_digest: None,
+                    params: vec![],
+                    statement: stmt.clone(),
+                    proof: ProofStep::MatchSplit {
+                        scrutinee: VclTerm::Lit {
+                            value: VclValue::Enum {
+                                id: single_id,
+                                variant_idx: idx,
+                                payload: None,
+                            },
+                            origin: None,
+                        },
+                        arms: vec![MatchSplitArm {
+                            pattern: VclPattern::EnumVariant {
+                                enum_id: single_id,
+                                variant_idx: 0,
+                                payload: None,
+                            },
+                            eq_hyp_name: "h".to_string(),
+                            proof: ProofStep::Contradiction {
+                                hyp_a: Box::new(ProofStep::Assume("h".to_string())),
+                                hyp_b: Box::new(ProofStep::Refl(VclTerm::int_lit(0))),
+                                target: stmt,
+                            },
+                        }],
+                    },
+                }],
+            };
+            let direct = check_proof(&base_env, &pm, 2_000);
+            let json = serde_json::to_string(&pm).unwrap();
+            let decoded: ProofModule = serde_json::from_str(&json).unwrap();
+            let rt = check_proof(&base_env, &decoded, 2_000);
+            assert_eq!(direct, rt);
+            assert!(direct.is_err(), "accepted 0 = 1 with Single variant {idx}");
+            if idx == 1 {
+                let err_msg = direct.unwrap_err().to_string();
+                assert!(
+                    err_msg.contains("Enum#0") && err_msg.contains("variant index"),
+                    "expected Enum variant diagnostic, got: {err_msg}"
+                );
+            }
+        }
+
+        // 2. Positive single-variant MatchSplit proof: forall s: Single, s == Single::Only.
+        let s_var = VarId(1);
+        let only_lit = VclTerm::Lit {
+            value: VclValue::Enum {
+                id: single_id,
+                variant_idx: 0,
+                payload: None,
+            },
+            origin: None,
+        };
+        let valid_single_pm = ProofModule {
+            module_name: "single_only_ok".to_string(),
+            helper_defs: vec![],
+            lemmas: vec![],
+            theorems: vec![TheoremDecl {
+                theorem_id: "zero::single_only".to_string(),
+                target_def: DefId(0),
+                expected_target_digest: None,
+                params: vec![(s_var, "s".to_string(), VclType::Enum(single_id))],
+                statement: VclProp::Eq(VclTerm::var(s_var), only_lit.clone()),
+                proof: ProofStep::MatchSplit {
+                    scrutinee: VclTerm::var(s_var),
+                    arms: vec![MatchSplitArm {
+                        pattern: VclPattern::EnumVariant {
+                            enum_id: single_id,
+                            variant_idx: 0,
+                            payload: None,
+                        },
+                        eq_hyp_name: "hs".to_string(),
+                        proof: ProofStep::Trans(
+                            Box::new(ProofStep::Assume("hs".to_string())),
+                            Box::new(ProofStep::EvalEq {
+                                lhs: VclTerm::EnumLit {
+                                    id: single_id,
+                                    variant_idx: 0,
+                                    payload: None,
+                                    origin: None,
+                                },
+                                rhs: only_lit,
+                            }),
+                        ),
+                    }],
+                },
+            }],
+        };
+        assert!(
+            check_proof(&base_env, &valid_single_pm, 2_000).is_ok(),
+            "valid single-variant MatchSplit must pass"
+        );
+
+        // 3. Valid disjoint-constructor Contradiction still works:
+        //    Tagged::Empty == Tagged::Wrap(1) ==> 0 == 1
+        let disjoint_pm = ProofModule {
+            module_name: "disjoint_ok".to_string(),
+            helper_defs: vec![],
+            lemmas: vec![],
+            theorems: vec![TheoremDecl {
+                theorem_id: "zero::disjoint".to_string(),
+                target_def: DefId(0),
+                expected_target_digest: None,
+                params: vec![],
+                statement: VclProp::Implies(
+                    Box::new(VclProp::Eq(
+                        VclTerm::Lit {
+                            value: VclValue::Enum {
+                                id: opt_like_id,
+                                variant_idx: 0,
+                                payload: None,
+                            },
+                            origin: None,
+                        },
+                        VclTerm::Lit {
+                            value: VclValue::Enum {
+                                id: opt_like_id,
+                                variant_idx: 1,
+                                payload: Some(Box::new(VclValue::Int(BigInt::from(1)))),
+                            },
+                            origin: None,
+                        },
+                    )),
+                    Box::new(VclProp::Eq(VclTerm::int_lit(0), VclTerm::int_lit(1))),
+                ),
+                proof: ProofStep::ImplIntro {
+                    hyp_name: "h_bad".to_string(),
+                    antecedent: VclProp::Eq(
+                        VclTerm::Lit {
+                            value: VclValue::Enum {
+                                id: opt_like_id,
+                                variant_idx: 0,
+                                payload: None,
+                            },
+                            origin: None,
+                        },
+                        VclTerm::Lit {
+                            value: VclValue::Enum {
+                                id: opt_like_id,
+                                variant_idx: 1,
+                                payload: Some(Box::new(VclValue::Int(BigInt::from(1)))),
+                            },
+                            origin: None,
+                        },
+                    ),
+                    body: Box::new(ProofStep::Contradiction {
+                        hyp_a: Box::new(ProofStep::Assume("h_bad".to_string())),
+                        hyp_b: Box::new(ProofStep::Refl(VclTerm::int_lit(0))),
+                        target: VclProp::Eq(VclTerm::int_lit(0), VclTerm::int_lit(1)),
+                    }),
+                },
+            }],
+        };
+        assert!(check_proof(&base_env, &disjoint_pm, 2_000).is_ok());
+
+        // 4. Exhaustive invalid composite VclValues rejected across eval_closed, check_proof,
+        //    helper_defs, and VclPattern::Lit.
+        let mut bad_map_key_entry = BTreeMap::new();
+        bad_map_key_entry.insert(VclValue::Bool(true), VclValue::Int(BigInt::from(1)));
+
+        let mut bad_map_val_entry = BTreeMap::new();
+        bad_map_val_entry.insert(VclValue::Int(BigInt::from(1)), VclValue::Bool(false));
+
+        let invalid_values: Vec<(&str, VclValue, &str)> = vec![
+            (
+                "enum_oob",
+                VclValue::Enum {
+                    id: single_id,
+                    variant_idx: 1,
+                    payload: None,
+                },
+                "Enum#0",
+            ),
+            (
+                "enum_unexpected_payload",
+                VclValue::Enum {
+                    id: opt_like_id,
+                    variant_idx: 0,
+                    payload: Some(Box::new(VclValue::Int(BigInt::from(1)))),
+                },
+                "Enum#1::0",
+            ),
+            (
+                "enum_missing_payload",
+                VclValue::Enum {
+                    id: opt_like_id,
+                    variant_idx: 1,
+                    payload: None,
+                },
+                "Enum#1::1",
+            ),
+            (
+                "enum_wrong_payload_ty",
+                VclValue::Enum {
+                    id: opt_like_id,
+                    variant_idx: 1,
+                    payload: Some(Box::new(VclValue::Bool(true))),
+                },
+                "Enum#1::1",
+            ),
+            (
+                "struct_wrong_arity",
+                VclValue::Struct {
+                    id: pair_id,
+                    fields: vec![VclValue::Int(BigInt::from(1))],
+                },
+                "Struct#0",
+            ),
+            (
+                "struct_wrong_field_ty",
+                VclValue::Struct {
+                    id: pair_id,
+                    fields: vec![
+                        VclValue::Int(BigInt::from(1)),
+                        VclValue::Int(BigInt::from(2)),
+                    ],
+                },
+                "Struct#0 field #1",
+            ),
+            (
+                "tuple_nested_bad_enum",
+                VclValue::Tuple(vec![
+                    VclValue::Int(BigInt::from(7)),
+                    VclValue::Enum {
+                        id: single_id,
+                        variant_idx: 2,
+                        payload: None,
+                    },
+                ]),
+                "Tuple element #1",
+            ),
+            (
+                "option_wrong_payload",
+                VclValue::Option {
+                    elem_ty: VclType::Int,
+                    value: Some(Box::new(VclValue::Bool(false))),
+                },
+                "Option::Some",
+            ),
+            (
+                "option_none_unknown_type",
+                VclValue::Option {
+                    elem_ty: VclType::Struct(StructId(99)),
+                    value: None,
+                },
+                "unknown VCL struct",
+            ),
+            (
+                "step_return_wrong_payload",
+                VclValue::Step {
+                    ret_ty: VclType::Int,
+                    state_ty: VclType::Bool,
+                    is_return: true,
+                    payload: Box::new(VclValue::Bool(true)),
+                },
+                "Step::Return",
+            ),
+            (
+                "step_continue_wrong_payload",
+                VclValue::Step {
+                    ret_ty: VclType::Int,
+                    state_ty: VclType::Bool,
+                    is_return: false,
+                    payload: Box::new(VclValue::Int(BigInt::from(3))),
+                },
+                "Step::Continue",
+            ),
+            (
+                "list_wrong_elem",
+                VclValue::List {
+                    elem_ty: VclType::Int,
+                    items: vec![VclValue::Int(BigInt::from(1)), VclValue::Bool(true)],
+                },
+                "List element #1",
+            ),
+            (
+                "map_empty_invalid_key_type",
+                VclValue::Map {
+                    key_ty: VclType::List(Box::new(VclType::Int)),
+                    val_ty: VclType::Int,
+                    entries: BTreeMap::new(),
+                },
+                "invalid Map key type",
+            ),
+            (
+                "map_wrong_key_value",
+                VclValue::Map {
+                    key_ty: VclType::Int,
+                    val_ty: VclType::Int,
+                    entries: bad_map_key_entry,
+                },
+                "Map entry #0 key",
+            ),
+            (
+                "map_wrong_val_value",
+                VclValue::Map {
+                    key_ty: VclType::Int,
+                    val_ty: VclType::Int,
+                    entries: bad_map_val_entry,
+                },
+                "Map entry #0 value",
+            ),
+        ];
+
+        for (label, bad_val, expected_substr) in invalid_values {
+            let lit = VclTerm::Lit {
+                value: bad_val.clone(),
+                origin: None,
+            };
+            // a) eval_closed must reject
+            let err = eval_closed(&base_env, &lit, 100)
+                .expect_err(&format!("eval_closed must reject {label}"));
+            assert!(
+                err.to_string().contains(expected_substr),
+                "{label}: expected '{expected_substr}' in '{err}'"
+            );
+
+            // b) ProofModule Refl must reject (both direct & JSON round-trip)
+            let pm = ProofModule {
+                module_name: format!("bad_val_{label}"),
+                helper_defs: vec![],
+                lemmas: vec![],
+                theorems: vec![TheoremDecl {
+                    theorem_id: format!("zero::{label}"),
+                    target_def: DefId(0),
+                    expected_target_digest: None,
+                    params: vec![],
+                    statement: VclProp::Eq(lit.clone(), lit.clone()),
+                    proof: ProofStep::Refl(lit.clone()),
+                }],
+            };
+            let direct = check_proof(&base_env, &pm, 100);
+            let json = serde_json::to_string(&pm).unwrap();
+            let decoded: ProofModule = serde_json::from_str(&json).unwrap();
+            assert_eq!(check_proof(&base_env, &decoded, 100), direct);
+            assert!(direct.is_err(), "check_proof must reject {label}");
+
+            // c) helper_defs embedding bad_val must be rejected
+            let helper_pm = ProofModule {
+                module_name: format!("bad_helper_{label}"),
+                helper_defs: vec![VclDef {
+                    id: DefId(10),
+                    name: "bad_helper".to_string(),
+                    version: None,
+                    params: vec![],
+                    ret_ty: bad_val.ty(),
+                    requires: None,
+                    body: lit.clone(),
+                    origin: None,
+                }],
+                lemmas: vec![],
+                theorems: vec![TheoremDecl {
+                    theorem_id: format!("zero::helper_{label}"),
+                    target_def: DefId(0),
+                    expected_target_digest: None,
+                    params: vec![],
+                    statement: VclProp::Eq(VclTerm::int_lit(0), VclTerm::int_lit(0)),
+                    proof: ProofStep::Refl(VclTerm::int_lit(0)),
+                }],
+            };
+            assert!(
+                check_proof(&base_env, &helper_pm, 100).is_err(),
+                "helper_defs must reject {label}"
+            );
+
+            // d) VclPattern::Lit embedding bad_val in Match must be rejected
+            let match_term = VclTerm::Match {
+                scrutinee: Box::new(VclTerm::Lit {
+                    value: VclValue::Enum {
+                        id: single_id,
+                        variant_idx: 0,
+                        payload: None,
+                    },
+                    origin: None,
+                }),
+                arms: vec![
+                    VclMatchArm {
+                        pattern: VclPattern::Lit(bad_val),
+                        guard: None,
+                        body: VclTerm::int_lit(0),
+                    },
+                    VclMatchArm {
+                        pattern: VclPattern::Wildcard,
+                        guard: None,
+                        body: VclTerm::int_lit(0),
+                    },
+                ],
+                origin: None,
+            };
+            assert!(
+                eval_closed(&base_env, &match_term, 100).is_err(),
+                "VclPattern::Lit must reject {label}"
+            );
+        }
+
+        // e) Specifically test VclPattern::Lit with matching outer type (`Single`) but invalid variant_idx 1!
+        let bad_pat_match = VclTerm::Match {
+            scrutinee: Box::new(VclTerm::Lit {
+                value: VclValue::Enum {
+                    id: single_id,
+                    variant_idx: 0,
+                    payload: None,
+                },
+                origin: None,
+            }),
+            arms: vec![
+                VclMatchArm {
+                    pattern: VclPattern::Lit(VclValue::Enum {
+                        id: single_id,
+                        variant_idx: 1,
+                        payload: None,
+                    }),
+                    guard: None,
+                    body: VclTerm::int_lit(1),
+                },
+                VclMatchArm {
+                    pattern: VclPattern::Wildcard,
+                    guard: None,
+                    body: VclTerm::int_lit(0),
+                },
+            ],
+            origin: None,
+        };
+        let err = eval_closed(&base_env, &bad_pat_match, 100).unwrap_err();
+        assert!(
+            err.to_string().contains("Enum#0"),
+            "VclPattern::Lit invalid enum variant must report Enum#0, got: {err}"
+        );
+    }
+
+    // =========================================================================
+    // K1.2 Stage A2: Fallible Fresh-Variable Allocator & Capture Avoidance (T27)
+    // =========================================================================
+
+    #[test]
+    fn k1_2_stage_a2_t27_capture_avoidance_and_fresh_allocator() {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let env = admit_env(&VclEnv {
+            enums: vec![VclEnumDecl {
+                id: EnumId(0),
+                name: "PairWrap".to_string(),
+                variants: vec![(
+                    "Both".to_string(),
+                    Some(VclType::Tuple(vec![VclType::Int, VclType::Int])),
+                )],
+            }],
+            defs: vec![
+                VclDef {
+                    id: DefId(0),
+                    name: "zero".to_string(),
+                    version: None,
+                    params: vec![],
+                    ret_ty: VclType::Int,
+                    requires: None,
+                    body: VclTerm::int_lit(0),
+                    origin: None,
+                },
+                VclDef {
+                    id: DefId(1),
+                    name: "step_cont".to_string(),
+                    version: None,
+                    params: vec![
+                        (VarId(1), "st".to_string(), VclType::Int),
+                        (VarId(2), "el".to_string(), VclType::Int),
+                    ],
+                    ret_ty: VclType::Step {
+                        ret_ty: Box::new(VclType::Int),
+                        state_ty: Box::new(VclType::Int),
+                    },
+                    requires: None,
+                    body: VclTerm::StepContinue {
+                        ret_ty: VclType::Int,
+                        state_ty: VclType::Int,
+                        state: Box::new(bin(
+                            VclBinOp::Add,
+                            VclTerm::var(VarId(1)),
+                            VclTerm::var(VarId(2)),
+                        )),
+                        origin: None,
+                    },
+                    origin: None,
+                },
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+
+        // 1. Exact T27 exploit at VarId(2), VarId(u32::MAX - 1), and VarId(u32::MAX) — all rejected!
+        for y in [VarId(2), VarId(u32::MAX - 1), VarId(u32::MAX)] {
+            let x = VarId(1);
+            let local = |body: VclTerm| VclTerm::Let {
+                var: y,
+                ty: VclType::Int,
+                val: Box::new(VclTerm::int_lit(1)),
+                body: Box::new(body),
+                origin: None,
+            };
+            let lemma = LemmaDecl {
+                name: "keep".to_string(),
+                params: vec![(x, "x".to_string(), VclType::Int)],
+                statement: VclProp::Eq(local(VclTerm::var(x)), VclTerm::var(x)),
+                proof: ProofStep::StepReduce {
+                    from: local(VclTerm::var(x)),
+                    to: VclTerm::var(x),
+                    rule: ReduceRule::LetBeta,
+                },
+            };
+            let instance = ProofStep::ForallElim {
+                forall_proof: Box::new(ProofStep::ForallIntro {
+                    var: y,
+                    ty: VclType::Int,
+                    body: Box::new(ProofStep::UseLemma {
+                        name: "keep".to_string(),
+                        args: vec![VclTerm::var(y)],
+                    }),
+                }),
+                witness: VclTerm::int_lit(0),
+            };
+            let beta = ProofStep::StepReduce {
+                from: local(VclTerm::var(y)),
+                to: VclTerm::int_lit(1),
+                rule: ReduceRule::LetBeta,
+            };
+            let pm = ProofModule {
+                module_name: format!("t27_{}", y.0),
+                helper_defs: vec![],
+                lemmas: vec![lemma.clone()],
+                theorems: vec![TheoremDecl {
+                    theorem_id: "zero::t27".to_string(),
+                    target_def: DefId(0),
+                    expected_target_digest: None,
+                    params: vec![],
+                    statement: VclProp::Eq(VclTerm::int_lit(0), VclTerm::int_lit(1)),
+                    proof: ProofStep::Trans(
+                        Box::new(ProofStep::Sym(Box::new(instance.clone()))),
+                        Box::new(beta),
+                    ),
+                }],
+            };
+            let direct = check_proof(&env, &pm, 20_000);
+            let json = serde_json::to_string(&pm).unwrap();
+            let decoded: ProofModule = serde_json::from_str(&json).unwrap();
+            assert_eq!(check_proof(&env, &decoded, 20_000), direct);
+            assert!(direct.is_err(), "T27 must reject 0=1 for {y:?}");
+
+            // Valid non-capturing specialization at y = u32::MAX proves (let z = 1 in 0) = 0!
+            let z = VarId(42);
+            let expected_prop = VclProp::Eq(
+                VclTerm::Let {
+                    var: z,
+                    ty: VclType::Int,
+                    val: Box::new(VclTerm::int_lit(1)),
+                    body: Box::new(VclTerm::int_lit(0)),
+                    origin: None,
+                },
+                VclTerm::int_lit(0),
+            );
+            let ok_pm = ProofModule {
+                module_name: format!("t27_ok_{}", y.0),
+                helper_defs: vec![],
+                lemmas: vec![lemma],
+                theorems: vec![TheoremDecl {
+                    theorem_id: "zero::t27_ok".to_string(),
+                    target_def: DefId(0),
+                    expected_target_digest: None,
+                    params: vec![],
+                    statement: expected_prop,
+                    proof: instance,
+                }],
+            };
+            assert!(
+                check_proof(&env, &ok_pm, 20_000).is_ok(),
+                "non-capturing instantiation at {y:?} must succeed"
+            );
+        }
+
+        // 2. Bounded FreshVarAllocator exhaustion returns Err instead of colliding or panicking.
+        let mut alloc = crate::proof::FreshVarAllocator::with_max_id(
+            BTreeSet::from([VarId(0), VarId(2), VarId(3)]),
+            3,
+        );
+        assert_eq!(alloc.alloc().unwrap(), VarId(1));
+        assert!(
+            matches!(alloc.alloc(), Err(KernelError::ProofRejected { .. })),
+            "exhausted allocator must fail cleanly"
+        );
+
+        // 3. Consecutive allocations at u32::MAX - 1 and u32::MAX:
+        //    (a) FoldUntilCons needs 2 fresh pattern binders when term already uses u32::MAX - 1 and u32::MAX.
+        let h_max = VarId(u32::MAX - 1);
+        let t_max = VarId(u32::MAX);
+        let fold_from = VclTerm::FoldUntil {
+            coll: Box::new(VclTerm::list_cons(VclTerm::var(h_max), VclTerm::var(t_max))),
+            init: Box::new(VclTerm::int_lit(0)),
+            step_def: DefId(1),
+            env_args: vec![],
+            origin: None,
+        };
+        let fold_to = VclTerm::Match {
+            scrutinee: Box::new(VclTerm::Call {
+                callee: DefId(1),
+                args: vec![VclTerm::int_lit(0), VclTerm::var(h_max)],
+                origin: None,
+            }),
+            arms: vec![
+                VclMatchArm {
+                    pattern: VclPattern::StepReturn(Box::new(VclPattern::Bind(VarId(10)))),
+                    guard: None,
+                    body: VclTerm::StepReturn {
+                        ret_ty: VclType::Int,
+                        state_ty: VclType::Int,
+                        value: Box::new(VclTerm::var(VarId(10))),
+                        origin: None,
+                    },
+                },
+                VclMatchArm {
+                    pattern: VclPattern::StepContinue(Box::new(VclPattern::Bind(VarId(11)))),
+                    guard: None,
+                    body: VclTerm::FoldUntil {
+                        coll: Box::new(VclTerm::var(t_max)),
+                        init: Box::new(VclTerm::var(VarId(11))),
+                        step_def: DefId(1),
+                        env_args: vec![],
+                        origin: None,
+                    },
+                },
+            ],
+            origin: None,
+        };
+        let fold_pm = ProofModule {
+            module_name: "fold_max_ids".to_string(),
+            helper_defs: vec![],
+            lemmas: vec![],
+            theorems: vec![TheoremDecl {
+                theorem_id: "step_cont::fold_max".to_string(),
+                target_def: DefId(1),
+                expected_target_digest: None,
+                params: vec![
+                    (h_max, "h".to_string(), VclType::Int),
+                    (
+                        t_max,
+                        "t".to_string(),
+                        VclType::List(Box::new(VclType::Int)),
+                    ),
+                ],
+                statement: VclProp::Eq(fold_from.clone(), fold_to.clone()),
+                proof: ProofStep::StepReduce {
+                    from: fold_from,
+                    to: fold_to,
+                    rule: ReduceRule::FoldUntilCons,
+                },
+            }],
+        };
+        assert!(
+            check_proof(&env, &fold_pm, 2_000).is_ok(),
+            "FoldUntilCons must allocate two distinct fresh vars even at u32::MAX"
+        );
+
+        //    (b) MatchSplit with two wildcards in a tuple payload when outer scope has u32::MAX - 1 & u32::MAX.
+        let p_max = VarId(u32::MAX);
+        let dummy_max_m1 = VarId(u32::MAX - 1);
+        let ms_pm = ProofModule {
+            module_name: "match_split_two_wildcards_max".to_string(),
+            helper_defs: vec![],
+            lemmas: vec![],
+            theorems: vec![TheoremDecl {
+                theorem_id: "zero::ms_wildcards".to_string(),
+                target_def: DefId(0),
+                expected_target_digest: None,
+                params: vec![
+                    (p_max, "p".to_string(), VclType::Enum(EnumId(0))),
+                    (dummy_max_m1, "d".to_string(), VclType::Int),
+                ],
+                statement: VclProp::Eq(VclTerm::var(dummy_max_m1), VclTerm::var(dummy_max_m1)),
+                proof: ProofStep::MatchSplit {
+                    scrutinee: VclTerm::var(p_max),
+                    arms: vec![MatchSplitArm {
+                        pattern: VclPattern::EnumVariant {
+                            enum_id: EnumId(0),
+                            variant_idx: 0,
+                            payload: Some(Box::new(VclPattern::Tuple(vec![
+                                VclPattern::Wildcard,
+                                VclPattern::Wildcard,
+                            ]))),
+                        },
+                        eq_hyp_name: "hp".to_string(),
+                        proof: ProofStep::Refl(VclTerm::var(dummy_max_m1)),
+                    }],
+                },
+            }],
+        };
+        assert!(
+            check_proof(&env, &ms_pm, 2_000).is_ok(),
+            "MatchSplit with two wildcards must allocate distinct fresh vars at u32::MAX"
+        );
+
+        // 4. Nested let / forall / tuple-match simultaneous capture-avoiding substitution
+        //    and alpha-equivalence + free-variable preservation property checks.
+        let a = VarId(u32::MAX - 1);
+        let b = VarId(u32::MAX);
+        let c = VarId(5);
+
+        // Nested let shadowing same binder b = u32::MAX twice + tuple match binding (a, b)
+        let nested_term = VclTerm::Let {
+            var: b,
+            ty: VclType::Int,
+            val: Box::new(VclTerm::var(a)),
+            body: Box::new(VclTerm::Let {
+                var: b,
+                ty: VclType::Int,
+                val: Box::new(bin(VclBinOp::Add, VclTerm::var(b), VclTerm::var(c))),
+                body: Box::new(VclTerm::Match {
+                    scrutinee: Box::new(VclTerm::TupleLit {
+                        items: vec![VclTerm::var(b), VclTerm::var(c)],
+                        origin: None,
+                    }),
+                    arms: vec![VclMatchArm {
+                        pattern: VclPattern::Tuple(vec![VclPattern::Bind(a), VclPattern::Bind(b)]),
+                        guard: Some(bin(VclBinOp::Eq, VclTerm::var(a), VclTerm::var(c))),
+                        body: bin(
+                            VclBinOp::Add,
+                            bin(VclBinOp::Add, VclTerm::var(a), VclTerm::var(b)),
+                            VclTerm::var(c),
+                        ),
+                    }],
+                    origin: None,
+                }),
+                origin: None,
+            }),
+            origin: None,
+        };
+
+        // Alpha-equivalent variant with different bound VarIds
+        let nested_term_alpha = VclTerm::Let {
+            var: VarId(100),
+            ty: VclType::Int,
+            val: Box::new(VclTerm::var(a)),
+            body: Box::new(VclTerm::Let {
+                var: VarId(101),
+                ty: VclType::Int,
+                val: Box::new(bin(
+                    VclBinOp::Add,
+                    VclTerm::var(VarId(100)),
+                    VclTerm::var(c),
+                )),
+                body: Box::new(VclTerm::Match {
+                    scrutinee: Box::new(VclTerm::TupleLit {
+                        items: vec![VclTerm::var(VarId(101)), VclTerm::var(c)],
+                        origin: None,
+                    }),
+                    arms: vec![VclMatchArm {
+                        pattern: VclPattern::Tuple(vec![
+                            VclPattern::Bind(VarId(102)),
+                            VclPattern::Bind(VarId(103)),
+                        ]),
+                        guard: Some(bin(VclBinOp::Eq, VclTerm::var(VarId(102)), VclTerm::var(c))),
+                        body: bin(
+                            VclBinOp::Add,
+                            bin(
+                                VclBinOp::Add,
+                                VclTerm::var(VarId(102)),
+                                VclTerm::var(VarId(103)),
+                            ),
+                            VclTerm::var(c),
+                        ),
+                    }],
+                    origin: None,
+                }),
+                origin: None,
+            }),
+            origin: None,
+        };
+        assert!(terms_alpha_eq(&nested_term, &nested_term_alpha));
+
+        // Simultaneous substitution swapping/introducing free a & b into scope with binders a & b!
+        let mut subst = BTreeMap::new();
+        subst.insert(c, bin(VclBinOp::Add, VclTerm::var(a), VclTerm::var(b)));
+        subst.insert(a, VclTerm::var(b));
+
+        let res1 = try_subst_term_many(&nested_term, &subst).unwrap();
+        let res2 = try_subst_term_many(&nested_term_alpha, &subst).unwrap();
+        assert!(
+            terms_alpha_eq(&res1, &res2),
+            "substitution must preserve alpha-equivalence across nested binders at u32::MAX"
+        );
+
+        // Nested Forall substitution with u32::MAX binder
+        let forall_prop = VclProp::Forall {
+            var: b,
+            ty: VclType::Int,
+            body: Box::new(VclProp::Forall {
+                var: a,
+                ty: VclType::Int,
+                body: Box::new(VclProp::Eq(
+                    bin(VclBinOp::Add, VclTerm::var(a), VclTerm::var(b)),
+                    VclTerm::var(c),
+                )),
+            }),
+        };
+        let forall_prop_alpha = VclProp::Forall {
+            var: VarId(200),
+            ty: VclType::Int,
+            body: Box::new(VclProp::Forall {
+                var: VarId(201),
+                ty: VclType::Int,
+                body: Box::new(VclProp::Eq(
+                    bin(
+                        VclBinOp::Add,
+                        VclTerm::var(VarId(201)),
+                        VclTerm::var(VarId(200)),
+                    ),
+                    VclTerm::var(c),
+                )),
+            }),
+        };
+        assert!(props_alpha_eq(&forall_prop, &forall_prop_alpha));
+        let p_res1 = try_subst_prop_many(&forall_prop, &subst).unwrap();
+        let p_res2 = try_subst_prop_many(&forall_prop_alpha, &subst).unwrap();
+        assert!(
+            props_alpha_eq(&p_res1, &p_res2),
+            "forall substitution must preserve alpha-equivalence without capture at u32::MAX"
+        );
+        // Verify inner RHS is NOT captured: instantiating both outer foralls at 0 must still have
+        // RHS equal to `a + b` (not `0 + 0`)!
+        if let VclProp::Forall {
+            var: b_new,
+            body: b1,
+            ..
+        } = &p_res1
+            && let VclProp::Forall {
+                var: a_new,
+                body: b2,
+                ..
+            } = b1.as_ref()
+        {
+            assert_ne!(*b_new, b);
+            assert_ne!(*b_new, a);
+            assert_ne!(*a_new, a);
+            assert_ne!(*a_new, b);
+            assert_ne!(*a_new, *b_new);
+            assert_eq!(
+                **b2,
+                VclProp::Eq(
+                    bin(VclBinOp::Add, VclTerm::var(*a_new), VclTerm::var(*b_new)),
+                    bin(VclBinOp::Add, VclTerm::var(a), VclTerm::var(b)),
+                )
+            );
+        } else {
+            panic!("expected nested Forall");
+        }
+    }
+
+    // =========================================================================
+    // K1.2 Stage B1-B4: Domain, Shadowing, and Strict Evaluation (T30-T33)
+    // =========================================================================
+
+    #[test]
+    fn k1_2_stage_b_preconditions_shadowing_and_strict_eval_t30_to_t33() {
+        let x = VarId(1);
+        let y = VarId(2);
+
+        // --- T30 & T31: literal disequality precondition `requires x != 1` ---
+        let f_ne_1 = VclDef {
+            id: DefId(0),
+            name: "f".to_string(),
+            version: None,
+            params: vec![(x, "x".to_string(), VclType::Int)],
+            ret_ty: VclType::Int,
+            requires: Some(bin(VclBinOp::Ne, VclTerm::var(x), VclTerm::int_lit(1))),
+            body: VclTerm::var(x),
+            origin: None,
+        };
+        let make_caller = |arg: VclTerm| VclDef {
+            id: DefId(1),
+            name: "g".to_string(),
+            version: None,
+            params: vec![],
+            ret_ty: VclType::Int,
+            requires: None,
+            body: VclTerm::Let {
+                var: y,
+                ty: VclType::Int,
+                val: Box::new(VclTerm::Call {
+                    callee: DefId(0),
+                    args: vec![arg],
+                    origin: None,
+                }),
+                body: Box::new(VclTerm::int_lit(7)),
+                origin: None,
+            },
+            origin: None,
+        };
+
+        // T30: g() calling f(1) must be rejected by admit_env with UnresolvedCalleePrecondition
+        let t30 = admit_env(&VclEnv {
+            defs: vec![f_ne_1.clone(), make_caller(VclTerm::int_lit(1))],
+            ..Default::default()
+        });
+        assert!(matches!(
+            t30,
+            Err(KernelError::UnresolvedCalleePrecondition { ref caller, ref callee, .. })
+                if caller == "g" && callee == "f"
+        ));
+
+        // T31: g() calling f(2) must be admitted and evaluate to 7
+        let t31_env = admit_env(&VclEnv {
+            defs: vec![f_ne_1.clone(), make_caller(VclTerm::int_lit(2))],
+            ..Default::default()
+        })
+        .expect("2 != 1 must satisfy requires x != 1");
+        let (val, _) = eval_closed(
+            &t31_env,
+            &VclTerm::Call {
+                callee: DefId(1),
+                args: vec![],
+                origin: None,
+            },
+            1_000,
+        )
+        .unwrap();
+        assert_eq!(val, VclValue::Int(BigInt::from(7)));
+
+        // Syntactically distinct symbolic terms must NOT satisfy `!=`!
+        let f_two_ne = VclDef {
+            id: DefId(0),
+            name: "f_ne".to_string(),
+            version: None,
+            params: vec![
+                (x, "x".to_string(), VclType::Int),
+                (y, "y".to_string(), VclType::Int),
+            ],
+            ret_ty: VclType::Int,
+            requires: Some(bin(VclBinOp::Ne, VclTerm::var(x), VclTerm::var(y))),
+            body: VclTerm::var(x),
+            origin: None,
+        };
+        let g_sym = VclDef {
+            id: DefId(1),
+            name: "g_sym".to_string(),
+            version: None,
+            params: vec![
+                (x, "a".to_string(), VclType::Int),
+                (y, "b".to_string(), VclType::Int),
+            ],
+            ret_ty: VclType::Int,
+            requires: None,
+            body: VclTerm::Call {
+                callee: DefId(0),
+                args: vec![VclTerm::var(x), VclTerm::var(y)],
+                origin: None,
+            },
+            origin: None,
+        };
+        assert!(matches!(
+            admit_env(&VclEnv {
+                defs: vec![f_two_ne, g_sym],
+                ..Default::default()
+            }),
+            Err(KernelError::UnresolvedCalleePrecondition { .. })
+        ));
+
+        // Caller/callee VarId namespace collision on non-canonical Match arg must NOT discharge requires!
+        let f_nz = VclDef {
+            id: DefId(0),
+            name: "f_nz".to_string(),
+            version: None,
+            params: vec![(x, "x".to_string(), VclType::Int)],
+            ret_ty: VclType::Int,
+            requires: Some(bin(VclBinOp::Ne, VclTerm::var(x), VclTerm::int_lit(0))),
+            body: bin(VclBinOp::Div, VclTerm::int_lit(1), VclTerm::var(x)),
+            origin: None,
+        };
+        let g_collision = VclDef {
+            id: DefId(1),
+            name: "g_coll".to_string(),
+            version: None,
+            params: vec![(x, "x".to_string(), VclType::Int)],
+            ret_ty: VclType::Int,
+            requires: Some(bin(VclBinOp::Ne, VclTerm::var(x), VclTerm::int_lit(0))),
+            body: VclTerm::Call {
+                callee: DefId(0),
+                args: vec![VclTerm::Match {
+                    scrutinee: Box::new(VclTerm::int_lit(0)),
+                    arms: vec![VclMatchArm {
+                        pattern: VclPattern::Wildcard,
+                        guard: None,
+                        body: VclTerm::int_lit(0),
+                    }],
+                    origin: None,
+                }],
+                origin: None,
+            },
+            origin: None,
+        };
+        assert!(matches!(
+            admit_env(&VclEnv {
+                defs: vec![f_nz, g_collision],
+                ..Default::default()
+            }),
+            Err(KernelError::UnresolvedCalleePrecondition { .. })
+        ));
+
+        // --- T32: Lexical shadowing isolation in Match, Let, aliases, and guards ---
+        let make_shadow_def = |body: VclTerm| VclEnv {
+            defs: vec![VclDef {
+                id: DefId(0),
+                name: "shadow".to_string(),
+                version: None,
+                params: vec![(x, "x".to_string(), VclType::Int)],
+                ret_ty: VclType::Int,
+                requires: Some(bin(VclBinOp::Ne, VclTerm::var(x), VclTerm::int_lit(0))),
+                body,
+                origin: None,
+            }],
+            ..Default::default()
+        };
+
+        // (a) Exact T32: match 0 { x => 1 / x }
+        let t32_match = VclTerm::Match {
+            scrutinee: Box::new(VclTerm::int_lit(0)),
+            arms: vec![VclMatchArm {
+                pattern: VclPattern::Bind(x),
+                guard: None,
+                body: bin(VclBinOp::Div, VclTerm::int_lit(1), VclTerm::var(x)),
+            }],
+            origin: None,
+        };
+        assert!(matches!(
+            admit_env(&make_shadow_def(t32_match)),
+            Err(KernelError::UnresolvedDomainCheck { op: "div", .. })
+        ));
+
+        // (b) let x = 0 in 1 / x
+        let t32_let = VclTerm::Let {
+            var: x,
+            ty: VclType::Int,
+            val: Box::new(VclTerm::int_lit(0)),
+            body: Box::new(bin(VclBinOp::Div, VclTerm::int_lit(1), VclTerm::var(x))),
+            origin: None,
+        };
+        assert!(matches!(
+            admit_env(&make_shadow_def(t32_let)),
+            Err(KernelError::UnresolvedDomainCheck { op: "div", .. })
+        ));
+
+        // (c) Self-referential shadowing: let x = x - 1 in 1 / x
+        let t32_self_let = VclTerm::Let {
+            var: x,
+            ty: VclType::Int,
+            val: Box::new(bin(VclBinOp::Sub, VclTerm::var(x), VclTerm::int_lit(1))),
+            body: Box::new(bin(VclBinOp::Div, VclTerm::int_lit(1), VclTerm::var(x))),
+            origin: None,
+        };
+        assert!(matches!(
+            admit_env(&make_shadow_def(t32_self_let)),
+            Err(KernelError::UnresolvedDomainCheck { op: "div", .. })
+        ));
+
+        // (d) Alias invalidation when shadowed: let y = x in (let x = 0 in 1 / y)
+        let t32_alias = VclTerm::Let {
+            var: y,
+            ty: VclType::Int,
+            val: Box::new(VclTerm::var(x)),
+            body: Box::new(VclTerm::Let {
+                var: x,
+                ty: VclType::Int,
+                val: Box::new(VclTerm::int_lit(0)),
+                body: Box::new(bin(VclBinOp::Div, VclTerm::int_lit(1), VclTerm::var(y))),
+                origin: None,
+            }),
+            origin: None,
+        };
+        assert!(matches!(
+            admit_env(&make_shadow_def(t32_alias)),
+            Err(KernelError::UnresolvedDomainCheck { op: "div", .. })
+        ));
+
+        // (e) Guard cannot inherit outer x != 0 when arm binds x
+        let t32_guard = VclTerm::Match {
+            scrutinee: Box::new(VclTerm::int_lit(0)),
+            arms: vec![
+                VclMatchArm {
+                    pattern: VclPattern::Bind(x),
+                    guard: Some(bin(
+                        VclBinOp::Eq,
+                        bin(VclBinOp::Div, VclTerm::int_lit(1), VclTerm::var(x)),
+                        VclTerm::int_lit(1),
+                    )),
+                    body: VclTerm::int_lit(0),
+                },
+                VclMatchArm {
+                    pattern: VclPattern::Wildcard,
+                    guard: None,
+                    body: VclTerm::int_lit(0),
+                },
+            ],
+            origin: None,
+        };
+        assert!(matches!(
+            admit_env(&make_shadow_def(t32_guard)),
+            Err(KernelError::UnresolvedDomainCheck { op: "div", .. })
+        ));
+
+        // (f) Valid inner guard `x != 0` DOES justify dividing by inner x
+        let valid_guard = VclTerm::Match {
+            scrutinee: Box::new(VclTerm::int_lit(0)),
+            arms: vec![
+                VclMatchArm {
+                    pattern: VclPattern::Bind(x),
+                    guard: Some(bin(VclBinOp::Ne, VclTerm::var(x), VclTerm::int_lit(0))),
+                    body: bin(VclBinOp::Div, VclTerm::int_lit(1), VclTerm::var(x)),
+                },
+                VclMatchArm {
+                    pattern: VclPattern::Wildcard,
+                    guard: None,
+                    body: VclTerm::int_lit(0),
+                },
+            ],
+            origin: None,
+        };
+        assert!(admit_env(&make_shadow_def(valid_guard)).is_ok());
+
+        // --- T33: Strict evaluation alignment in proofs + short-circuit control ---
+        let seven_env = admit_env(&VclEnv {
+            defs: vec![VclDef {
+                id: DefId(0),
+                name: "seven".to_string(),
+                version: None,
+                params: vec![],
+                ret_ty: VclType::Int,
+                requires: None,
+                body: VclTerm::int_lit(7),
+                origin: None,
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+
+        let call_seven = VclTerm::Call {
+            callee: DefId(0),
+            args: vec![],
+            origin: None,
+        };
+        let div_zero = bin(VclBinOp::Div, VclTerm::int_lit(1), VclTerm::int_lit(0));
+        let strict_let = VclTerm::Let {
+            var: x,
+            ty: VclType::Int,
+            val: Box::new(div_zero.clone()),
+            body: Box::new(call_seven.clone()),
+            origin: None,
+        };
+
+        // T33 route 1: LetBeta + DefUnfold must be rejected
+        let t33_let_beta = ProofModule {
+            module_name: "t33_let_beta".to_string(),
+            helper_defs: vec![],
+            lemmas: vec![],
+            theorems: vec![TheoremDecl {
+                theorem_id: "seven::t33_beta".to_string(),
+                target_def: DefId(0),
+                expected_target_digest: None,
+                params: vec![],
+                statement: VclProp::Eq(strict_let.clone(), VclTerm::int_lit(7)),
+                proof: ProofStep::Trans(
+                    Box::new(ProofStep::StepReduce {
+                        from: strict_let.clone(),
+                        to: call_seven.clone(),
+                        rule: ReduceRule::LetBeta,
+                    }),
+                    Box::new(ProofStep::DefUnfold {
+                        callee: DefId(0),
+                        args: vec![],
+                        precond_proofs: vec![],
+                    }),
+                ),
+            }],
+        };
+        assert!(check_proof(&seven_env, &t33_let_beta, 5_000).is_err());
+
+        // T33 route 2: EvalEq must also be rejected
+        let t33_eval_eq = ProofModule {
+            module_name: "t33_eval_eq".to_string(),
+            helper_defs: vec![],
+            lemmas: vec![],
+            theorems: vec![TheoremDecl {
+                theorem_id: "seven::t33_eval".to_string(),
+                target_def: DefId(0),
+                expected_target_digest: None,
+                params: vec![],
+                statement: VclProp::Eq(strict_let.clone(), VclTerm::int_lit(7)),
+                proof: ProofStep::EvalEq {
+                    lhs: strict_let,
+                    rhs: VclTerm::int_lit(7),
+                },
+            }],
+        };
+        assert!(check_proof(&seven_env, &t33_eval_eq, 5_000).is_err());
+
+        // Additional strictness traps: Refl(1/0), LinearArith((1/0)+1 == 1+(1/0)),
+        // ForallElim/UseLemma with 1/0, TupleProj((7, 1/0).0), MatchCtor(match 1/0 { _ => 7 }).
+        let strict_traps: Vec<(&str, Vec<LemmaDecl>, VclProp, ProofStep)> = vec![
+            (
+                "refl_div_zero",
+                vec![],
+                VclProp::Eq(div_zero.clone(), div_zero.clone()),
+                ProofStep::Refl(div_zero.clone()),
+            ),
+            (
+                "lia_div_zero_atom",
+                vec![],
+                VclProp::Eq(
+                    bin(VclBinOp::Add, div_zero.clone(), VclTerm::int_lit(1)),
+                    bin(VclBinOp::Add, VclTerm::int_lit(1), div_zero.clone()),
+                ),
+                ProofStep::LinearArith {
+                    goal: VclProp::Eq(
+                        bin(VclBinOp::Add, div_zero.clone(), VclTerm::int_lit(1)),
+                        bin(VclBinOp::Add, VclTerm::int_lit(1), div_zero.clone()),
+                    ),
+                    hyps: vec![],
+                },
+            ),
+            (
+                "tuple_proj_strict",
+                vec![],
+                VclProp::Eq(
+                    VclTerm::TupleProj {
+                        tuple: Box::new(VclTerm::TupleLit {
+                            items: vec![VclTerm::int_lit(7), div_zero.clone()],
+                            origin: None,
+                        }),
+                        index: 0,
+                        origin: None,
+                    },
+                    VclTerm::int_lit(7),
+                ),
+                ProofStep::StepReduce {
+                    from: VclTerm::TupleProj {
+                        tuple: Box::new(VclTerm::TupleLit {
+                            items: vec![VclTerm::int_lit(7), div_zero.clone()],
+                            origin: None,
+                        }),
+                        index: 0,
+                        origin: None,
+                    },
+                    to: VclTerm::int_lit(7),
+                    rule: ReduceRule::TupleProj,
+                },
+            ),
+            (
+                "match_ctor_strict",
+                vec![],
+                VclProp::Eq(
+                    VclTerm::Match {
+                        scrutinee: Box::new(div_zero.clone()),
+                        arms: vec![VclMatchArm {
+                            pattern: VclPattern::Wildcard,
+                            guard: None,
+                            body: VclTerm::int_lit(7),
+                        }],
+                        origin: None,
+                    },
+                    VclTerm::int_lit(7),
+                ),
+                ProofStep::StepReduce {
+                    from: VclTerm::Match {
+                        scrutinee: Box::new(div_zero.clone()),
+                        arms: vec![VclMatchArm {
+                            pattern: VclPattern::Wildcard,
+                            guard: None,
+                            body: VclTerm::int_lit(7),
+                        }],
+                        origin: None,
+                    },
+                    to: VclTerm::int_lit(7),
+                    rule: ReduceRule::MatchCtor,
+                },
+            ),
+            (
+                "use_lemma_div_zero_arg",
+                vec![LemmaDecl {
+                    name: "const7".to_string(),
+                    params: vec![(x, "x".to_string(), VclType::Int)],
+                    statement: VclProp::Eq(
+                        VclTerm::Let {
+                            var: y,
+                            ty: VclType::Int,
+                            val: Box::new(VclTerm::var(x)),
+                            body: Box::new(VclTerm::int_lit(7)),
+                            origin: None,
+                        },
+                        VclTerm::int_lit(7),
+                    ),
+                    proof: ProofStep::StepReduce {
+                        from: VclTerm::Let {
+                            var: y,
+                            ty: VclType::Int,
+                            val: Box::new(VclTerm::var(x)),
+                            body: Box::new(VclTerm::int_lit(7)),
+                            origin: None,
+                        },
+                        to: VclTerm::int_lit(7),
+                        rule: ReduceRule::LetBeta,
+                    },
+                }],
+                VclProp::Eq(
+                    VclTerm::Let {
+                        var: y,
+                        ty: VclType::Int,
+                        val: Box::new(div_zero.clone()),
+                        body: Box::new(VclTerm::int_lit(7)),
+                        origin: None,
+                    },
+                    VclTerm::int_lit(7),
+                ),
+                ProofStep::UseLemma {
+                    name: "const7".to_string(),
+                    args: vec![div_zero.clone()],
+                },
+            ),
+            (
+                "impl_intro_undefined_ant",
+                vec![],
+                VclProp::Implies(
+                    Box::new(VclProp::Eq(div_zero.clone(), VclTerm::int_lit(0))),
+                    Box::new(VclProp::Eq(VclTerm::int_lit(7), VclTerm::int_lit(7))),
+                ),
+                ProofStep::ImplIntro {
+                    hyp_name: "h".to_string(),
+                    antecedent: VclProp::Eq(div_zero.clone(), VclTerm::int_lit(0)),
+                    body: Box::new(ProofStep::Refl(VclTerm::int_lit(7))),
+                },
+            ),
+        ];
+        for (name, lemmas, stmt, proof) in strict_traps {
+            let pm = ProofModule {
+                module_name: name.to_string(),
+                helper_defs: vec![],
+                lemmas,
+                theorems: vec![TheoremDecl {
+                    theorem_id: format!("seven::{name}"),
+                    target_def: DefId(0),
+                    expected_target_digest: None,
+                    params: vec![],
+                    statement: stmt,
+                    proof,
+                }],
+            };
+            assert!(
+                check_proof(&seven_env, &pm, 5_000).is_err(),
+                "strict trap '{name}' must be rejected by check_proof"
+            );
+        }
+
+        // Control: `if false then 1 / 0 else 7` MUST pass admit_env, eval_closed (== 7),
+        // AND check_proof (both IfFalse and EvalEq)!
+        let if_false_term = VclTerm::If {
+            cond: Box::new(VclTerm::bool_lit(false)),
+            then_branch: Box::new(div_zero.clone()),
+            else_branch: Box::new(VclTerm::int_lit(7)),
+            origin: None,
+        };
+        let sc_env = admit_env(&VclEnv {
+            defs: vec![VclDef {
+                id: DefId(0),
+                name: "sc".to_string(),
+                version: None,
+                params: vec![],
+                ret_ty: VclType::Int,
+                requires: None,
+                body: if_false_term.clone(),
+                origin: None,
+            }],
+            ..Default::default()
+        })
+        .expect("if false then 1/0 else 7 must be admitted");
+        let (sc_val, _) = eval_closed(&sc_env, &if_false_term, 1_000).unwrap();
+        assert_eq!(sc_val, VclValue::Int(BigInt::from(7)));
+
+        let sc_pm = ProofModule {
+            module_name: "short_circuit_ok".to_string(),
+            helper_defs: vec![],
+            lemmas: vec![],
+            theorems: vec![
+                TheoremDecl {
+                    theorem_id: "sc::if_false_reduce".to_string(),
+                    target_def: DefId(0),
+                    expected_target_digest: None,
+                    params: vec![],
+                    statement: VclProp::Eq(if_false_term.clone(), VclTerm::int_lit(7)),
+                    proof: ProofStep::StepReduce {
+                        from: if_false_term.clone(),
+                        to: VclTerm::int_lit(7),
+                        rule: ReduceRule::IfFalse,
+                    },
+                },
+                TheoremDecl {
+                    theorem_id: "sc::if_false_eval".to_string(),
+                    target_def: DefId(0),
+                    expected_target_digest: None,
+                    params: vec![],
+                    statement: VclProp::Eq(if_false_term.clone(), VclTerm::int_lit(7)),
+                    proof: ProofStep::EvalEq {
+                        lhs: if_false_term,
+                        rhs: VclTerm::int_lit(7),
+                    },
+                },
+                TheoremDecl {
+                    theorem_id: "sc::and_false".to_string(),
+                    target_def: DefId(0),
+                    expected_target_digest: None,
+                    params: vec![],
+                    statement: VclProp::Eq(
+                        VclTerm::and_short_circuit(
+                            VclTerm::bool_lit(false),
+                            bin(VclBinOp::Eq, div_zero.clone(), VclTerm::int_lit(0)),
+                            None,
+                        ),
+                        VclTerm::bool_lit(false),
+                    ),
+                    proof: ProofStep::StepReduce {
+                        from: VclTerm::and_short_circuit(
+                            VclTerm::bool_lit(false),
+                            bin(VclBinOp::Eq, div_zero.clone(), VclTerm::int_lit(0)),
+                            None,
+                        ),
+                        to: VclTerm::bool_lit(false),
+                        rule: ReduceRule::IfFalse,
+                    },
+                },
+                TheoremDecl {
+                    theorem_id: "sc::or_true".to_string(),
+                    target_def: DefId(0),
+                    expected_target_digest: None,
+                    params: vec![],
+                    statement: VclProp::Eq(
+                        VclTerm::or_short_circuit(
+                            VclTerm::bool_lit(true),
+                            bin(VclBinOp::Eq, div_zero.clone(), VclTerm::int_lit(0)),
+                            None,
+                        ),
+                        VclTerm::bool_lit(true),
+                    ),
+                    proof: ProofStep::StepReduce {
+                        from: VclTerm::or_short_circuit(
+                            VclTerm::bool_lit(true),
+                            bin(VclBinOp::Eq, div_zero, VclTerm::int_lit(0)),
+                            None,
+                        ),
+                        to: VclTerm::bool_lit(true),
+                        rule: ReduceRule::IfTrue,
+                    },
+                },
+            ],
+        };
+        assert!(check_proof(&sc_env, &sc_pm, 5_000).is_ok());
+    }
+
+    // =========================================================================
+    // K1.2 Stage B5: Differential Soundness Suite (`check_proof` vs `eval_closed`)
+    // =========================================================================
+
+    #[test]
+    fn k1_2_stage_b5_differential_check_proof_vs_eval_closed() {
+        let pair_id = StructId(0);
+        let res_id = EnumId(0);
+        let x = VarId(1);
+        let y = VarId(2);
+        let k = VarId(3);
+        let v = VarId(4);
+
+        let env = admit_env(&VclEnv {
+            structs: vec![VclStructDecl {
+                id: pair_id,
+                name: "Pair".to_string(),
+                fields: vec![
+                    ("fst".to_string(), VclType::Int),
+                    ("snd".to_string(), VclType::Int),
+                ],
+            }],
+            enums: vec![VclEnumDecl {
+                id: res_id,
+                name: "Res".to_string(),
+                variants: vec![
+                    ("Ok".to_string(), Some(VclType::Int)),
+                    ("Err".to_string(), None),
+                ],
+            }],
+            defs: vec![
+                VclDef {
+                    id: DefId(0),
+                    name: "inc".to_string(),
+                    version: None,
+                    params: vec![(x, "x".to_string(), VclType::Int)],
+                    ret_ty: VclType::Int,
+                    requires: None,
+                    body: bin(VclBinOp::Add, VclTerm::var(x), VclTerm::int_lit(1)),
+                    origin: None,
+                },
+                VclDef {
+                    id: DefId(1),
+                    name: "nonneg_pred".to_string(),
+                    version: None,
+                    params: vec![(x, "x".to_string(), VclType::Int)],
+                    ret_ty: VclType::Bool,
+                    requires: None,
+                    body: bin(VclBinOp::Ge, VclTerm::var(x), VclTerm::int_lit(0)),
+                    origin: None,
+                },
+                VclDef {
+                    id: DefId(2),
+                    name: "add_acc".to_string(),
+                    version: None,
+                    params: vec![
+                        (x, "acc".to_string(), VclType::Int),
+                        (y, "el".to_string(), VclType::Int),
+                    ],
+                    ret_ty: VclType::Int,
+                    requires: None,
+                    body: bin(VclBinOp::Add, VclTerm::var(x), VclTerm::var(y)),
+                    origin: None,
+                },
+                VclDef {
+                    id: DefId(3),
+                    name: "bump_val".to_string(),
+                    version: None,
+                    params: vec![
+                        (k, "k".to_string(), VclType::Int),
+                        (v, "v".to_string(), VclType::Int),
+                    ],
+                    ret_ty: VclType::Int,
+                    requires: None,
+                    body: bin(VclBinOp::Add, VclTerm::var(v), VclTerm::int_lit(10)),
+                    origin: None,
+                },
+                VclDef {
+                    id: DefId(4),
+                    name: "ne_one".to_string(),
+                    version: None,
+                    params: vec![(x, "x".to_string(), VclType::Int)],
+                    ret_ty: VclType::Int,
+                    requires: Some(bin(VclBinOp::Ne, VclTerm::var(x), VclTerm::int_lit(1))),
+                    body: bin(VclBinOp::Mul, VclTerm::var(x), VclTerm::int_lit(2)),
+                    origin: None,
+                },
+            ],
+        })
+        .unwrap();
+
+        let empty_list = VclTerm::ListLit {
+            elem_ty: VclType::Int,
+            items: vec![],
+            origin: None,
+        };
+        let empty_map = VclTerm::MapLit {
+            key_ty: VclType::Int,
+            val_ty: VclType::Int,
+            entries: vec![],
+            origin: None,
+        };
+        let div0 = bin(VclBinOp::Div, VclTerm::int_lit(1), VclTerm::int_lit(0));
+        let mod0 = bin(VclBinOp::Mod, VclTerm::int_lit(5), VclTerm::int_lit(0));
+        let cons_neg = VclTerm::list_cons(
+            VclTerm::int_lit(-3),
+            VclTerm::ListLit {
+                elem_ty: VclType::Int,
+                items: vec![VclTerm::int_lit(0), VclTerm::int_lit(4)],
+                origin: None,
+            },
+        );
+        let map_one = VclTerm::Container {
+            op: VclContainerOp::MapSet {
+                map: Box::new(empty_map.clone()),
+                key: Box::new(VclTerm::int_lit(1)),
+                val: Box::new(VclTerm::int_lit(-5)),
+            },
+            origin: None,
+        };
+
+        // Mix of valid closed reductions AND invalid/stuck candidates.
+        // Invariant checked on EVERY entry:
+        //   - If check_proof accepts Eq(lhs, rhs), BOTH eval_closed(lhs) and eval_closed(rhs)
+        //     MUST succeed and return the EXACT same VclValue!
+        //   - If eval_closed(lhs) or eval_closed(rhs) is StuckDomainError / PreconditionViolated,
+        //     check_proof MUST reject!
+        let cases: Vec<(&str, VclTerm, VclTerm, ProofStep, bool)> = vec![
+            (
+                "let_beta_neg",
+                VclTerm::Let {
+                    var: x,
+                    ty: VclType::Int,
+                    val: Box::new(VclTerm::int_lit(-7)),
+                    body: Box::new(bin(VclBinOp::Add, VclTerm::var(x), VclTerm::int_lit(7))),
+                    origin: None,
+                },
+                bin(VclBinOp::Add, VclTerm::int_lit(-7), VclTerm::int_lit(7)),
+                ProofStep::StepReduce {
+                    from: VclTerm::Let {
+                        var: x,
+                        ty: VclType::Int,
+                        val: Box::new(VclTerm::int_lit(-7)),
+                        body: Box::new(bin(VclBinOp::Add, VclTerm::var(x), VclTerm::int_lit(7))),
+                        origin: None,
+                    },
+                    to: bin(VclBinOp::Add, VclTerm::int_lit(-7), VclTerm::int_lit(7)),
+                    rule: ReduceRule::LetBeta,
+                },
+                true,
+            ),
+            (
+                "if_true_sc",
+                VclTerm::If {
+                    cond: Box::new(VclTerm::bool_lit(true)),
+                    then_branch: Box::new(VclTerm::int_lit(0)),
+                    else_branch: Box::new(div0.clone()),
+                    origin: None,
+                },
+                VclTerm::int_lit(0),
+                ProofStep::StepReduce {
+                    from: VclTerm::If {
+                        cond: Box::new(VclTerm::bool_lit(true)),
+                        then_branch: Box::new(VclTerm::int_lit(0)),
+                        else_branch: Box::new(div0.clone()),
+                        origin: None,
+                    },
+                    to: VclTerm::int_lit(0),
+                    rule: ReduceRule::IfTrue,
+                },
+                true,
+            ),
+            (
+                "if_false_sc",
+                VclTerm::If {
+                    cond: Box::new(VclTerm::bool_lit(false)),
+                    then_branch: Box::new(mod0.clone()),
+                    else_branch: Box::new(VclTerm::int_lit(-1)),
+                    origin: None,
+                },
+                VclTerm::int_lit(-1),
+                ProofStep::StepReduce {
+                    from: VclTerm::If {
+                        cond: Box::new(VclTerm::bool_lit(false)),
+                        then_branch: Box::new(mod0.clone()),
+                        else_branch: Box::new(VclTerm::int_lit(-1)),
+                        origin: None,
+                    },
+                    to: VclTerm::int_lit(-1),
+                    rule: ReduceRule::IfFalse,
+                },
+                true,
+            ),
+            (
+                "nested_match_ctor",
+                VclTerm::Match {
+                    scrutinee: Box::new(VclTerm::EnumLit {
+                        id: res_id,
+                        variant_idx: 0,
+                        payload: Some(Box::new(VclTerm::int_lit(-4))),
+                        origin: None,
+                    }),
+                    arms: vec![
+                        VclMatchArm {
+                            pattern: VclPattern::EnumVariant {
+                                enum_id: res_id,
+                                variant_idx: 1,
+                                payload: None,
+                            },
+                            guard: None,
+                            body: VclTerm::int_lit(0),
+                        },
+                        VclMatchArm {
+                            pattern: VclPattern::EnumVariant {
+                                enum_id: res_id,
+                                variant_idx: 0,
+                                payload: Some(Box::new(VclPattern::Bind(x))),
+                            },
+                            guard: None,
+                            body: bin(VclBinOp::Add, VclTerm::var(x), VclTerm::int_lit(10)),
+                        },
+                    ],
+                    origin: None,
+                },
+                bin(VclBinOp::Add, VclTerm::int_lit(-4), VclTerm::int_lit(10)),
+                ProofStep::StepReduce {
+                    from: VclTerm::Match {
+                        scrutinee: Box::new(VclTerm::EnumLit {
+                            id: res_id,
+                            variant_idx: 0,
+                            payload: Some(Box::new(VclTerm::int_lit(-4))),
+                            origin: None,
+                        }),
+                        arms: vec![
+                            VclMatchArm {
+                                pattern: VclPattern::EnumVariant {
+                                    enum_id: res_id,
+                                    variant_idx: 1,
+                                    payload: None,
+                                },
+                                guard: None,
+                                body: VclTerm::int_lit(0),
+                            },
+                            VclMatchArm {
+                                pattern: VclPattern::EnumVariant {
+                                    enum_id: res_id,
+                                    variant_idx: 0,
+                                    payload: Some(Box::new(VclPattern::Bind(x))),
+                                },
+                                guard: None,
+                                body: bin(VclBinOp::Add, VclTerm::var(x), VclTerm::int_lit(10)),
+                            },
+                        ],
+                        origin: None,
+                    },
+                    to: bin(VclBinOp::Add, VclTerm::int_lit(-4), VclTerm::int_lit(10)),
+                    rule: ReduceRule::MatchCtor,
+                },
+                true,
+            ),
+            (
+                "struct_field_proj",
+                VclTerm::FieldProj {
+                    base: Box::new(VclTerm::StructLit {
+                        id: pair_id,
+                        fields: vec![VclTerm::int_lit(-2), VclTerm::int_lit(9)],
+                        origin: None,
+                    }),
+                    field_idx: 1,
+                    origin: None,
+                },
+                VclTerm::int_lit(9),
+                ProofStep::StepReduce {
+                    from: VclTerm::FieldProj {
+                        base: Box::new(VclTerm::StructLit {
+                            id: pair_id,
+                            fields: vec![VclTerm::int_lit(-2), VclTerm::int_lit(9)],
+                            origin: None,
+                        }),
+                        field_idx: 1,
+                        origin: None,
+                    },
+                    to: VclTerm::int_lit(9),
+                    rule: ReduceRule::FieldProj,
+                },
+                true,
+            ),
+            (
+                "list_sum_nil",
+                VclTerm::Container {
+                    op: VclContainerOp::ListSumInt {
+                        list: Box::new(empty_list.clone()),
+                    },
+                    origin: None,
+                },
+                VclTerm::int_lit(0),
+                ProofStep::StepReduce {
+                    from: VclTerm::Container {
+                        op: VclContainerOp::ListSumInt {
+                            list: Box::new(empty_list.clone()),
+                        },
+                        origin: None,
+                    },
+                    to: VclTerm::int_lit(0),
+                    rule: ReduceRule::ListSumNil,
+                },
+                true,
+            ),
+            (
+                "list_sum_cons",
+                VclTerm::Container {
+                    op: VclContainerOp::ListSumInt {
+                        list: Box::new(cons_neg.clone()),
+                    },
+                    origin: None,
+                },
+                bin(
+                    VclBinOp::Add,
+                    VclTerm::int_lit(-3),
+                    VclTerm::Container {
+                        op: VclContainerOp::ListSumInt {
+                            list: Box::new(VclTerm::ListLit {
+                                elem_ty: VclType::Int,
+                                items: vec![VclTerm::int_lit(0), VclTerm::int_lit(4)],
+                                origin: None,
+                            }),
+                        },
+                        origin: None,
+                    },
+                ),
+                ProofStep::StepReduce {
+                    from: VclTerm::Container {
+                        op: VclContainerOp::ListSumInt {
+                            list: Box::new(cons_neg.clone()),
+                        },
+                        origin: None,
+                    },
+                    to: bin(
+                        VclBinOp::Add,
+                        VclTerm::int_lit(-3),
+                        VclTerm::Container {
+                            op: VclContainerOp::ListSumInt {
+                                list: Box::new(VclTerm::ListLit {
+                                    elem_ty: VclType::Int,
+                                    items: vec![VclTerm::int_lit(0), VclTerm::int_lit(4)],
+                                    origin: None,
+                                }),
+                            },
+                            origin: None,
+                        },
+                    ),
+                    rule: ReduceRule::ListSumCons,
+                },
+                true,
+            ),
+            (
+                "list_filter_cons",
+                VclTerm::ListFilter {
+                    list: Box::new(cons_neg.clone()),
+                    pred_def: DefId(1),
+                    env_args: vec![],
+                    origin: None,
+                },
+                VclTerm::If {
+                    cond: Box::new(VclTerm::Call {
+                        callee: DefId(1),
+                        args: vec![VclTerm::int_lit(-3)],
+                        origin: None,
+                    }),
+                    then_branch: Box::new(VclTerm::list_cons(
+                        VclTerm::int_lit(-3),
+                        VclTerm::ListFilter {
+                            list: Box::new(VclTerm::ListLit {
+                                elem_ty: VclType::Int,
+                                items: vec![VclTerm::int_lit(0), VclTerm::int_lit(4)],
+                                origin: None,
+                            }),
+                            pred_def: DefId(1),
+                            env_args: vec![],
+                            origin: None,
+                        },
+                    )),
+                    else_branch: Box::new(VclTerm::ListFilter {
+                        list: Box::new(VclTerm::ListLit {
+                            elem_ty: VclType::Int,
+                            items: vec![VclTerm::int_lit(0), VclTerm::int_lit(4)],
+                            origin: None,
+                        }),
+                        pred_def: DefId(1),
+                        env_args: vec![],
+                        origin: None,
+                    }),
+                    origin: None,
+                },
+                ProofStep::StepReduce {
+                    from: VclTerm::ListFilter {
+                        list: Box::new(cons_neg),
+                        pred_def: DefId(1),
+                        env_args: vec![],
+                        origin: None,
+                    },
+                    to: VclTerm::If {
+                        cond: Box::new(VclTerm::Call {
+                            callee: DefId(1),
+                            args: vec![VclTerm::int_lit(-3)],
+                            origin: None,
+                        }),
+                        then_branch: Box::new(VclTerm::list_cons(
+                            VclTerm::int_lit(-3),
+                            VclTerm::ListFilter {
+                                list: Box::new(VclTerm::ListLit {
+                                    elem_ty: VclType::Int,
+                                    items: vec![VclTerm::int_lit(0), VclTerm::int_lit(4)],
+                                    origin: None,
+                                }),
+                                pred_def: DefId(1),
+                                env_args: vec![],
+                                origin: None,
+                            },
+                        )),
+                        else_branch: Box::new(VclTerm::ListFilter {
+                            list: Box::new(VclTerm::ListLit {
+                                elem_ty: VclType::Int,
+                                items: vec![VclTerm::int_lit(0), VclTerm::int_lit(4)],
+                                origin: None,
+                            }),
+                            pred_def: DefId(1),
+                            env_args: vec![],
+                            origin: None,
+                        }),
+                        origin: None,
+                    },
+                    rule: ReduceRule::ListFilterCons,
+                },
+                true,
+            ),
+            (
+                "map_contains_empty",
+                VclTerm::Container {
+                    op: VclContainerOp::MapContains {
+                        map: Box::new(empty_map.clone()),
+                        key: Box::new(VclTerm::int_lit(0)),
+                    },
+                    origin: None,
+                },
+                VclTerm::bool_lit(false),
+                ProofStep::StepReduce {
+                    from: VclTerm::Container {
+                        op: VclContainerOp::MapContains {
+                            map: Box::new(empty_map.clone()),
+                            key: Box::new(VclTerm::int_lit(0)),
+                        },
+                        origin: None,
+                    },
+                    to: VclTerm::bool_lit(false),
+                    rule: ReduceRule::MapContainsEmpty,
+                },
+                true,
+            ),
+            (
+                "map_map_values_insert",
+                VclTerm::MapMapValues {
+                    map: Box::new(map_one.clone()),
+                    map_def: DefId(3),
+                    env_args: vec![],
+                    origin: None,
+                },
+                VclTerm::Container {
+                    op: VclContainerOp::MapSet {
+                        map: Box::new(VclTerm::MapMapValues {
+                            map: Box::new(empty_map.clone()),
+                            map_def: DefId(3),
+                            env_args: vec![],
+                            origin: None,
+                        }),
+                        key: Box::new(VclTerm::int_lit(1)),
+                        val: Box::new(VclTerm::Call {
+                            callee: DefId(3),
+                            args: vec![VclTerm::int_lit(1), VclTerm::int_lit(-5)],
+                            origin: None,
+                        }),
+                    },
+                    origin: None,
+                },
+                ProofStep::StepReduce {
+                    from: VclTerm::MapMapValues {
+                        map: Box::new(map_one),
+                        map_def: DefId(3),
+                        env_args: vec![],
+                        origin: None,
+                    },
+                    to: VclTerm::Container {
+                        op: VclContainerOp::MapSet {
+                            map: Box::new(VclTerm::MapMapValues {
+                                map: Box::new(empty_map),
+                                map_def: DefId(3),
+                                env_args: vec![],
+                                origin: None,
+                            }),
+                            key: Box::new(VclTerm::int_lit(1)),
+                            val: Box::new(VclTerm::Call {
+                                callee: DefId(3),
+                                args: vec![VclTerm::int_lit(1), VclTerm::int_lit(-5)],
+                                origin: None,
+                            }),
+                        },
+                        origin: None,
+                    },
+                    rule: ReduceRule::MapMapValuesInsert,
+                },
+                true,
+            ),
+            (
+                "guarded_def_unfold_valid",
+                VclTerm::Call {
+                    callee: DefId(4),
+                    args: vec![VclTerm::int_lit(2)],
+                    origin: None,
+                },
+                bin(VclBinOp::Mul, VclTerm::int_lit(2), VclTerm::int_lit(2)),
+                ProofStep::DefUnfold {
+                    callee: DefId(4),
+                    args: vec![VclTerm::int_lit(2)],
+                    precond_proofs: vec![ProofStep::EvalEq {
+                        lhs: bin(VclBinOp::Ne, VclTerm::int_lit(2), VclTerm::int_lit(1)),
+                        rhs: VclTerm::bool_lit(true),
+                    }],
+                },
+                true,
+            ),
+            // Negative / stuck cases: must be rejected by BOTH check_proof and eval_closed
+            (
+                "stuck_let_div0",
+                VclTerm::Let {
+                    var: x,
+                    ty: VclType::Int,
+                    val: Box::new(div0.clone()),
+                    body: Box::new(VclTerm::int_lit(5)),
+                    origin: None,
+                },
+                VclTerm::int_lit(5),
+                ProofStep::StepReduce {
+                    from: VclTerm::Let {
+                        var: x,
+                        ty: VclType::Int,
+                        val: Box::new(div0.clone()),
+                        body: Box::new(VclTerm::int_lit(5)),
+                        origin: None,
+                    },
+                    to: VclTerm::int_lit(5),
+                    rule: ReduceRule::LetBeta,
+                },
+                false,
+            ),
+            (
+                "stuck_if_true_div0",
+                VclTerm::If {
+                    cond: Box::new(VclTerm::bool_lit(true)),
+                    then_branch: Box::new(div0.clone()),
+                    else_branch: Box::new(VclTerm::int_lit(5)),
+                    origin: None,
+                },
+                div0.clone(),
+                ProofStep::StepReduce {
+                    from: VclTerm::If {
+                        cond: Box::new(VclTerm::bool_lit(true)),
+                        then_branch: Box::new(div0.clone()),
+                        else_branch: Box::new(VclTerm::int_lit(5)),
+                        origin: None,
+                    },
+                    to: div0,
+                    rule: ReduceRule::IfTrue,
+                },
+                false,
+            ),
+            (
+                "stuck_precond_ne_one",
+                VclTerm::Call {
+                    callee: DefId(4),
+                    args: vec![VclTerm::int_lit(1)],
+                    origin: None,
+                },
+                VclTerm::Call {
+                    callee: DefId(4),
+                    args: vec![VclTerm::int_lit(1)],
+                    origin: None,
+                },
+                ProofStep::Refl(VclTerm::Call {
+                    callee: DefId(4),
+                    args: vec![VclTerm::int_lit(1)],
+                    origin: None,
+                }),
+                false,
+            ),
+            (
+                "stuck_u64_overflow",
+                VclTerm::Let {
+                    var: x,
+                    ty: VclType::U64,
+                    val: Box::new(bin(
+                        VclBinOp::Add,
+                        VclTerm::u64_lit(u64::MAX),
+                        VclTerm::u64_lit(1),
+                    )),
+                    body: Box::new(VclTerm::int_lit(7)),
+                    origin: None,
+                },
+                VclTerm::int_lit(7),
+                ProofStep::StepReduce {
+                    from: VclTerm::Let {
+                        var: x,
+                        ty: VclType::U64,
+                        val: Box::new(bin(
+                            VclBinOp::Add,
+                            VclTerm::u64_lit(u64::MAX),
+                            VclTerm::u64_lit(1),
+                        )),
+                        body: Box::new(VclTerm::int_lit(7)),
+                        origin: None,
+                    },
+                    to: VclTerm::int_lit(7),
+                    rule: ReduceRule::LetBeta,
+                },
+                false,
+            ),
+        ];
+
+        for (label, lhs, rhs, step, expect_proved) in cases {
+            let pm = ProofModule {
+                module_name: format!("diff_{label}"),
+                helper_defs: vec![],
+                lemmas: vec![],
+                theorems: vec![TheoremDecl {
+                    theorem_id: format!("inc::{label}"),
+                    target_def: DefId(0),
+                    expected_target_digest: None,
+                    params: vec![],
+                    statement: VclProp::Eq(lhs.clone(), rhs.clone()),
+                    proof: step,
+                }],
+            };
+            let proved = check_proof(&env, &pm, 20_000);
+            let eval_l = eval_closed(&env, &lhs, 20_000);
+            let eval_r = eval_closed(&env, &rhs, 20_000);
+
+            assert_eq!(
+                proved.is_ok(),
+                expect_proved,
+                "case '{label}': unexpected check_proof result: {proved:?}"
+            );
+            if proved.is_ok() {
+                let (lv, _) = eval_l.unwrap_or_else(|e| {
+                    panic!("SOUNDNESS VIOLATION in '{label}': proved lhs stuck in eval_closed: {e}")
+                });
+                let (rv, _) = eval_r.unwrap_or_else(|e| {
+                    panic!("SOUNDNESS VIOLATION in '{label}': proved rhs stuck in eval_closed: {e}")
+                });
+                assert_eq!(
+                    lv, rv,
+                    "SOUNDNESS VIOLATION in '{label}': proved equality disagreed in eval_closed"
+                );
+            } else {
+                let either_stuck = matches!(
+                    eval_l,
+                    Err(KernelError::StuckDomainError { .. }
+                        | KernelError::PreconditionViolated { .. })
+                ) || matches!(
+                    eval_r,
+                    Err(KernelError::StuckDomainError { .. }
+                        | KernelError::PreconditionViolated { .. })
+                );
+                assert!(
+                    either_stuck,
+                    "negative case '{label}' expected stuck/precond error in eval_closed, got l={eval_l:?}, r={eval_r:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn k1_2_stage_c_proof_obligations_and_alpha_invariant_digest() {
+        let x = VarId(1);
+        let y = VarId(2);
+        let id_def = VclDef {
+            id: DefId(0),
+            name: "id_fn".to_string(),
+            version: Some("v1".to_string()),
+            params: vec![(x, "x".to_string(), VclType::Int)],
+            ret_ty: VclType::Int,
+            requires: None,
+            body: VclTerm::var(x),
+            origin: None,
+        };
+        let env = admit_env(&VclEnv {
+            defs: vec![id_def],
+            ..Default::default()
+        })
+        .unwrap();
+
+        let ob_id = ObligationId {
+            property_kind: PropertyKind::ContractLaw,
+            target_name: "id_fn".to_string(),
+            target_version: Some("v1".to_string()),
+            contract_name: "id_contract".to_string(),
+            contract_version: Some("v1".to_string()),
+            law_name: "identity".to_string(),
+        };
+        let goal_x = VclProp::Forall {
+            var: x,
+            ty: VclType::Int,
+            body: Box::new(VclProp::Eq(
+                VclTerm::Call {
+                    callee: DefId(0),
+                    args: vec![VclTerm::var(x)],
+                    origin: None,
+                },
+                VclTerm::var(x),
+            )),
+        };
+        let goal_y = VclProp::Forall {
+            var: y,
+            ty: VclType::Int,
+            body: Box::new(VclProp::Eq(
+                VclTerm::Call {
+                    callee: DefId(0),
+                    args: vec![VclTerm::var(y)],
+                    origin: None,
+                },
+                VclTerm::var(y),
+            )),
+        };
+        let ob_x = ProofObligation {
+            id: ob_id.clone(),
+            target_def: DefId(0),
+            goal: goal_x,
+        };
+        let ob_y = ProofObligation {
+            id: ob_id.clone(),
+            target_def: DefId(0),
+            goal: goal_y,
+        };
+        // Alpha-renamed goals must share the exact same obligation digest!
+        assert_eq!(
+            compute_obligation_digest(&env, &ob_x),
+            compute_obligation_digest(&env, &ob_y)
+        );
+
+        // 1. Matching theorem discharges ContractLaw obligation.
+        let good_pm = ProofModule {
+            module_name: "id_proof".to_string(),
+            helper_defs: vec![],
+            lemmas: vec![],
+            theorems: vec![TheoremDecl {
+                theorem_id: "id_fn::identity".to_string(),
+                target_def: DefId(0),
+                expected_target_digest: None,
+                params: vec![(y, "z".to_string(), VclType::Int)],
+                statement: VclProp::Eq(
+                    VclTerm::Call {
+                        callee: DefId(0),
+                        args: vec![VclTerm::var(y)],
+                        origin: None,
+                    },
+                    VclTerm::var(y),
+                ),
+                proof: ProofStep::DefUnfold {
+                    callee: DefId(0),
+                    args: vec![VclTerm::var(y)],
+                    precond_proofs: vec![],
+                },
+            }],
+        };
+        let certs =
+            check_proof_against_obligations(&env, std::slice::from_ref(&ob_x), &good_pm, 1000)
+                .expect("matching ContractLaw proof must verify");
+        assert_eq!(certs.len(), 1);
+        assert_eq!(certs[0].vcl_version, "vcl-k1-v2");
+        assert_eq!(certs[0].property_kind, PropertyKind::ContractLaw);
+        assert_eq!(certs[0].obligation_id.as_ref(), Some(&ob_id));
+        assert_eq!(
+            certs[0].obligation_digest.as_deref(),
+            Some(compute_obligation_digest(&env, &ob_x).as_str())
+        );
+
+        // 2. Without obligations, `check_proof` can only emit `UserTheorem`.
+        let user_certs = check_proof(&env, &good_pm, 1000).expect("standalone proof verifies");
+        assert_eq!(user_certs[0].property_kind, PropertyKind::UserTheorem);
+        assert_eq!(user_certs[0].obligation_id, None);
+        assert_eq!(user_certs[0].obligation_digest, None);
+
+        // 3. Reflexive theorem with the same theorem_id CANNOT discharge ContractLaw!
+        let bad_refl = ProofModule {
+            module_name: "bad_refl".to_string(),
+            helper_defs: vec![],
+            lemmas: vec![],
+            theorems: vec![TheoremDecl {
+                theorem_id: "id_fn::identity".to_string(),
+                target_def: DefId(0),
+                expected_target_digest: None,
+                params: vec![(x, "x".to_string(), VclType::Int)],
+                statement: VclProp::Eq(
+                    VclTerm::Call {
+                        callee: DefId(0),
+                        args: vec![VclTerm::var(x)],
+                        origin: None,
+                    },
+                    VclTerm::Call {
+                        callee: DefId(0),
+                        args: vec![VclTerm::var(x)],
+                        origin: None,
+                    },
+                ),
+                proof: ProofStep::Refl(VclTerm::Call {
+                    callee: DefId(0),
+                    args: vec![VclTerm::var(x)],
+                    origin: None,
+                }),
+            }],
+        };
+        assert!(matches!(
+            check_proof_against_obligations(&env, std::slice::from_ref(&ob_x), &bad_refl, 1000),
+            Err(KernelError::ProofRejected { .. })
+        ));
+
+        // 4. Duplicate obligations are rejected.
+        assert!(matches!(
+            check_proof_against_obligations(&env, &[ob_x.clone(), ob_y.clone()], &good_pm, 1000),
+            Err(KernelError::ProofRejected { .. })
+        ));
+
+        // 5. Open (unclosed) obligation with free variable is rejected.
+        let open_ob = ProofObligation {
+            id: ob_id,
+            target_def: DefId(0),
+            goal: VclProp::Eq(VclTerm::var(x), VclTerm::var(x)),
+        };
+        assert!(matches!(
+            check_proof_against_obligations(&env, &[open_ob], &good_pm, 1000),
+            Err(KernelError::ProofRejected { .. })
+        ));
     }
 }

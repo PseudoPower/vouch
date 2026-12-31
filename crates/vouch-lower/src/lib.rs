@@ -2,20 +2,23 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use vouch_front::ast::{
-    BinOp, EnumId as FrontEnumId, FnFlavor, ParamMode, QuantifierKind, StructId as FrontStructId,
-    UnaryOp, ValType,
+    BinOp, Determinism, EnumId as FrontEnumId, FnFlavor, ParamMode, QuantifierKind,
+    StructId as FrontStructId, UnaryOp, ValType,
 };
 use vouch_front::sema::{
-    CallTarget, FnId, LocalId, TypedContainerOp, TypedExprKind, TypedMatchArm, TypedParam,
+    CallTarget, FnId, FnRole, LocalId, TypedContainerOp, TypedExprKind, TypedMatchArm, TypedParam,
     TypedPattern, TypedStmt,
 };
 use vouch_front::span::{SourceMap, Span};
 use vouch_kernel::{
-    DefId, EnumId, SourceOrigin, StructId, VarId, VclBinOp, VclContainerOp, VclDef, VclEnumDecl,
-    VclEnv, VclGoal, VclMatchArm, VclPattern, VclStructDecl, VclTerm, VclType, VclUnaryOp,
-    VclValue,
+    DefId, EnumId, ObligationId, ProofObligation, PropertyKind, SourceOrigin, StructId, VarId,
+    VclBinOp, VclContainerOp, VclDef, VclEnumDecl, VclEnv, VclGoal, VclMatchArm, VclPattern,
+    VclProp, VclStructDecl, VclTerm, VclType, VclUnaryOp, VclValue,
 };
-use vouch_sir::{DecisionCase, SirExpr, SirFunction, SirModule, SirParam, SirViaClause};
+use vouch_sir::{
+    DecisionCase, NormalizedLawKind, SirContract, SirExpr, SirFunction, SirLaw, SirModule,
+    SirParam, SirViaClause, SlotPattern,
+};
 
 /// Fault injection hooks used exclusively by T08 / T15 regression tests to verify that
 /// SIR↔VCL dual-evaluation catches lowering bugs and blocks certificate issuance.
@@ -80,6 +83,21 @@ pub struct LoweredEnv {
 
 /// Backwards-compatible alias for S0 callers.
 pub type LoweredTarget = LoweredEnv;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnsupportedObligation {
+    pub contract_name: String,
+    pub contract_version: Option<String>,
+    pub law_name: String,
+    pub target_name: String,
+    pub reason: String,
+}
+
+pub struct LoweredTargetWithObligations {
+    pub lowered: LoweredEnv,
+    pub obligations: Vec<ProofObligation>,
+    pub unsupported_obligations: Vec<UnsupportedObligation>,
+}
 
 pub fn fn_has_inout(f: &SirFunction) -> bool {
     f.params.iter().any(|p| p.mode == ParamMode::InOut)
@@ -207,6 +225,7 @@ pub fn lower_function_env_with_fault(
         module,
         sm,
         fault,
+        contract_call_subst: None,
         next_def_id: max_fn_id + 1000,
         next_var_id: max_param_local.max(100_000) + 1,
         next_synth_local_id: 0x8000_0000,
@@ -253,6 +272,295 @@ pub fn lower_function_env_with_fault(
         via_adapter_ok_def,
         via_obs_def,
         via_dec_eval_def,
+    })
+}
+
+/// Independently lower `target_fn_id`, its reachable dependencies, any additional helper
+/// functions referenced only by contract/law preconditions or bodies, and every eligible
+/// deterministic single-point `SirLaw` into closed `ProofObligation` goals.
+pub fn lower_function_env_with_obligations(
+    module: &SirModule,
+    sm: &SourceMap,
+    target_fn_id: FnId,
+) -> Result<LoweredTargetWithObligations, LowerError> {
+    let mut target_reachable = BTreeSet::new();
+    let mut queue = vec![target_fn_id];
+    while let Some(fid) = queue.pop() {
+        if !target_reachable.insert(fid) {
+            continue;
+        }
+        if let Some(func) = module.function(fid) {
+            for r in &func.requires {
+                collect_fn_callees(&r.expr, &mut queue);
+            }
+            collect_fn_callees(&func.body, &mut queue);
+            if fid == target_fn_id
+                && let Some(via) = &func.via
+            {
+                for arm in &via.arms {
+                    if let Some(g) = &arm.guard {
+                        collect_fn_callees(g, &mut queue);
+                    }
+                    collect_fn_callees(&arm.body, &mut queue);
+                }
+            }
+        }
+    }
+
+    let max_fn_id = module.functions.iter().map(|f| f.id.0).max().unwrap_or(0);
+    let max_param_local = module
+        .functions
+        .iter()
+        .flat_map(|f| f.params.iter().map(|p| p.id.0))
+        .max()
+        .unwrap_or(0);
+
+    let structs: Vec<VclStructDecl> = module
+        .structs
+        .iter()
+        .map(|s| VclStructDecl {
+            id: StructId(s.id.0),
+            name: s.name.clone(),
+            fields: s
+                .fields
+                .iter()
+                .map(|(n, t)| (n.clone(), lower_val_type(t)))
+                .collect(),
+        })
+        .collect();
+
+    let enums: Vec<VclEnumDecl> = module
+        .enums
+        .iter()
+        .map(|e| VclEnumDecl {
+            id: EnumId(e.id.0),
+            name: e.name.clone(),
+            variants: e
+                .variants
+                .iter()
+                .map(|(n, t)| (n.clone(), t.as_ref().map(lower_val_type)))
+                .collect(),
+        })
+        .collect();
+
+    let mut ctx = LowerBuilder {
+        module,
+        sm,
+        fault: LowerFault::None,
+        contract_call_subst: None,
+        next_def_id: max_fn_id + 1000,
+        next_var_id: max_param_local.max(100_000) + 1,
+        next_synth_local_id: 0x8000_0000,
+        lifted_defs: Vec::new(),
+    };
+
+    // Lower `target_fn` and its reachable callees FIRST to preserve exact lifted-def indices.
+    let mut user_defs = Vec::with_capacity(target_reachable.len());
+    for &fid in &target_reachable {
+        let func = module
+            .function(fid)
+            .expect("reachable FnId must exist in SirModule");
+        user_defs.push(ctx.lower_single_fn(func)?);
+    }
+
+    let target_fn = module
+        .function(target_fn_id)
+        .expect("target FnId must exist in SirModule");
+
+    let mut via_defs = Vec::new();
+    let (via_adapter_ok_def, via_obs_def, via_dec_eval_def) = if let Some(via) = &target_fn.via {
+        let lowered_via = ctx.lower_via_defs(target_fn, via)?;
+        let adapter_id = lowered_via.adapter_ok.id;
+        let obs_id = lowered_via.obs.id;
+        let dec_eval_id = lowered_via.dec_eval.id;
+        via_defs.push(lowered_via.adapter_ok);
+        via_defs.push(lowered_via.obs);
+        via_defs.push(lowered_via.dec_eval);
+        (Some(adapter_id), Some(obs_id), Some(dec_eval_id))
+    } else {
+        (None, None, None)
+    };
+
+    // Independently enumerate and lower eligible ContractLaw obligations AFTER `target_fn`.
+    let mut lowered_fn_ids = target_reachable;
+    let mut extra_user_defs: Vec<VclDef> = Vec::new();
+    let mut obligations: Vec<ProofObligation> = Vec::new();
+    let mut unsupported_obligations: Vec<UnsupportedObligation> = Vec::new();
+
+    if let FnRole::Candidate(cid) | FnRole::SpecBody(cid) = target_fn.role
+        && let Some(contract) = module.contract(cid)
+    {
+        for law in module.laws.iter().filter(|l| l.target_contract == cid) {
+            let push_unsupported = |out: &mut Vec<UnsupportedObligation>, reason: String| {
+                out.push(UnsupportedObligation {
+                    contract_name: contract.name.clone(),
+                    contract_version: contract.version.clone(),
+                    law_name: law.name.clone(),
+                    target_name: target_fn.name.clone(),
+                    reason,
+                });
+            };
+
+            if contract.determinism != Determinism::Deterministic {
+                push_unsupported(
+                    &mut unsupported_obligations,
+                    "@nondet contract laws are not supported for first-batch universal VCL obligations"
+                        .to_string(),
+                );
+                continue;
+            }
+            if target_fn.via.is_some() {
+                push_unsupported(
+                    &mut unsupported_obligations,
+                    "candidates using `implements ... via` state adaptation are not supported for first-batch universal VCL obligations"
+                        .to_string(),
+                );
+                continue;
+            }
+            if fn_has_inout(target_fn) {
+                push_unsupported(
+                    &mut unsupported_obligations,
+                    "candidates with `inout` parameters are not supported for first-batch universal VCL obligations"
+                        .to_string(),
+                );
+                continue;
+            }
+            let same_sig = target_fn.params.len() == contract.params.len()
+                && target_fn
+                    .params
+                    .iter()
+                    .zip(&contract.params)
+                    .all(|(a, b)| a.ty == b.ty)
+                && target_fn.ret_ty == contract.ret_ty;
+            if !same_sig {
+                push_unsupported(
+                    &mut unsupported_obligations,
+                    "candidate signature differs from target contract signature".to_string(),
+                );
+                continue;
+            }
+            if law.target_version.is_some() && law.target_version != contract.version {
+                push_unsupported(
+                    &mut unsupported_obligations,
+                    format!(
+                        "law target version {:?} does not match contract version {:?}",
+                        law.target_version, contract.version
+                    ),
+                );
+                continue;
+            }
+
+            let slot_bindings = match &law.kind {
+                NormalizedLawKind::Pointwise { slot_bindings, .. } => {
+                    if slot_bindings.len() != contract.params.len()
+                        || law.call_events.iter().any(|ev| ev.in_repeated_context)
+                    {
+                        push_unsupported(
+                            &mut unsupported_obligations,
+                            "law call pattern does not match single-point contract slots"
+                                .to_string(),
+                        );
+                        continue;
+                    }
+                    slot_bindings
+                }
+                NormalizedLawKind::SingleCallUninverted => {
+                    push_unsupported(
+                        &mut unsupported_obligations,
+                        "non-bijective single-call law pattern is not supported for first-batch universal VCL obligations"
+                            .to_string(),
+                    );
+                    continue;
+                }
+                NormalizedLawKind::CrossInput => {
+                    push_unsupported(
+                        &mut unsupported_obligations,
+                        "cross-input / multi-call law is not supported for first-batch universal VCL obligations"
+                            .to_string(),
+                    );
+                    continue;
+                }
+            };
+
+            // Transactionally lower extra Law-only helper definitions + obligation goal.
+            let lifted_checkpoint = ctx.lifted_defs.len();
+            let extra_defs_checkpoint = extra_user_defs.len();
+            let fn_ids_checkpoint = lowered_fn_ids.clone();
+
+            let lower_result: Result<ProofObligation, LowerError> = (|| {
+                let mut law_queue = Vec::new();
+                for r in &contract.requires {
+                    collect_fn_callees(&r.expr, &mut law_queue);
+                }
+                for r in &law.requires {
+                    collect_fn_callees(&r.expr, &mut law_queue);
+                }
+                collect_fn_callees(&law.raw_body, &mut law_queue);
+                for slot in slot_bindings {
+                    if let SlotPattern::ClosedConst(e) = slot {
+                        collect_fn_callees(e, &mut law_queue);
+                    }
+                }
+
+                let mut new_reachable = BTreeSet::new();
+                while let Some(fid) = law_queue.pop() {
+                    if lowered_fn_ids.contains(&fid) || !new_reachable.insert(fid) {
+                        continue;
+                    }
+                    if let Some(func) = module.function(fid) {
+                        for r in &func.requires {
+                            collect_fn_callees(&r.expr, &mut law_queue);
+                        }
+                        collect_fn_callees(&func.body, &mut law_queue);
+                    }
+                }
+
+                for fid in new_reachable {
+                    let func = module
+                        .function(fid)
+                        .expect("law-reachable FnId must exist in SirModule");
+                    extra_user_defs.push(ctx.lower_single_fn(func)?);
+                    lowered_fn_ids.insert(fid);
+                }
+
+                ctx.lower_pointwise_law_obligation(contract, law, target_fn, slot_bindings)
+            })();
+
+            match lower_result {
+                Ok(ob) => obligations.push(ob),
+                Err(err) => {
+                    ctx.lifted_defs.truncate(lifted_checkpoint);
+                    extra_user_defs.truncate(extra_defs_checkpoint);
+                    lowered_fn_ids = fn_ids_checkpoint;
+                    ctx.contract_call_subst = None;
+                    push_unsupported(
+                        &mut unsupported_obligations,
+                        format!("law could not be lowered to VCL obligation: {err}"),
+                    );
+                }
+            }
+        }
+    }
+
+    let mut all_defs = ctx.lifted_defs;
+    all_defs.extend(user_defs);
+    all_defs.extend(extra_user_defs);
+    all_defs.extend(via_defs);
+
+    Ok(LoweredTargetWithObligations {
+        lowered: LoweredEnv {
+            env: VclEnv {
+                structs,
+                enums,
+                defs: all_defs,
+            },
+            target_def: DefId(target_fn_id.0),
+            via_adapter_ok_def,
+            via_obs_def,
+            via_dec_eval_def,
+        },
+        obligations,
+        unsupported_obligations,
     })
 }
 
@@ -326,6 +634,7 @@ fn lower_decision_goal_inner(
         module,
         sm,
         fault: LowerFault::None,
+        contract_call_subst: None,
         next_def_id: max_def + 100,
         next_var_id: 500_000,
         next_synth_local_id: 0x8000_0000,
@@ -508,6 +817,7 @@ struct LowerBuilder<'a> {
     module: &'a SirModule,
     sm: &'a SourceMap,
     fault: LowerFault,
+    contract_call_subst: Option<(vouch_sir::SirContractId, DefId)>,
     next_def_id: u32,
     next_var_id: u32,
     next_synth_local_id: u32,
@@ -608,6 +918,124 @@ impl<'a> LowerBuilder<'a> {
             );
         }
         Ok(Some(acc))
+    }
+
+    fn lower_pointwise_law_obligation(
+        &mut self,
+        contract: &SirContract,
+        law: &SirLaw,
+        target_fn: &SirFunction,
+        slot_bindings: &[SlotPattern],
+    ) -> Result<ProofObligation, LowerError> {
+        let mut law_var_map: BTreeMap<LocalId, (VarId, VclType)> = BTreeMap::new();
+        let mut law_param_vids: Vec<(VarId, VclType)> = Vec::with_capacity(law.params.len());
+        for p in &law.params {
+            let vid = self.alloc_var();
+            let vty = lower_val_type(&p.ty);
+            law_var_map.insert(p.id, (vid, vty.clone()));
+            law_param_vids.push((vid, vty));
+        }
+
+        let empty_muts = BTreeSet::new();
+        let mut contract_var_map: BTreeMap<LocalId, (VarId, VclType)> = BTreeMap::new();
+        let mut const_slot_lets: BTreeMap<LocalId, Vec<PendingLet>> = BTreeMap::new();
+        for (c_param, slot) in contract.params.iter().zip(slot_bindings) {
+            match slot {
+                SlotPattern::BindParam(lp_id) => {
+                    let bound = law_var_map.get(lp_id).cloned().ok_or_else(|| {
+                        LowerError::UnsupportedImperativeControlFlow {
+                            reason: format!(
+                                "law '{}' slot binding LocalId({}) not found in law parameters",
+                                law.name, lp_id.0
+                            ),
+                            span: law.span,
+                        }
+                    })?;
+                    contract_var_map.insert(c_param.id, bound);
+                }
+                SlotPattern::ClosedConst(const_expr) => {
+                    let mut empty_map = BTreeMap::new();
+                    let (mut lets, cterm) =
+                        self.lower_expr_effects(const_expr, &mut empty_map, &empty_muts, None)?;
+                    let c_vid = self.alloc_var();
+                    let c_ty = lower_val_type(&c_param.ty);
+                    lets.push(PendingLet {
+                        var: c_vid,
+                        ty: c_ty.clone(),
+                        val: cterm,
+                        origin: span_to_origin(self.sm, const_expr.span),
+                    });
+                    contract_var_map.insert(c_param.id, (c_vid, c_ty));
+                    const_slot_lets.insert(c_param.id, lets);
+                }
+            }
+        }
+
+        let mut antecedents: Vec<VclProp> = Vec::new();
+        // 1. Contract preconditions (in declaration order)
+        for c_req in &contract.requires {
+            let mut free = BTreeSet::new();
+            collect_free_in_expr(&c_req.expr, &BTreeSet::new(), &[], &mut free);
+            let mut prefix_lets = Vec::new();
+            for c_param in &contract.params {
+                if free.contains(&c_param.id)
+                    && let Some(clets) = const_slot_lets.get(&c_param.id)
+                {
+                    prefix_lets.extend(clets.iter().cloned());
+                }
+            }
+            let mut cmap = contract_var_map.clone();
+            let (lets, term) =
+                self.lower_expr_effects(&c_req.expr, &mut cmap, &empty_muts, None)?;
+            prefix_lets.extend(lets);
+            antecedents.push(bool_term_to_prop(wrap_lets(prefix_lets, term)));
+        }
+
+        // 2. Law preconditions & body (with abstract contract calls bound to `target_fn`)
+        let prev_subst = self
+            .contract_call_subst
+            .replace((contract.id, DefId(target_fn.id.0)));
+        let law_res: Result<(Vec<VclProp>, VclProp), LowerError> = (|| {
+            let mut law_ants = Vec::with_capacity(law.requires.len());
+            for l_req in &law.requires {
+                let mut lmap = law_var_map.clone();
+                let (lets, term) =
+                    self.lower_expr_effects(&l_req.expr, &mut lmap, &empty_muts, None)?;
+                law_ants.push(bool_term_to_prop(wrap_lets(lets, term)));
+            }
+            let mut bmap = law_var_map.clone();
+            let (blets, bterm) =
+                self.lower_expr_effects(&law.raw_body, &mut bmap, &empty_muts, None)?;
+            Ok((law_ants, bool_term_to_prop(wrap_lets(blets, bterm))))
+        })();
+        self.contract_call_subst = prev_subst;
+        let (law_ants, body_prop) = law_res?;
+        antecedents.extend(law_ants);
+
+        let mut goal = body_prop;
+        for ant in antecedents.into_iter().rev() {
+            goal = VclProp::Implies(Box::new(ant), Box::new(goal));
+        }
+        for (vid, vty) in law_param_vids.into_iter().rev() {
+            goal = VclProp::Forall {
+                var: vid,
+                ty: vty,
+                body: Box::new(goal),
+            };
+        }
+
+        Ok(ProofObligation {
+            id: ObligationId {
+                property_kind: PropertyKind::ContractLaw,
+                target_name: target_fn.name.clone(),
+                target_version: target_fn.version.clone(),
+                contract_name: contract.name.clone(),
+                contract_version: contract.version.clone(),
+                law_name: law.name.clone(),
+            },
+            target_def: DefId(target_fn.id.0),
+            goal,
+        })
     }
 
     fn lower_via_defs(
@@ -1736,10 +2164,33 @@ impl<'a> LowerBuilder<'a> {
                         Ok((lets, call_term))
                     }
                 }
-                CallTarget::Contract(_) => Err(LowerError::AbstractContractInTerm {
-                    callee: callee_name.clone(),
-                    span: expr.span,
-                }),
+                CallTarget::Contract(cid) => {
+                    if let Some((subst_cid, target_def_id)) = self.contract_call_subst
+                        && *cid == subst_cid
+                    {
+                        let mut lets = Vec::new();
+                        let mut vargs = Vec::with_capacity(args.len());
+                        for a in args {
+                            let (al, at) =
+                                self.lower_expr_effects(&a.expr, var_map, mut_locals, ret_ctx)?;
+                            lets.extend(al);
+                            vargs.push(at);
+                        }
+                        Ok((
+                            lets,
+                            VclTerm::Call {
+                                callee: target_def_id,
+                                args: vargs,
+                                origin,
+                            },
+                        ))
+                    } else {
+                        Err(LowerError::AbstractContractInTerm {
+                            callee: callee_name.clone(),
+                            span: expr.span,
+                        })
+                    }
+                }
             },
             TypedExprKind::ContainerOp(cop) => {
                 self.lower_container_op(cop, expr.span, var_map, mut_locals, ret_ctx)
@@ -3775,6 +4226,18 @@ fn collect_fn_callees_stmts(stmts: &[TypedStmt], out: &mut Vec<FnId>) {
     }
 }
 
+fn bool_term_to_prop(term: VclTerm) -> VclProp {
+    match term {
+        VclTerm::Binary {
+            op: VclBinOp::Eq,
+            lhs,
+            rhs,
+            ..
+        } => VclProp::Eq(*lhs, *rhs),
+        other => VclProp::BoolTrue(other),
+    }
+}
+
 fn span_to_origin(sm: &SourceMap, span: Span) -> Option<SourceOrigin> {
     let file = sm.file(span.file_id)?;
     Some(SourceOrigin {
@@ -4408,5 +4871,147 @@ pub total fn tail_inout_call(inout a: Int, delta: Int) -> Bool {
         let admitted = admit_env(&lowered.env).unwrap();
         let cert = check_eval_eq(&admitted, &goal1, 100_000).unwrap();
         assert_eq!(cert.vcl_version, VCL_VERSION);
+    }
+
+    #[test]
+    fn k1_2_stage_c_settlement_obligations_and_single_mutations() {
+        use vouch_kernel::{compute_obligation_digest, props_alpha_eq};
+        use vouch_sir::compile_single;
+
+        // 1. Settlement v1.vch produces independent `conservation` + `empty_batch` obligations
+        //    and reports `swap_neighbors` / `split_two` as unsupported cross-input obligations.
+        let sources = load_settlement_sources(None);
+        let (sm, res) = compile(&sources);
+        let module = res.unwrap();
+        let settle_model = module.find_function("settle_model").unwrap();
+        let out = lower_function_env_with_obligations(&module, &sm, settle_model.id).unwrap();
+        let admitted = admit_env(&out.lowered.env).unwrap();
+
+        let ob_names: Vec<&str> = out
+            .obligations
+            .iter()
+            .map(|o| o.id.law_name.as_str())
+            .collect();
+        assert_eq!(ob_names, vec!["conservation", "empty_batch"]);
+        let unsup_names: Vec<&str> = out
+            .unsupported_obligations
+            .iter()
+            .map(|u| u.law_name.as_str())
+            .collect();
+        assert_eq!(unsup_names, vec!["swap_neighbors", "split_two"]);
+
+        // Validate every generated obligation in `vouch-kernel` (0-theorem proof module).
+        let empty_pm = vouch_kernel::ProofModule {
+            module_name: "validate_obs".to_string(),
+            helper_defs: vec![],
+            lemmas: vec![],
+            theorems: vec![],
+        };
+        vouch_kernel::check_proof_against_obligations(&admitted, &out.obligations, &empty_pm, 1000)
+            .expect("generated settlement obligations must pass kernel closed/domain validation");
+
+        // 2. Single-mutation sensitivity + alpha-renaming invariance on a self-contained contract.
+        let base_src = r#"
+            total fn law_only_bonus(x: Int) -> Int { x + 1 }
+            total fn guard_ok(x: Int) -> bool { x >= 0 }
+
+            contract add_c@v1(a: Int, b: Int) -> Int
+                requires guard_ok(a)
+
+            law sum_law(a: Int, b: Int) for add_c
+                requires b >= 0
+            {
+                law_only_bonus(add_c(a, b)) == law_only_bonus(a + b)
+            }
+
+            total fn add_impl(a: Int, b: Int) -> Int implements add_c {
+                a + b
+            }
+
+            total fn add_alt(a: Int, b: Int) -> Int implements add_c {
+                b + a
+            }
+        "#;
+
+        let lower_ob = |src: &str, target: &str| {
+            let (smap, mres) = compile_single("mut.vch", src);
+            let m = mres.expect("source must compile");
+            let f = m.find_function(target).expect("target fn");
+            let lo = lower_function_env_with_obligations(&m, &smap, f.id).expect("lower");
+            let adm = admit_env(&lo.lowered.env).expect("admit");
+            assert_eq!(lo.obligations.len(), 1);
+            let ob = lo.obligations[0].clone();
+            let dig = compute_obligation_digest(&adm, &ob);
+            (adm, ob, dig)
+        };
+
+        let (_adm_base, ob_base, dig_base) = lower_ob(base_src, "add_impl");
+
+        // Positive alpha-renaming + whitespace/line shift: identical obligation_digest & alpha-eq!
+        let alpha_src = r#"
+            total fn law_only_bonus(z: Int) -> Int { z + 1 }
+            total fn guard_ok(z: Int) -> bool { z >= 0 }
+
+            contract add_c@v1(p: Int, q: Int) -> Int
+                requires guard_ok(p)
+
+            // Extra comment shifting source line numbers
+            law sum_law(u: Int, v: Int) for add_c
+                requires v >= 0
+            {
+                law_only_bonus(add_c(u, v)) == law_only_bonus(u + v)
+            }
+
+            total fn add_impl(x: Int, y: Int) -> Int implements add_c {
+                x + y
+            }
+
+            total fn add_alt(a: Int, b: Int) -> Int implements add_c {
+                b + a
+            }
+        "#;
+        let (_adm_alpha, ob_alpha, dig_alpha) = lower_ob(alpha_src, "add_impl");
+        assert!(props_alpha_eq(&ob_base.goal, &ob_alpha.goal));
+        assert_eq!(
+            dig_base, dig_alpha,
+            "alpha-renaming + whitespace must preserve obligation_digest"
+        );
+
+        // Mutation 1: Law guard (`b >= 0` -> `b > 0`)
+        let mut_guard = base_src.replace("requires b >= 0", "requires b > 0");
+        let (_, ob_g, dig_g) = lower_ob(&mut_guard, "add_impl");
+        assert!(!props_alpha_eq(&ob_base.goal, &ob_g.goal));
+        assert_ne!(dig_base, dig_g);
+
+        // Mutation 2: Parameter order in Law (`(a: Int, b: Int)` -> `(b: Int, a: Int)`)
+        let mut_order =
+            base_src.replace("law sum_law(a: Int, b: Int)", "law sum_law(b: Int, a: Int)");
+        let (_, ob_o, dig_o) = lower_ob(&mut_order, "add_impl");
+        assert!(!props_alpha_eq(&ob_base.goal, &ob_o.goal));
+        assert_ne!(dig_base, dig_o);
+
+        // Mutation 3: Target candidate (`add_impl` -> `add_alt`)
+        let (_, ob_c, dig_c) = lower_ob(base_src, "add_alt");
+        assert_ne!(ob_base.id, ob_c.id);
+        assert_ne!(dig_base, dig_c);
+
+        // Mutation 4: Contract version (`@v1` -> `@v2`)
+        let mut_ver = base_src.replace("contract add_c@v1", "contract add_c@v2");
+        let (_, ob_v, dig_v) = lower_ob(&mut_ver, "add_impl");
+        assert_ne!(ob_base.id, ob_v.id);
+        assert_ne!(dig_base, dig_v);
+
+        // Mutation 5: Law-only helper definition (`x + 1` -> `x + 2`)
+        let mut_helper = base_src.replace("x + 1", "x + 2");
+        let (adm_h, _ob_h, dig_h) = lower_ob(&mut_helper, "add_impl");
+        assert_ne!(
+            _adm_base.env_digest(),
+            adm_h.env_digest(),
+            "law-only helper must affect env_digest"
+        );
+        assert_ne!(
+            dig_base, dig_h,
+            "law-only helper change must invalidate obligation_digest"
+        );
     }
 }

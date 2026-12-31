@@ -12,10 +12,13 @@ use std::path::Path;
 
 use vouch_front::span::SourceMap;
 use vouch_kernel::{
-    AdmittedEnv, DefId, KernelError, ProofModule, UniversalCertificate, VCL_VERSION, admit_env,
-    check_proof,
+    AdmittedEnv, DefId, KernelError, ProofModule, ProofObligation, PropertyKind,
+    UniversalCertificate, VCL_VERSION, admit_env, check_proof_against_obligations,
+    compute_obligation_digest,
 };
-use vouch_lower::{LowerError, LoweredEnv, lower_function_env};
+use vouch_lower::{
+    LowerError, LoweredEnv, UnsupportedObligation, lower_function_env_with_obligations,
+};
 use vouch_sir::{SirFnId, SirModule};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,6 +95,15 @@ pub struct CompiledVpf {
     pub proof_module: ProofModule,
 }
 
+pub struct ProveOutput {
+    pub compiled: CompiledVpf,
+    pub lowered: LoweredEnv,
+    pub obligations: Vec<ProofObligation>,
+    pub unsupported_obligations: Vec<UnsupportedObligation>,
+    pub admitted: AdmittedEnv,
+    pub certs: Vec<UniversalCertificate>,
+}
+
 /// Quickly extract the target function name from a `.vpf` header (`proof_module <name> for <target>`).
 pub fn parse_vpf_target(vpf_src: &str) -> Result<String, VpfError> {
     parser::parse_vpf_target(vpf_src)
@@ -114,14 +126,26 @@ pub fn resolve_target_fn(module: &SirModule, target_name: &str) -> Option<SirFnI
 
 /// Parse and compile a `.vpf` proof script into a typed `vouch_kernel::ProofModule`
 /// strictly outside the kernel TCB. Every compiled proof MUST be independently verified
-/// by `vouch_kernel::check_proof`.
+/// by `vouch_kernel::check_proof_against_obligations`.
 pub fn compile_vpf(
     vpf_src: &str,
     module: &SirModule,
     lowered: &LoweredEnv,
     admitted: &AdmittedEnv,
 ) -> Result<CompiledVpf, VpfError> {
-    let (target_name, proof_module) = compiler::compile_module(vpf_src, module, lowered, admitted)?;
+    compile_vpf_with_obligations(vpf_src, module, lowered, admitted, &[])
+}
+
+/// Compile a `.vpf` proof script against independently lowered source `ProofObligation`s.
+pub fn compile_vpf_with_obligations(
+    vpf_src: &str,
+    module: &SirModule,
+    lowered: &LoweredEnv,
+    admitted: &AdmittedEnv,
+    obligations: &[ProofObligation],
+) -> Result<CompiledVpf, VpfError> {
+    let (target_name, proof_module) =
+        compiler::compile_module_with_obligations(vpf_src, module, lowered, admitted, obligations)?;
     Ok(CompiledVpf {
         target_name,
         proof_module,
@@ -135,7 +159,18 @@ pub fn compile_vpf_json(
     lowered: &LoweredEnv,
     admitted: &AdmittedEnv,
 ) -> Result<String, VpfError> {
-    let compiled = compile_vpf(vpf_src, module, lowered, admitted)?;
+    compile_vpf_json_with_obligations(vpf_src, module, lowered, admitted, &[])
+}
+
+/// Compile a `.vpf` proof script against source obligations and serialize as canonical JSON.
+pub fn compile_vpf_json_with_obligations(
+    vpf_src: &str,
+    module: &SirModule,
+    lowered: &LoweredEnv,
+    admitted: &AdmittedEnv,
+    obligations: &[ProofObligation],
+) -> Result<String, VpfError> {
+    let compiled = compile_vpf_with_obligations(vpf_src, module, lowered, admitted, obligations)?;
     proof_module_to_json(&compiled.proof_module)
 }
 
@@ -151,8 +186,54 @@ pub fn proof_module_from_json(json: &str) -> Result<ProofModule, VpfError> {
         .map_err(|e| VpfError::new(format!("failed to deserialize ProofModule JSON: {e}")))
 }
 
-/// End-to-end proof pipeline: extract target, lower to VCL, admit in `vouch-kernel`,
-/// compile `.vpf` into primitive `ProofStep` trees, and independently verify via `vouch_kernel::check_proof`.
+/// End-to-end proof pipeline with independent source obligation lowering:
+/// extract target, lower target + source obligations to VCL, admit in `vouch-kernel`,
+/// compile `.vpf` into primitive `ProofStep` trees (rejecting zero-theorem modules),
+/// and independently verify via `vouch_kernel::check_proof_against_obligations`.
+pub fn prove_vpf_with_obligations(
+    vpf_src: &str,
+    module: &SirModule,
+    sm: &SourceMap,
+    max_eval_steps: u64,
+) -> Result<ProveOutput, ProveError> {
+    let target_name = parse_vpf_target(vpf_src)?;
+    let target_fn_id =
+        resolve_target_fn(module, &target_name).ok_or_else(|| ProveError::TargetNotFound {
+            name: target_name.clone(),
+        })?;
+    let lowered_with_ob =
+        lower_function_env_with_obligations(module, sm, target_fn_id).map_err(ProveError::Lower)?;
+    let admitted = admit_env(&lowered_with_ob.lowered.env).map_err(ProveError::Admit)?;
+    let compiled = compile_vpf_with_obligations(
+        vpf_src,
+        module,
+        &lowered_with_ob.lowered,
+        &admitted,
+        &lowered_with_ob.obligations,
+    )?;
+    if compiled.proof_module.theorems.is_empty() {
+        return Err(ProveError::Vpf(VpfError::new(
+            "proof module contains no `theorem` declarations; at least one theorem is required for universal proof verification",
+        )));
+    }
+    let certs = check_proof_against_obligations(
+        &admitted,
+        &lowered_with_ob.obligations,
+        &compiled.proof_module,
+        max_eval_steps,
+    )
+    .map_err(ProveError::Kernel)?;
+    Ok(ProveOutput {
+        compiled,
+        lowered: lowered_with_ob.lowered,
+        obligations: lowered_with_ob.obligations,
+        unsupported_obligations: lowered_with_ob.unsupported_obligations,
+        admitted,
+        certs,
+    })
+}
+
+/// End-to-end proof pipeline preserving the 4-tuple return signature.
 pub fn prove_vpf(
     vpf_src: &str,
     module: &SirModule,
@@ -167,33 +248,58 @@ pub fn prove_vpf(
     ),
     ProveError,
 > {
-    let target_name = parse_vpf_target(vpf_src)?;
-    let target_fn_id =
-        resolve_target_fn(module, &target_name).ok_or_else(|| ProveError::TargetNotFound {
-            name: target_name.clone(),
-        })?;
-    let lowered = lower_function_env(module, sm, target_fn_id).map_err(ProveError::Lower)?;
-    let admitted = admit_env(&lowered.env).map_err(ProveError::Admit)?;
-    let compiled = compile_vpf(vpf_src, module, &lowered, &admitted)?;
-    let certs = check_proof(&admitted, &compiled.proof_module, max_eval_steps)
-        .map_err(ProveError::Kernel)?;
-    Ok((compiled, lowered, admitted, certs))
+    let out = prove_vpf_with_obligations(vpf_src, module, sm, max_eval_steps)?;
+    Ok((out.compiled, out.lowered, out.admitted, out.certs))
 }
 
-/// Read universal certificates from a `.vcert` JSON file (supports array or single object).
+/// Read universal certificates from a `.vcert` JSON file (supports array or single object),
+/// explicitly rejecting legacy `vcl-k1-v1` certificates without silent upgrade.
 pub fn read_universal_certs(path: &Path) -> Result<Vec<UniversalCertificate>, String> {
     let raw = fs::read_to_string(path)
         .map_err(|e| format!("failed to read certificate file '{}': {e}", path.display()))?;
-    if let Ok(list) = serde_json::from_str::<Vec<UniversalCertificate>>(&raw) {
-        return Ok(list);
+    let val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
+        format!(
+            "failed to parse certificate JSON from '{}': {e}",
+            path.display()
+        )
+    })?;
+    let items: Vec<serde_json::Value> = match val {
+        serde_json::Value::Array(arr) => arr,
+        obj @ serde_json::Value::Object(_) => vec![obj],
+        _ => {
+            return Err(format!(
+                "invalid certificate JSON in '{}': expected object or array",
+                path.display()
+            ));
+        }
+    };
+    if items.is_empty() {
+        return Err(format!(
+            "certificate file '{}' contains 0 certificates",
+            path.display()
+        ));
     }
-    if let Ok(single) = serde_json::from_str::<UniversalCertificate>(&raw) {
-        return Ok(vec![single]);
+    for (idx, item) in items.iter().enumerate() {
+        if let Some(ver) = item.get("vcl_version").and_then(|v| v.as_str())
+            && ver != VCL_VERSION
+        {
+            return Err(format!(
+                "unsupported certificate version '{ver}' at entry {idx} in '{}' (expected '{VCL_VERSION}'); legacy certificates lack obligation bindings and cannot be silently upgraded — re-run `vouch prove` to issue a '{VCL_VERSION}' certificate",
+                path.display()
+            ));
+        }
     }
-    Err(format!(
-        "failed to parse UniversalCertificate JSON from '{}'",
-        path.display()
-    ))
+    let mut certs = Vec::with_capacity(items.len());
+    for (idx, item) in items.into_iter().enumerate() {
+        let cert: UniversalCertificate = serde_json::from_value(item).map_err(|e| {
+            format!(
+                "failed to decode {VCL_VERSION} UniversalCertificate at entry {idx} in '{}': {e}",
+                path.display()
+            )
+        })?;
+        certs.push(cert);
+    }
+    Ok(certs)
 }
 
 /// Write universal certificates to a `.vcert` JSON file in deterministic pretty format.
@@ -215,16 +321,17 @@ pub fn write_universal_certs(path: &Path, certs: &[UniversalCertificate]) -> Res
 }
 
 /// Verify that a `.vcert` `UniversalCertificate` matches the freshly admitted target definition,
-/// environment digest, VCL version, universal scope, and (optionally) proof digest.
+/// environment digest, VCL version, universal scope, obligation binding, and (optionally) proof digest.
 pub fn verify_universal_cert_binding(
     cert: &UniversalCertificate,
     admitted: &AdmittedEnv,
+    obligations: &[ProofObligation],
     expected_target_def: DefId,
     expected_proof_digest: Option<&str>,
 ) -> Result<(), String> {
     if cert.vcl_version != VCL_VERSION {
         return Err(format!(
-            "certificate VCL version mismatch: cert has '{}', expected '{VCL_VERSION}'",
+            "certificate VCL version mismatch: cert has '{}', expected '{VCL_VERSION}'; re-run `vouch prove` to issue a '{VCL_VERSION}' certificate",
             cert.vcl_version
         ));
     }
@@ -246,6 +353,18 @@ pub fn verify_universal_cert_binding(
             expected_target_def.0
         )
     })?;
+    if cert.target_name != adef.def.name {
+        return Err(format!(
+            "certificate target_name mismatch: cert has '{}', freshly admitted has '{}'",
+            cert.target_name, adef.def.name
+        ));
+    }
+    if cert.target_version != adef.def.version {
+        return Err(format!(
+            "certificate target_version mismatch for '{}': cert has {:?}, freshly admitted has {:?}",
+            adef.def.name, cert.target_version, adef.def.version
+        ));
+    }
     if cert.target_digest != adef.digest {
         return Err(format!(
             "certificate target_digest mismatch for '{}': cert has '{}', freshly admitted has '{}'",
@@ -258,6 +377,65 @@ pub fn verify_universal_cert_binding(
             cert.env_digest,
             admitted.env_digest()
         ));
+    }
+    match cert.property_kind {
+        PropertyKind::ContractLaw => {
+            let ob_id = cert.obligation_id.as_ref().ok_or_else(|| {
+                format!(
+                    "ContractLaw certificate '{}' is missing required obligation_id",
+                    cert.theorem_id
+                )
+            })?;
+            let ob_digest = cert.obligation_digest.as_deref().ok_or_else(|| {
+                format!(
+                    "ContractLaw certificate '{}' is missing required obligation_digest",
+                    cert.theorem_id
+                )
+            })?;
+            if ob_id.property_kind != PropertyKind::ContractLaw {
+                return Err(format!(
+                    "certificate '{}' has mismatched obligation_id kind {}",
+                    cert.theorem_id, ob_id.property_kind
+                ));
+            }
+            let ob = obligations
+                .iter()
+                .find(|o| o.id == *ob_id && o.target_def == expected_target_def)
+                .ok_or_else(|| {
+                    format!(
+                        "stale certificate: contract law obligation '{}' does not match any current obligation for '{}'",
+                        ob_id.display_id(),
+                        adef.def.name
+                    )
+                })?;
+            let expected_ob_digest = compute_obligation_digest(admitted, ob);
+            if ob_digest != expected_ob_digest {
+                return Err(format!(
+                    "stale certificate: obligation_digest mismatch for '{}': cert has '{}', current source obligation has '{}'",
+                    ob_id.display_id(),
+                    ob_digest,
+                    expected_ob_digest
+                ));
+            }
+        }
+        PropertyKind::UserTheorem => {
+            if cert.obligation_id.is_some() || cert.obligation_digest.is_some() {
+                return Err(format!(
+                    "UserTheorem certificate '{}' unexpectedly carries ContractLaw obligation fields",
+                    cert.theorem_id
+                ));
+            }
+            if obligations.iter().any(|o| {
+                o.target_def == expected_target_def
+                    && (o.id.theorem_key() == cert.theorem_id
+                        || o.id.display_id() == cert.theorem_id)
+            }) {
+                return Err(format!(
+                    "stale certificate: '{}' is recorded as UserTheorem, but source now defines a ContractLaw obligation with that identifier",
+                    cert.theorem_id
+                ));
+            }
+        }
     }
     if let Some(expected_pd) = expected_proof_digest
         && cert.proof_digest != expected_pd
@@ -274,7 +452,8 @@ pub fn verify_universal_cert_binding(
 mod tests {
     use super::*;
     use std::path::PathBuf;
-    use vouch_kernel::{ProofStep, ReduceRule, compute_proof_digest};
+    use vouch_kernel::{ProofStep, ReduceRule, check_proof, compute_proof_digest};
+    use vouch_lower::lower_function_env;
     use vouch_sir::compile_single;
 
     fn workspace_root() -> PathBuf {
@@ -307,12 +486,15 @@ mod tests {
         );
         assert_eq!(parse_vpf_target(&vpf_src).unwrap(), "abs_ok");
 
-        let (compiled, lowered, admitted, certs) =
-            prove_vpf(&vpf_src, &module, &sm, 10_000).expect("abs_nonneg.vpf must verify");
-        assert_eq!(compiled.target_name, "abs_ok");
-        assert_eq!(certs.len(), 1);
-        let cert = &certs[0];
-        assert_eq!(cert.vcl_version, "vcl-k1-v1");
+        let out = prove_vpf_with_obligations(&vpf_src, &module, &sm, 10_000)
+            .expect("abs_nonneg.vpf must verify");
+        assert_eq!(out.compiled.target_name, "abs_ok");
+        assert_eq!(out.certs.len(), 1);
+        let cert = &out.certs[0];
+        assert_eq!(cert.vcl_version, "vcl-k1-v2");
+        assert_eq!(cert.property_kind, PropertyKind::UserTheorem);
+        assert_eq!(cert.obligation_id, None);
+        assert_eq!(cert.obligation_digest, None);
         assert_eq!(cert.scope, "UniversalProved");
         assert_eq!(cert.theorem_id, "abs_ok::nonneg");
         assert_eq!(cert.target_name, "abs_ok");
@@ -320,9 +502,15 @@ mod tests {
         assert!(cert.rules_used.iter().any(|r| r == "CaseSplit"));
         assert!(cert.rules_used.iter().any(|r| r == "LinearArith"));
 
-        let expected_pd = compute_proof_digest(&compiled.proof_module);
-        verify_universal_cert_binding(cert, &admitted, lowered.target_def, Some(&expected_pd))
-            .expect("cert binding must verify");
+        let expected_pd = compute_proof_digest(&out.compiled.proof_module);
+        verify_universal_cert_binding(
+            cert,
+            &out.admitted,
+            &out.obligations,
+            out.lowered.target_def,
+            Some(&expected_pd),
+        )
+        .expect("cert binding must verify");
     }
 
     #[test]
@@ -333,12 +521,15 @@ mod tests {
         );
         assert_eq!(parse_vpf_target(&vpf_src).unwrap(), "sum");
 
-        let (compiled, lowered, admitted, certs) =
-            prove_vpf(&vpf_src, &module, &sm, 10_000).expect("sum_concat.vpf must verify");
-        assert_eq!(compiled.target_name, "sum");
-        assert_eq!(certs.len(), 1);
-        let cert = &certs[0];
-        assert_eq!(cert.vcl_version, "vcl-k1-v1");
+        let out = prove_vpf_with_obligations(&vpf_src, &module, &sm, 10_000)
+            .expect("sum_concat.vpf must verify");
+        assert_eq!(out.compiled.target_name, "sum");
+        assert_eq!(out.certs.len(), 1);
+        let cert = &out.certs[0];
+        assert_eq!(cert.vcl_version, "vcl-k1-v2");
+        assert_eq!(cert.property_kind, PropertyKind::UserTheorem);
+        assert_eq!(cert.obligation_id, None);
+        assert_eq!(cert.obligation_digest, None);
         assert_eq!(cert.scope, "UniversalProved");
         assert_eq!(cert.theorem_id, "sum::concat_additive");
         assert_eq!(cert.target_name, "sum$body");
@@ -346,9 +537,15 @@ mod tests {
         assert!(cert.rules_used.iter().any(|r| r == "LinearArith"));
         assert!(cert.rules_used.iter().any(|r| r == "DefUnfold"));
 
-        let expected_pd = compute_proof_digest(&compiled.proof_module);
-        verify_universal_cert_binding(cert, &admitted, lowered.target_def, Some(&expected_pd))
-            .expect("cert binding must verify");
+        let expected_pd = compute_proof_digest(&out.compiled.proof_module);
+        verify_universal_cert_binding(
+            cert,
+            &out.admitted,
+            &out.obligations,
+            out.lowered.target_def,
+            Some(&expected_pd),
+        )
+        .expect("cert binding must verify");
     }
 
     #[test]
@@ -359,12 +556,23 @@ mod tests {
         );
         assert_eq!(parse_vpf_target(&vpf_src).unwrap(), "settle_model");
 
-        let (compiled, lowered, admitted, certs) = prove_vpf(&vpf_src, &module, &sm, 10_000)
+        let out = prove_vpf_with_obligations(&vpf_src, &module, &sm, 10_000)
             .expect("settlement/proofs/conservation.vpf must verify end-to-end");
-        assert_eq!(compiled.target_name, "settle_model");
-        assert_eq!(certs.len(), 1);
-        let cert = &certs[0];
-        assert_eq!(cert.vcl_version, "vcl-k1-v1");
+        assert_eq!(out.compiled.target_name, "settle_model");
+        assert_eq!(out.certs.len(), 1);
+        let cert = &out.certs[0];
+        assert_eq!(cert.vcl_version, "vcl-k1-v2");
+        assert_eq!(cert.property_kind, PropertyKind::ContractLaw);
+        assert_eq!(
+            cert.obligation_id.as_ref().map(|o| o.display_id()),
+            Some("law:settle/conservation@settle_model".to_string())
+        );
+        assert!(cert.obligation_digest.is_some());
+        assert!(
+            cert.proved_proposition.contains("nonnegative"),
+            "proved_proposition must include contract precondition: {}",
+            cert.proved_proposition
+        );
         assert_eq!(cert.scope, "UniversalProved");
         assert_eq!(cert.theorem_id, "settle_model::conservation");
         assert_eq!(cert.target_name, "settle_model");
@@ -375,6 +583,7 @@ mod tests {
         assert!(cert.rules_used.iter().any(|r| r == "MapInduct"));
         assert!(cert.rules_used.iter().any(|r| r == "Rewrite"));
         assert!(cert.rules_used.iter().any(|r| r == "LinearArith"));
+        assert!(cert.rules_used.iter().any(|r| r == "ImplIntro"));
         assert!(
             cert.rules_used
                 .iter()
@@ -391,25 +600,38 @@ mod tests {
                 .any(|r| r == "StepReduce::MapContainsMapValues")
         );
 
-        let expected_pd = compute_proof_digest(&compiled.proof_module);
-        verify_universal_cert_binding(cert, &admitted, lowered.target_def, Some(&expected_pd))
-            .expect("cert binding must verify");
+        let expected_pd = compute_proof_digest(&out.compiled.proof_module);
+        verify_universal_cert_binding(
+            cert,
+            &out.admitted,
+            &out.obligations,
+            out.lowered.target_def,
+            Some(&expected_pd),
+        )
+        .expect("cert binding must verify");
 
         // JSON serialization/deserialization round-trip of ProofModule + kernel re-check
-        let json = compile_vpf_json(&vpf_src, &module, &lowered, &admitted)
-            .expect("compile_vpf_json succeeds");
+        let json = compile_vpf_json_with_obligations(
+            &vpf_src,
+            &module,
+            &out.lowered,
+            &out.admitted,
+            &out.obligations,
+        )
+        .expect("compile_vpf_json_with_obligations succeeds");
         let roundtripped = proof_module_from_json(&json).expect("proof_module_from_json succeeds");
-        assert_eq!(roundtripped, compiled.proof_module);
-        let certs_rt = check_proof(&admitted, &roundtripped, 10_000)
-            .expect("round-tripped ProofModule re-verifies in vouch-kernel");
-        assert_eq!(certs_rt, certs);
+        assert_eq!(roundtripped, out.compiled.proof_module);
+        let certs_rt =
+            check_proof_against_obligations(&out.admitted, &out.obligations, &roundtripped, 10_000)
+                .expect("round-tripped ProofModule re-verifies in vouch-kernel");
+        assert_eq!(certs_rt, out.certs);
 
         // Certificate file write/read round-trip in temp file
         let tmp_cert = std::env::temp_dir().join("vouch_proof_test_conservation.vcert");
-        write_universal_certs(&tmp_cert, &certs).expect("write_universal_certs succeeds");
+        write_universal_certs(&tmp_cert, &out.certs).expect("write_universal_certs succeeds");
         let read_back = read_universal_certs(&tmp_cert).expect("read_universal_certs succeeds");
         let _ = fs::remove_file(&tmp_cert);
-        assert_eq!(read_back, certs);
+        assert_eq!(read_back, out.certs);
     }
 
     fn corrupt_m1_fresh_hyp(step: &mut ProofStep) -> bool {
@@ -546,8 +768,15 @@ mod tests {
             "examples/settlement/v1.vch",
             "examples/settlement/proofs/conservation.vpf",
         );
-        let (compiled_settle, low_settle, adm_settle, certs_settle) =
-            prove_vpf(&vpf_settle, &mod_settle, &sm_settle, 10_000).unwrap();
+        let out_settle =
+            prove_vpf_with_obligations(&vpf_settle, &mod_settle, &sm_settle, 10_000).unwrap();
+        let (compiled_settle, low_settle, adm_settle, certs_settle, obs_settle) = (
+            out_settle.compiled,
+            out_settle.lowered,
+            out_settle.admitted,
+            out_settle.certs,
+            out_settle.obligations,
+        );
         let mut corrupted_m1 = compiled_settle.proof_module.clone();
         assert!(
             corrupted_m1
@@ -635,9 +864,14 @@ mod tests {
         let low_mut = lower_function_env(&mod_mut, &sm_mut, target_mut).unwrap();
         let adm_mut = admit_env(&low_mut.env).unwrap();
 
-        let err =
-            verify_universal_cert_binding(&certs_settle[0], &adm_mut, low_mut.target_def, None)
-                .unwrap_err();
+        let err = verify_universal_cert_binding(
+            &certs_settle[0],
+            &adm_mut,
+            &obs_settle,
+            low_mut.target_def,
+            None,
+        )
+        .unwrap_err();
         assert!(
             err.contains("target_digest mismatch") || err.contains("env_digest mismatch"),
             "unexpected binding error message: {err}"
@@ -647,6 +881,7 @@ mod tests {
         let err_pd = verify_universal_cert_binding(
             &certs_settle[0],
             &adm_settle,
+            &obs_settle,
             low_settle.target_def,
             Some("deadbeef"),
         )
@@ -712,5 +947,61 @@ mod tests {
                 "UniversalCertificate JSON must be byte-deterministic for {vpf}"
             );
         }
+    }
+
+    #[test]
+    fn k1_2_stage_d_rejects_empty_module_and_legacy_v1_cert() {
+        let (_vch, _vpf, sm, module) = load_example(
+            "examples/settlement/v1.vch",
+            "examples/settlement/proofs/conservation.vpf",
+        );
+
+        // 1. T34: empty proof module (0 theorems) is rejected by `prove_vpf`.
+        let empty_vpf = "proof_module empty_mod for settle_model { }";
+        assert!(matches!(
+            prove_vpf(empty_vpf, &module, &sm, 10_000),
+            Err(ProveError::Vpf(_))
+        ));
+
+        // 2. Lemma-only proof module (0 theorems) is also rejected by `prove_vpf`,
+        //    while `vouch-kernel::check_proof` still permits internal lemma-only compilation units.
+        let lemma_only_vpf = r#"
+            proof_module lemma_only for settle_model {
+                lemma triv(x: Int): x == x by { refl; }
+            }
+        "#;
+        assert!(matches!(
+            prove_vpf(lemma_only_vpf, &module, &sm, 10_000),
+            Err(ProveError::Vpf(_))
+        ));
+        let target_id = resolve_target_fn(&module, "settle_model").unwrap();
+        let low = lower_function_env(&module, &sm, target_id).unwrap();
+        let adm = admit_env(&low.env).unwrap();
+        let compiled_lemma_only = compile_vpf(lemma_only_vpf, &module, &low, &adm).unwrap();
+        let certs_internal = check_proof(&adm, &compiled_lemma_only.proof_module, 10_000).unwrap();
+        assert!(certs_internal.is_empty());
+
+        // 3. Legacy `vcl-k1-v1` `.vcert` file is explicitly rejected without silent upgrade.
+        let tmp_legacy = std::env::temp_dir().join("vouch_proof_test_legacy_v1.vcert");
+        let legacy_json = r#"[{
+            "vcl_version": "vcl-k1-v1",
+            "theorem_id": "settle_model::conservation",
+            "target_def": 1,
+            "target_name": "settle_model",
+            "target_version": null,
+            "target_digest": "abcd",
+            "env_digest": "ef01",
+            "proof_digest": "2345",
+            "scope": "UniversalProved",
+            "assumptions": [],
+            "rules_used": []
+        }]"#;
+        fs::write(&tmp_legacy, legacy_json).unwrap();
+        let err = read_universal_certs(&tmp_legacy).unwrap_err();
+        let _ = fs::remove_file(&tmp_legacy);
+        assert!(
+            err.contains("vcl-k1-v1") && err.contains("vcl-k1-v2"),
+            "expected legacy migration error, got: {err}"
+        );
     }
 }

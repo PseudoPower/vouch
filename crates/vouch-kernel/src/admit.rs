@@ -61,148 +61,725 @@ impl<'a> TypeRegistry<'a> {
             }
         }
     }
+
+    /// Recursively validate that a `VclValue` is well-formed with respect to all
+    /// declared types, variant bounds, field counts, map key ordering, and nested payloads.
+    pub(crate) fn check_value(
+        &self,
+        value: &VclValue,
+        expected: Option<&VclType>,
+        context: &str,
+        origin: &Option<SourceOrigin>,
+    ) -> Result<VclType, KernelError> {
+        let actual = match value {
+            VclValue::Unit => VclType::Unit,
+            VclValue::Bool(_) => VclType::Bool,
+            VclValue::Int(_) => VclType::Int,
+            VclValue::U64(_) => VclType::U64,
+            VclValue::Tuple(vs) => {
+                let exp_elems = match expected {
+                    Some(VclType::Tuple(ts)) if ts.len() == vs.len() => Some(ts.as_slice()),
+                    _ => None,
+                };
+                let mut tys = Vec::with_capacity(vs.len());
+                for (i, v) in vs.iter().enumerate() {
+                    let elem_ctx = format!("Tuple element #{i} of {context}");
+                    let exp_i = exp_elems.map(|ts| &ts[i]);
+                    tys.push(self.check_value(v, exp_i, &elem_ctx, origin)?);
+                }
+                VclType::Tuple(tys)
+            }
+            VclValue::Option { elem_ty, value } => {
+                self.validate_type(elem_ty)?;
+                if let Some(inner) = value {
+                    let inner_ctx = format!("Option::Some payload of {context}");
+                    self.check_value(inner, Some(elem_ty), &inner_ctx, origin)?;
+                }
+                VclType::Option(Box::new(elem_ty.clone()))
+            }
+            VclValue::Step {
+                ret_ty,
+                state_ty,
+                is_return,
+                payload,
+            } => {
+                self.validate_type(ret_ty)?;
+                self.validate_type(state_ty)?;
+                let (tag, payload_ty) = if *is_return {
+                    ("Step::Return", ret_ty)
+                } else {
+                    ("Step::Continue", state_ty)
+                };
+                let payload_ctx = format!("{tag} payload of {context}");
+                self.check_value(payload, Some(payload_ty), &payload_ctx, origin)?;
+                VclType::Step {
+                    ret_ty: Box::new(ret_ty.clone()),
+                    state_ty: Box::new(state_ty.clone()),
+                }
+            }
+            VclValue::List { elem_ty, items } => {
+                self.validate_type(elem_ty)?;
+                for (i, item) in items.iter().enumerate() {
+                    let item_ctx = format!("List element #{i} of {context}");
+                    self.check_value(item, Some(elem_ty), &item_ctx, origin)?;
+                }
+                VclType::List(Box::new(elem_ty.clone()))
+            }
+            VclValue::Map {
+                key_ty,
+                val_ty,
+                entries,
+            } => {
+                self.validate_type(key_ty)?;
+                if !is_ordered_map_key_type(key_ty) {
+                    return Err(KernelError::InvalidMapKeyType {
+                        ty: key_ty.to_string(),
+                    });
+                }
+                self.validate_type(val_ty)?;
+                for (i, (k, v)) in entries.iter().enumerate() {
+                    let key_ctx = format!("Map entry #{i} key of {context}");
+                    self.check_value(k, Some(key_ty), &key_ctx, origin)?;
+                    let val_ctx = format!("Map entry #{i} value of {context}");
+                    self.check_value(v, Some(val_ty), &val_ctx, origin)?;
+                }
+                VclType::Map(Box::new(key_ty.clone()), Box::new(val_ty.clone()))
+            }
+            VclValue::Struct { id, fields } => {
+                let sdecl = self.structs.get(id).ok_or(KernelError::UnknownTypeDecl {
+                    kind: "struct",
+                    id: id.0,
+                })?;
+                if fields.len() != sdecl.fields.len() {
+                    return Err(KernelError::ArityMismatch {
+                        callee: format!("Struct#{} ({}) in {context}", id.0, sdecl.name),
+                        expected: sdecl.fields.len(),
+                        actual: fields.len(),
+                    });
+                }
+                for (i, (fv, (fname, fty))) in fields.iter().zip(&sdecl.fields).enumerate() {
+                    let field_ctx = format!("Struct#{} field #{i} ('{fname}') of {context}", id.0);
+                    self.check_value(fv, Some(fty), &field_ctx, origin)?;
+                }
+                VclType::Struct(*id)
+            }
+            VclValue::Enum {
+                id,
+                variant_idx,
+                payload,
+            } => {
+                let edecl = self.enums.get(id).ok_or(KernelError::UnknownTypeDecl {
+                    kind: "enum",
+                    id: id.0,
+                })?;
+                if *variant_idx >= edecl.variants.len() {
+                    return Err(KernelError::TypeMismatch {
+                        context: format!(
+                            "Enum#{} ({}) variant index of {context}",
+                            id.0, edecl.name
+                        ),
+                        expected: format!("variant index < {}", edecl.variants.len()),
+                        actual: variant_idx.to_string(),
+                        origin: origin.clone(),
+                    });
+                }
+                let (vname, expected_pty) = &edecl.variants[*variant_idx];
+                match (expected_pty, payload) {
+                    (None, None) => {}
+                    (Some(ept), Some(pv)) => {
+                        let payload_ctx = format!(
+                            "Enum#{}::{} ({}::{}) payload of {context}",
+                            id.0, variant_idx, edecl.name, vname
+                        );
+                        self.check_value(pv, Some(ept), &payload_ctx, origin)?;
+                    }
+                    (exp, act) => {
+                        return Err(KernelError::ArityMismatch {
+                            callee: format!(
+                                "Enum#{}::{} ({}::{}) in {context}",
+                                id.0, variant_idx, edecl.name, vname
+                            ),
+                            expected: usize::from(exp.is_some()),
+                            actual: usize::from(act.is_some()),
+                        });
+                    }
+                }
+                VclType::Enum(*id)
+            }
+        };
+
+        if let Some(exp) = expected
+            && &actual != exp
+        {
+            return Err(KernelError::TypeMismatch {
+                context: context.to_string(),
+                expected: exp.to_string(),
+                actual: actual.to_string(),
+                origin: origin.clone(),
+            });
+        }
+        Ok(actual)
+    }
 }
 
-/// Canonical origin-free scalar/variable projection used for path-sensitive non-zero checks.
+/// Canonical origin-free projection of pure, binder-free VCL terms for path-sensitive domain checks.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-enum CanonTerm {
+pub(crate) enum CanonTerm {
     Lit(VclValue),
     Var(VarId),
     Unary(VclUnaryOp, Box<CanonTerm>),
     Binary(VclBinOp, Box<CanonTerm>, Box<CanonTerm>),
     If(Box<CanonTerm>, Box<CanonTerm>, Box<CanonTerm>),
-    FieldProj(Box<CanonTerm>, usize),
+    Call(DefId, Vec<CanonTerm>),
+    TupleLit(Vec<CanonTerm>),
     TupleProj(Box<CanonTerm>, usize),
-    Opaque(u64),
+    SomeLit(VclType, Box<CanonTerm>),
+    NoneLit(VclType),
+    ListLit(VclType, Vec<CanonTerm>),
+    ListCons(Box<CanonTerm>, Box<CanonTerm>),
+    MapLit(VclType, VclType, Vec<(CanonTerm, CanonTerm)>),
+    StructLit(StructId, Vec<CanonTerm>),
+    FieldProj(Box<CanonTerm>, usize),
+    EnumLit(EnumId, usize, Option<Box<CanonTerm>>),
+    StepContinue(VclType, VclType, Box<CanonTerm>),
+    StepReturn(VclType, VclType, Box<CanonTerm>),
+    Container(u8, Vec<CanonTerm>),
+}
+
+enum CanonEnv<'a> {
+    Caller(&'a BTreeMap<VarId, CanonTerm>),
+    Callee(&'a BTreeMap<VarId, Option<CanonTerm>>),
 }
 
 impl CanonTerm {
-    fn from_term(term: &VclTerm, alias_env: &BTreeMap<VarId, CanonTerm>) -> Self {
+    pub(crate) fn from_term(
+        term: &VclTerm,
+        alias_env: &BTreeMap<VarId, CanonTerm>,
+    ) -> Option<Self> {
+        Self::from_term_env(term, &CanonEnv::Caller(alias_env))
+    }
+
+    fn from_term_env(term: &VclTerm, env: &CanonEnv<'_>) -> Option<Self> {
         match term {
-            VclTerm::Lit { value, .. } => CanonTerm::Lit(value.clone()),
-            VclTerm::Var { id, .. } => alias_env.get(id).cloned().unwrap_or(CanonTerm::Var(*id)),
+            VclTerm::Lit { value, .. } => Some(CanonTerm::Lit(value.clone())),
+            VclTerm::Var { id, .. } => match env {
+                CanonEnv::Caller(alias_env) => {
+                    Some(alias_env.get(id).cloned().unwrap_or(CanonTerm::Var(*id)))
+                }
+                CanonEnv::Callee(sub_alias) => sub_alias.get(id).cloned().flatten(),
+            },
             VclTerm::Let { var, val, body, .. } => {
-                let c_val = CanonTerm::from_term(val, alias_env);
-                let mut inner = alias_env.clone();
-                inner.insert(*var, c_val);
-                CanonTerm::from_term(body, &inner)
+                let c_val = Self::from_term_env(val, env)?;
+                match env {
+                    CanonEnv::Caller(alias_env) => {
+                        let mut inner = (*alias_env).clone();
+                        inner.insert(*var, c_val);
+                        Self::from_term_env(body, &CanonEnv::Caller(&inner))
+                    }
+                    CanonEnv::Callee(sub_alias) => {
+                        let mut inner = (*sub_alias).clone();
+                        inner.insert(*var, Some(c_val));
+                        Self::from_term_env(body, &CanonEnv::Callee(&inner))
+                    }
+                }
             }
             VclTerm::Unary { op, expr, .. } => {
-                CanonTerm::Unary(*op, Box::new(CanonTerm::from_term(expr, alias_env)))
+                let ce = Self::from_term_env(expr, env)?;
+                match (op, &ce) {
+                    (VclUnaryOp::Neg, CanonTerm::Lit(VclValue::Int(n))) => {
+                        Some(CanonTerm::Lit(VclValue::Int(-n)))
+                    }
+                    (VclUnaryOp::Not, CanonTerm::Lit(VclValue::Bool(b))) => {
+                        Some(CanonTerm::Lit(VclValue::Bool(!b)))
+                    }
+                    _ => Some(CanonTerm::Unary(*op, Box::new(ce))),
+                }
             }
-            VclTerm::Binary { op, lhs, rhs, .. } => CanonTerm::Binary(
-                *op,
-                Box::new(CanonTerm::from_term(lhs, alias_env)),
-                Box::new(CanonTerm::from_term(rhs, alias_env)),
-            ),
+            VclTerm::Binary { op, lhs, rhs, .. } => {
+                let cl = Self::from_term_env(lhs, env)?;
+                let cr = Self::from_term_env(rhs, env)?;
+                match (op, &cl, &cr) {
+                    (
+                        VclBinOp::Add,
+                        CanonTerm::Lit(VclValue::Int(a)),
+                        CanonTerm::Lit(VclValue::Int(b)),
+                    ) => Some(CanonTerm::Lit(VclValue::Int(a + b))),
+                    (
+                        VclBinOp::Sub,
+                        CanonTerm::Lit(VclValue::Int(a)),
+                        CanonTerm::Lit(VclValue::Int(b)),
+                    ) => Some(CanonTerm::Lit(VclValue::Int(a - b))),
+                    (
+                        VclBinOp::Mul,
+                        CanonTerm::Lit(VclValue::Int(a)),
+                        CanonTerm::Lit(VclValue::Int(b)),
+                    ) => Some(CanonTerm::Lit(VclValue::Int(a * b))),
+                    (
+                        VclBinOp::Add,
+                        CanonTerm::Lit(VclValue::U64(a)),
+                        CanonTerm::Lit(VclValue::U64(b)),
+                    ) if a.checked_add(*b).is_some() => Some(CanonTerm::Lit(VclValue::U64(a + b))),
+                    (
+                        VclBinOp::Sub,
+                        CanonTerm::Lit(VclValue::U64(a)),
+                        CanonTerm::Lit(VclValue::U64(b)),
+                    ) if a.checked_sub(*b).is_some() => Some(CanonTerm::Lit(VclValue::U64(a - b))),
+                    (
+                        VclBinOp::Mul,
+                        CanonTerm::Lit(VclValue::U64(a)),
+                        CanonTerm::Lit(VclValue::U64(b)),
+                    ) if a.checked_mul(*b).is_some() => Some(CanonTerm::Lit(VclValue::U64(a * b))),
+                    (_, CanonTerm::Lit(lv), CanonTerm::Lit(rv)) => {
+                        if let Some(res) = eval_lit_binop(*op, lv, rv) {
+                            Some(CanonTerm::Lit(VclValue::Bool(res)))
+                        } else {
+                            Some(CanonTerm::Binary(*op, Box::new(cl), Box::new(cr)))
+                        }
+                    }
+                    _ => Some(CanonTerm::Binary(*op, Box::new(cl), Box::new(cr))),
+                }
+            }
             VclTerm::If {
                 cond,
                 then_branch,
                 else_branch,
                 ..
-            } => CanonTerm::If(
-                Box::new(CanonTerm::from_term(cond, alias_env)),
-                Box::new(CanonTerm::from_term(then_branch, alias_env)),
-                Box::new(CanonTerm::from_term(else_branch, alias_env)),
-            ),
+            } => {
+                let cc = Self::from_term_env(cond, env)?;
+                if cc == CanonTerm::Lit(VclValue::Bool(true)) {
+                    return Self::from_term_env(then_branch, env);
+                }
+                if cc == CanonTerm::Lit(VclValue::Bool(false)) {
+                    return Self::from_term_env(else_branch, env);
+                }
+                let ct = Self::from_term_env(then_branch, env)?;
+                let ce = Self::from_term_env(else_branch, env)?;
+                Some(CanonTerm::If(Box::new(cc), Box::new(ct), Box::new(ce)))
+            }
+            VclTerm::Call { callee, args, .. } => {
+                let mut cargs = Vec::with_capacity(args.len());
+                for a in args {
+                    cargs.push(Self::from_term_env(a, env)?);
+                }
+                Some(CanonTerm::Call(*callee, cargs))
+            }
+            VclTerm::TupleLit { items, .. } => {
+                let mut citems = Vec::with_capacity(items.len());
+                for i in items {
+                    citems.push(Self::from_term_env(i, env)?);
+                }
+                Some(CanonTerm::TupleLit(citems))
+            }
+            VclTerm::TupleProj { tuple, index, .. } => Some(CanonTerm::TupleProj(
+                Box::new(Self::from_term_env(tuple, env)?),
+                *index,
+            )),
+            VclTerm::SomeLit { elem_ty, value, .. } => Some(CanonTerm::SomeLit(
+                elem_ty.clone(),
+                Box::new(Self::from_term_env(value, env)?),
+            )),
+            VclTerm::NoneLit { elem_ty, .. } => Some(CanonTerm::NoneLit(elem_ty.clone())),
+            VclTerm::ListLit { elem_ty, items, .. } => {
+                let mut citems = Vec::with_capacity(items.len());
+                for i in items {
+                    citems.push(Self::from_term_env(i, env)?);
+                }
+                Some(CanonTerm::ListLit(elem_ty.clone(), citems))
+            }
+            VclTerm::ListCons { head, tail, .. } => Some(CanonTerm::ListCons(
+                Box::new(Self::from_term_env(head, env)?),
+                Box::new(Self::from_term_env(tail, env)?),
+            )),
+            VclTerm::MapLit {
+                key_ty,
+                val_ty,
+                entries,
+                ..
+            } => {
+                let mut centries = Vec::with_capacity(entries.len());
+                for (k, v) in entries {
+                    centries.push((Self::from_term_env(k, env)?, Self::from_term_env(v, env)?));
+                }
+                Some(CanonTerm::MapLit(key_ty.clone(), val_ty.clone(), centries))
+            }
+            VclTerm::StructLit { id, fields, .. } => {
+                let mut cfields = Vec::with_capacity(fields.len());
+                for f in fields {
+                    cfields.push(Self::from_term_env(f, env)?);
+                }
+                Some(CanonTerm::StructLit(*id, cfields))
+            }
             VclTerm::FieldProj {
                 base, field_idx, ..
-            } => CanonTerm::FieldProj(Box::new(CanonTerm::from_term(base, alias_env)), *field_idx),
-            VclTerm::TupleProj { tuple, index, .. } => {
-                CanonTerm::TupleProj(Box::new(CanonTerm::from_term(tuple, alias_env)), *index)
+            } => Some(CanonTerm::FieldProj(
+                Box::new(Self::from_term_env(base, env)?),
+                *field_idx,
+            )),
+            VclTerm::EnumLit {
+                id,
+                variant_idx,
+                payload,
+                ..
+            } => {
+                let cpay = match payload {
+                    Some(p) => Some(Box::new(Self::from_term_env(p, env)?)),
+                    None => None,
+                };
+                Some(CanonTerm::EnumLit(*id, *variant_idx, cpay))
             }
-            // Non-scalar / compound forms get unique unmatchable opaque tag so we never forge false equalities.
-            other => CanonTerm::Opaque(other as *const VclTerm as usize as u64),
+            VclTerm::StepContinue {
+                ret_ty,
+                state_ty,
+                state,
+                ..
+            } => Some(CanonTerm::StepContinue(
+                ret_ty.clone(),
+                state_ty.clone(),
+                Box::new(Self::from_term_env(state, env)?),
+            )),
+            VclTerm::StepReturn {
+                ret_ty,
+                state_ty,
+                value,
+                ..
+            } => Some(CanonTerm::StepReturn(
+                ret_ty.clone(),
+                state_ty.clone(),
+                Box::new(Self::from_term_env(value, env)?),
+            )),
+            VclTerm::Container { op, .. } => {
+                let (tag, args) = match op {
+                    VclContainerOp::ListConcat { lhs, rhs } => (
+                        0u8,
+                        vec![
+                            Self::from_term_env(lhs, env)?,
+                            Self::from_term_env(rhs, env)?,
+                        ],
+                    ),
+                    VclContainerOp::ListLen { list } => {
+                        (1u8, vec![Self::from_term_env(list, env)?])
+                    }
+                    VclContainerOp::ListGet { list, index } => (
+                        2u8,
+                        vec![
+                            Self::from_term_env(list, env)?,
+                            Self::from_term_env(index, env)?,
+                        ],
+                    ),
+                    VclContainerOp::ListContains { list, elem } => (
+                        3u8,
+                        vec![
+                            Self::from_term_env(list, env)?,
+                            Self::from_term_env(elem, env)?,
+                        ],
+                    ),
+                    VclContainerOp::ListPush { list, elem } => (
+                        4u8,
+                        vec![
+                            Self::from_term_env(list, env)?,
+                            Self::from_term_env(elem, env)?,
+                        ],
+                    ),
+                    VclContainerOp::ListSumInt { list } => {
+                        (5u8, vec![Self::from_term_env(list, env)?])
+                    }
+                    VclContainerOp::MapLen { map } => (6u8, vec![Self::from_term_env(map, env)?]),
+                    VclContainerOp::MapContains { map, key } => (
+                        7u8,
+                        vec![
+                            Self::from_term_env(map, env)?,
+                            Self::from_term_env(key, env)?,
+                        ],
+                    ),
+                    VclContainerOp::MapGet { map, key } => (
+                        8u8,
+                        vec![
+                            Self::from_term_env(map, env)?,
+                            Self::from_term_env(key, env)?,
+                        ],
+                    ),
+                    VclContainerOp::MapSet { map, key, val } => (
+                        9u8,
+                        vec![
+                            Self::from_term_env(map, env)?,
+                            Self::from_term_env(key, env)?,
+                            Self::from_term_env(val, env)?,
+                        ],
+                    ),
+                    VclContainerOp::MapRemove { map, key } => (
+                        10u8,
+                        vec![
+                            Self::from_term_env(map, env)?,
+                            Self::from_term_env(key, env)?,
+                        ],
+                    ),
+                    VclContainerOp::MapKeys { map } => (11u8, vec![Self::from_term_env(map, env)?]),
+                    VclContainerOp::MapValues { map } => {
+                        (12u8, vec![Self::from_term_env(map, env)?])
+                    }
+                };
+                Some(CanonTerm::Container(tag, args))
+            }
+            // Match and higher-order combinators are conservatively non-canonical.
+            VclTerm::Match { .. }
+            | VclTerm::FoldUntil { .. }
+            | VclTerm::ListFold { .. }
+            | VclTerm::ListMap { .. }
+            | VclTerm::ListFilter { .. }
+            | VclTerm::MapMapValues { .. } => None,
+        }
+    }
+
+    pub(crate) fn mentions_any(&self, vars: &BTreeSet<VarId>) -> bool {
+        if vars.is_empty() {
+            return false;
+        }
+        match self {
+            CanonTerm::Lit(_) | CanonTerm::NoneLit(_) => false,
+            CanonTerm::Var(v) => vars.contains(v),
+            CanonTerm::Unary(_, e)
+            | CanonTerm::TupleProj(e, _)
+            | CanonTerm::SomeLit(_, e)
+            | CanonTerm::FieldProj(e, _)
+            | CanonTerm::StepContinue(_, _, e)
+            | CanonTerm::StepReturn(_, _, e) => e.mentions_any(vars),
+            CanonTerm::Binary(_, l, r) | CanonTerm::ListCons(l, r) => {
+                l.mentions_any(vars) || r.mentions_any(vars)
+            }
+            CanonTerm::If(c, t, e) => {
+                c.mentions_any(vars) || t.mentions_any(vars) || e.mentions_any(vars)
+            }
+            CanonTerm::Call(_, args)
+            | CanonTerm::TupleLit(args)
+            | CanonTerm::ListLit(_, args)
+            | CanonTerm::StructLit(_, args)
+            | CanonTerm::Container(_, args) => args.iter().any(|a| a.mentions_any(vars)),
+            CanonTerm::MapLit(_, _, entries) => entries
+                .iter()
+                .any(|(k, v)| k.mentions_any(vars) || v.mentions_any(vars)),
+            CanonTerm::EnumLit(_, _, payload) => {
+                payload.as_deref().is_some_and(|p| p.mentions_any(vars))
+            }
         }
     }
 }
 
 #[derive(Debug, Clone, Default)]
-struct PathFacts {
-    nonzero: BTreeSet<CanonTerm>,
-    alias_env: BTreeMap<VarId, CanonTerm>,
+pub(crate) struct PathFacts {
+    pub(crate) nonzero: BTreeSet<CanonTerm>,
+    pub(crate) known_true: BTreeSet<CanonTerm>,
+    pub(crate) known_false: BTreeSet<CanonTerm>,
+    pub(crate) alias_env: BTreeMap<VarId, CanonTerm>,
 }
 
 impl PathFacts {
-    fn is_nonzero(&self, term: &VclTerm) -> bool {
-        let canon = CanonTerm::from_term(term, &self.alias_env);
-        if let CanonTerm::Lit(VclValue::Int(n)) = &canon {
-            return !n.is_zero();
+    pub(crate) fn without_vars(&self, shadowed: &BTreeSet<VarId>) -> Self {
+        if shadowed.is_empty() {
+            return self.clone();
         }
-        self.nonzero.contains(&canon)
+        Self {
+            nonzero: self
+                .nonzero
+                .iter()
+                .filter(|t| !t.mentions_any(shadowed))
+                .cloned()
+                .collect(),
+            known_true: self
+                .known_true
+                .iter()
+                .filter(|t| !t.mentions_any(shadowed))
+                .cloned()
+                .collect(),
+            known_false: self
+                .known_false
+                .iter()
+                .filter(|t| !t.mentions_any(shadowed))
+                .cloned()
+                .collect(),
+            alias_env: self
+                .alias_env
+                .iter()
+                .filter(|(k, v)| !shadowed.contains(k) && !v.mentions_any(shadowed))
+                .map(|(k, v)| (*k, v.clone()))
+                .collect(),
+        }
     }
 
-    fn with_true_cond(&self, cond: &VclTerm) -> Self {
+    pub(crate) fn is_nonzero_canon(&self, canon: &CanonTerm) -> bool {
+        match canon {
+            CanonTerm::Lit(VclValue::Int(n)) => !n.is_zero(),
+            CanonTerm::Lit(VclValue::U64(u)) => *u != 0,
+            CanonTerm::Lit(_) => false,
+            other => self.nonzero.contains(other),
+        }
+    }
+
+    pub(crate) fn is_nonzero(&self, term: &VclTerm) -> bool {
+        CanonTerm::from_term(term, &self.alias_env)
+            .is_some_and(|canon| self.is_nonzero_canon(&canon))
+    }
+
+    pub(crate) fn is_provably_true(&self, cond: &VclTerm) -> bool {
+        is_provably_bool(cond, true, &CanonEnv::Caller(&self.alias_env), self)
+    }
+
+    pub(crate) fn is_provably_false(&self, cond: &VclTerm) -> bool {
+        is_provably_bool(cond, false, &CanonEnv::Caller(&self.alias_env), self)
+    }
+
+    pub(crate) fn with_true_cond(&self, cond: &VclTerm) -> Self {
         let mut next = self.clone();
-        extract_facts(cond, true, &self.alias_env, &mut next.nonzero);
+        extract_facts(cond, true, &mut next);
         next
     }
 
-    fn with_false_cond(&self, cond: &VclTerm) -> Self {
+    pub(crate) fn with_false_cond(&self, cond: &VclTerm) -> Self {
         let mut next = self.clone();
-        extract_facts(cond, false, &self.alias_env, &mut next.nonzero);
+        extract_facts(cond, false, &mut next);
         next
     }
 }
 
-fn is_zero_int_term(term: &CanonTerm) -> bool {
+fn is_zero_num_term(term: &CanonTerm) -> bool {
     matches!(term, CanonTerm::Lit(VclValue::Int(n)) if n.is_zero())
+        || matches!(term, CanonTerm::Lit(VclValue::U64(0)))
 }
 
-fn extract_facts(
-    cond: &VclTerm,
-    when_true: bool,
-    alias_env: &BTreeMap<VarId, CanonTerm>,
-    nonzero_out: &mut BTreeSet<CanonTerm>,
-) {
+fn eval_lit_binop(op: VclBinOp, lv: &VclValue, rv: &VclValue) -> Option<bool> {
+    match (op, lv, rv) {
+        (VclBinOp::Eq, a, b) if a.ty() == b.ty() => Some(a == b),
+        (VclBinOp::Ne, a, b) if a.ty() == b.ty() => Some(a != b),
+        (VclBinOp::Lt, VclValue::Int(a), VclValue::Int(b)) => Some(a < b),
+        (VclBinOp::Le, VclValue::Int(a), VclValue::Int(b)) => Some(a <= b),
+        (VclBinOp::Gt, VclValue::Int(a), VclValue::Int(b)) => Some(a > b),
+        (VclBinOp::Ge, VclValue::Int(a), VclValue::Int(b)) => Some(a >= b),
+        (VclBinOp::Lt, VclValue::U64(a), VclValue::U64(b)) => Some(a < b),
+        (VclBinOp::Le, VclValue::U64(a), VclValue::U64(b)) => Some(a <= b),
+        (VclBinOp::Gt, VclValue::U64(a), VclValue::U64(b)) => Some(a > b),
+        (VclBinOp::Ge, VclValue::U64(a), VclValue::U64(b)) => Some(a >= b),
+        _ => None,
+    }
+}
+
+fn insert_nonzero(facts: &mut PathFacts, term: CanonTerm) {
+    if !matches!(term, CanonTerm::Lit(_)) {
+        facts.nonzero.insert(term);
+    }
+}
+
+fn extract_canon_facts(canon: &CanonTerm, when_true: bool, facts: &mut PathFacts) {
+    if !matches!(canon, CanonTerm::Lit(_)) {
+        if when_true {
+            facts.known_true.insert(canon.clone());
+        } else {
+            facts.known_false.insert(canon.clone());
+        }
+    }
+    match canon {
+        CanonTerm::Unary(VclUnaryOp::Not, inner) => {
+            extract_canon_facts(inner, !when_true, facts);
+        }
+        CanonTerm::Binary(op, cl, cr) => match (op, when_true) {
+            (VclBinOp::Ne, true) | (VclBinOp::Eq, false) => {
+                if is_zero_num_term(cr) {
+                    insert_nonzero(facts, (**cl).clone());
+                } else if is_zero_num_term(cl) {
+                    insert_nonzero(facts, (**cr).clone());
+                }
+            }
+            (VclBinOp::Lt | VclBinOp::Gt, true) => {
+                if is_zero_num_term(cr) {
+                    insert_nonzero(facts, (**cl).clone());
+                } else if is_zero_num_term(cl) {
+                    insert_nonzero(facts, (**cr).clone());
+                }
+            }
+            (VclBinOp::Eq, true) | (VclBinOp::Ne, false) => {
+                if facts.is_nonzero_canon(cr) {
+                    insert_nonzero(facts, (**cl).clone());
+                }
+                if facts.is_nonzero_canon(cl) {
+                    insert_nonzero(facts, (**cr).clone());
+                }
+                if let (CanonTerm::Var(v), CanonTerm::Lit(_)) = (cl.as_ref(), cr.as_ref()) {
+                    facts.alias_env.entry(*v).or_insert_with(|| (**cr).clone());
+                } else if let (CanonTerm::Lit(_), CanonTerm::Var(v)) = (cl.as_ref(), cr.as_ref()) {
+                    facts.alias_env.entry(*v).or_insert_with(|| (**cl).clone());
+                }
+            }
+            _ => {}
+        },
+        CanonTerm::If(inner_c, then_b, else_b) => {
+            if when_true && **else_b == CanonTerm::Lit(VclValue::Bool(false)) {
+                extract_canon_facts(inner_c, true, facts);
+                extract_canon_facts(then_b, true, facts);
+            } else if !when_true && **then_b == CanonTerm::Lit(VclValue::Bool(true)) {
+                extract_canon_facts(inner_c, false, facts);
+                extract_canon_facts(else_b, false, facts);
+            } else if **then_b == CanonTerm::Lit(VclValue::Bool(false))
+                && **else_b == CanonTerm::Lit(VclValue::Bool(true))
+            {
+                extract_canon_facts(inner_c, !when_true, facts);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_facts(cond: &VclTerm, when_true: bool, facts: &mut PathFacts) {
+    if let Some(canon) = CanonTerm::from_term(cond, &facts.alias_env) {
+        extract_canon_facts(&canon, when_true, facts);
+        return;
+    }
     match cond {
         VclTerm::Unary {
             op: VclUnaryOp::Not,
             expr,
             ..
-        } => extract_facts(expr, !when_true, alias_env, nonzero_out),
-        VclTerm::Binary { op, lhs, rhs, .. } => {
-            let cl = CanonTerm::from_term(lhs, alias_env);
-            let cr = CanonTerm::from_term(rhs, alias_env);
-            match (op, when_true) {
-                (VclBinOp::Ne, true) | (VclBinOp::Eq, false) => {
-                    if is_zero_int_term(&cr) {
-                        nonzero_out.insert(cl);
-                    } else if is_zero_int_term(&cl) {
-                        nonzero_out.insert(cr);
-                    }
-                }
-                (VclBinOp::Lt | VclBinOp::Gt, true) => {
-                    if is_zero_int_term(&cr) {
-                        nonzero_out.insert(cl);
-                    } else if is_zero_int_term(&cl) {
-                        nonzero_out.insert(cr);
-                    }
-                }
-                _ => {}
-            }
-        }
+        } => extract_facts(expr, !when_true, facts),
         VclTerm::If {
             cond: inner_c,
             then_branch,
             else_branch,
             ..
         } => {
-            let t_canon = CanonTerm::from_term(then_branch, alias_env);
-            let e_canon = CanonTerm::from_term(else_branch, alias_env);
-            if when_true && e_canon == CanonTerm::Lit(VclValue::Bool(false)) {
-                extract_facts(inner_c, true, alias_env, nonzero_out);
-                extract_facts(then_branch, true, alias_env, nonzero_out);
-            } else if !when_true && t_canon == CanonTerm::Lit(VclValue::Bool(true)) {
-                extract_facts(inner_c, false, alias_env, nonzero_out);
-                extract_facts(else_branch, false, alias_env, nonzero_out);
-            } else if t_canon == CanonTerm::Lit(VclValue::Bool(false))
-                && e_canon == CanonTerm::Lit(VclValue::Bool(true))
+            let t_canon = CanonTerm::from_term(then_branch, &facts.alias_env);
+            let e_canon = CanonTerm::from_term(else_branch, &facts.alias_env);
+            if when_true && e_canon == Some(CanonTerm::Lit(VclValue::Bool(false))) {
+                extract_facts(inner_c, true, facts);
+                extract_facts(then_branch, true, facts);
+            } else if !when_true && t_canon == Some(CanonTerm::Lit(VclValue::Bool(true))) {
+                extract_facts(inner_c, false, facts);
+                extract_facts(else_branch, false, facts);
+            } else if t_canon == Some(CanonTerm::Lit(VclValue::Bool(false)))
+                && e_canon == Some(CanonTerm::Lit(VclValue::Bool(true)))
             {
-                extract_facts(inner_c, !when_true, alias_env, nonzero_out);
+                extract_facts(inner_c, !when_true, facts);
             }
         }
         _ => {}
+    }
+}
+
+pub(crate) fn collect_pattern_vars(pat: &VclPattern, out: &mut BTreeSet<VarId>) {
+    match pat {
+        VclPattern::Wildcard | VclPattern::Lit(_) | VclPattern::OptionNone => {}
+        VclPattern::Bind(v) => {
+            out.insert(*v);
+        }
+        VclPattern::Tuple(ps) => {
+            for p in ps {
+                collect_pattern_vars(p, out);
+            }
+        }
+        VclPattern::OptionSome(p) | VclPattern::StepContinue(p) | VclPattern::StepReturn(p) => {
+            collect_pattern_vars(p, out)
+        }
+        VclPattern::EnumVariant { payload, .. } => {
+            if let Some(p) = payload {
+                collect_pattern_vars(p, out);
+            }
+        }
     }
 }
 
@@ -558,10 +1135,8 @@ pub(crate) fn typecheck_term(
     context: &str,
 ) -> Result<VclType, KernelError> {
     match term {
-        VclTerm::Lit { value, .. } => {
-            let ty = value.ty();
-            reg.validate_type(&ty)?;
-            Ok(ty)
+        VclTerm::Lit { value, origin } => {
+            reg.check_value(value, None, &format!("literal in {context}"), origin)
         }
         VclTerm::Var { id, .. } => {
             scope
@@ -1533,15 +2108,12 @@ pub(crate) fn check_pattern(
             Ok(())
         }
         VclPattern::Lit(v) => {
-            let vty = v.ty();
-            if &vty != expected_ty {
-                return Err(KernelError::TypeMismatch {
-                    context: format!("literal pattern in {context}"),
-                    expected: expected_ty.to_string(),
-                    actual: vty.to_string(),
-                    origin: origin.clone(),
-                });
-            }
+            reg.check_value(
+                v,
+                Some(expected_ty),
+                &format!("literal pattern in {context}"),
+                origin,
+            )?;
             Ok(())
         }
         VclPattern::Tuple(subpats) => {
@@ -1741,7 +2313,7 @@ fn is_match_exhaustive(scrut_ty: &VclType, arms: &[VclMatchArm], reg: &TypeRegis
     }
 }
 
-fn check_domain(
+pub(crate) fn check_domain(
     def_name: &str,
     term: &VclTerm,
     facts: &PathFacts,
@@ -1751,9 +2323,15 @@ fn check_domain(
         VclTerm::Lit { .. } | VclTerm::Var { .. } | VclTerm::NoneLit { .. } => Ok(()),
         VclTerm::Let { var, val, body, .. } => {
             check_domain(def_name, val, facts, reg)?;
-            let mut inner_facts = facts.clone();
-            let c_val = CanonTerm::from_term(val, &facts.alias_env);
-            inner_facts.alias_env.insert(*var, c_val);
+            let val_canon = CanonTerm::from_term(val, &facts.alias_env);
+            let mut shadowed = BTreeSet::new();
+            shadowed.insert(*var);
+            let mut inner_facts = facts.without_vars(&shadowed);
+            if let Some(vc) = val_canon
+                && !vc.mentions_any(&shadowed)
+            {
+                inner_facts.alias_env.insert(*var, vc);
+            }
             check_domain(def_name, body, &inner_facts, reg)
         }
         VclTerm::Unary { expr, .. }
@@ -1785,6 +2363,30 @@ fn check_domain(
                         origin: rhs.origin().cloned().or_else(|| origin.clone()),
                     })
                 }
+                VclBinOp::Add | VclBinOp::Sub | VclBinOp::Mul => {
+                    if let (
+                        Some(CanonTerm::Lit(VclValue::U64(a))),
+                        Some(CanonTerm::Lit(VclValue::U64(b))),
+                    ) = (
+                        CanonTerm::from_term(lhs, &facts.alias_env),
+                        CanonTerm::from_term(rhs, &facts.alias_env),
+                    ) {
+                        let overflow_op = match op {
+                            VclBinOp::Add if a.checked_add(b).is_none() => Some("u64_add"),
+                            VclBinOp::Sub if a.checked_sub(b).is_none() => Some("u64_sub"),
+                            VclBinOp::Mul if a.checked_mul(b).is_none() => Some("u64_mul"),
+                            _ => None,
+                        };
+                        if let Some(op_name) = overflow_op {
+                            return Err(KernelError::UnresolvedDomainCheck {
+                                def: def_name.to_string(),
+                                op: op_name,
+                                origin: origin.clone(),
+                            });
+                        }
+                    }
+                    Ok(())
+                }
                 _ => Ok(()),
             }
         }
@@ -1795,10 +2397,18 @@ fn check_domain(
             ..
         } => {
             check_domain(def_name, cond, facts, reg)?;
-            let then_facts = facts.with_true_cond(cond);
-            let else_facts = facts.with_false_cond(cond);
-            check_domain(def_name, then_branch, &then_facts, reg)?;
-            check_domain(def_name, else_branch, &else_facts, reg)
+            if facts.is_provably_true(cond) {
+                let then_facts = facts.with_true_cond(cond);
+                check_domain(def_name, then_branch, &then_facts, reg)
+            } else if facts.is_provably_false(cond) {
+                let else_facts = facts.with_false_cond(cond);
+                check_domain(def_name, else_branch, &else_facts, reg)
+            } else {
+                let then_facts = facts.with_true_cond(cond);
+                let else_facts = facts.with_false_cond(cond);
+                check_domain(def_name, then_branch, &then_facts, reg)?;
+                check_domain(def_name, else_branch, &else_facts, reg)
+            }
         }
         VclTerm::Call {
             callee,
@@ -1808,7 +2418,10 @@ fn check_domain(
             for a in args {
                 check_domain(def_name, a, facts, reg)?;
             }
-            let target = reg.defs[callee];
+            let target = reg
+                .defs
+                .get(callee)
+                .ok_or(KernelError::UnknownDefinition { id: *callee })?;
             if let Some(req) = &target.requires
                 && !can_discharge_callee_req(req, &target.params, args, facts)
             {
@@ -1850,12 +2463,21 @@ fn check_domain(
         } => {
             check_domain(def_name, scrutinee, facts, reg)?;
             for arm in arms {
-                let mut arm_facts = facts.clone();
+                let mut bound = BTreeSet::new();
+                collect_pattern_vars(&arm.pattern, &mut bound);
+                let mut arm_facts = facts.without_vars(&bound);
+                let mut arm_reachable = true;
                 if let Some(g) = &arm.guard {
                     check_domain(def_name, g, &arm_facts, reg)?;
-                    arm_facts = arm_facts.with_true_cond(g);
+                    if arm_facts.is_provably_false(g) {
+                        arm_reachable = false;
+                    } else {
+                        arm_facts = arm_facts.with_true_cond(g);
+                    }
                 }
-                check_domain(def_name, &arm.body, &arm_facts, reg)?;
+                if arm_reachable {
+                    check_domain(def_name, &arm.body, &arm_facts, reg)?;
+                }
             }
             Ok(())
         }
@@ -1937,35 +2559,88 @@ fn can_discharge_callee_req(
     for ((vid, _, _), arg) in params.iter().zip(args) {
         sub_alias.insert(*vid, CanonTerm::from_term(arg, &caller_facts.alias_env));
     }
-    is_provably_true(req, &sub_alias, &caller_facts.nonzero)
+    is_provably_bool(req, true, &CanonEnv::Callee(&sub_alias), caller_facts)
 }
 
-fn is_provably_true(
-    cond: &VclTerm,
-    alias_env: &BTreeMap<VarId, CanonTerm>,
-    nonzero: &BTreeSet<CanonTerm>,
-) -> bool {
+fn is_provably_bool(cond: &VclTerm, expected: bool, env: &CanonEnv<'_>, facts: &PathFacts) -> bool {
+    if let Some(canon) = CanonTerm::from_term_env(cond, env) {
+        if let CanonTerm::Lit(VclValue::Bool(b)) = canon {
+            return b == expected;
+        }
+        if expected && facts.known_true.contains(&canon) {
+            return true;
+        }
+        if !expected && facts.known_false.contains(&canon) {
+            return true;
+        }
+    }
     match cond {
         VclTerm::Lit {
             value: VclValue::Bool(b),
             ..
-        } => *b,
-        VclTerm::Binary {
-            op: VclBinOp::Ne,
-            lhs,
-            rhs,
+        } => *b == expected,
+        VclTerm::Unary {
+            op: VclUnaryOp::Not,
+            expr,
             ..
-        } => {
-            let cl = CanonTerm::from_term(lhs, alias_env);
-            let cr = CanonTerm::from_term(rhs, alias_env);
-            if is_zero_int_term(&cr) {
-                matches!(&cl, CanonTerm::Lit(VclValue::Int(n)) if !n.is_zero())
-                    || nonzero.contains(&cl)
-            } else if is_zero_int_term(&cl) {
-                matches!(&cr, CanonTerm::Lit(VclValue::Int(n)) if !n.is_zero())
-                    || nonzero.contains(&cr)
-            } else {
-                cl == cr && matches!(cl, CanonTerm::Lit(_))
+        } => is_provably_bool(expr, !expected, env, facts),
+        VclTerm::Binary { op, lhs, rhs, .. } => {
+            let (Some(cl), Some(cr)) = (
+                CanonTerm::from_term_env(lhs, env),
+                CanonTerm::from_term_env(rhs, env),
+            ) else {
+                return false;
+            };
+            if let (CanonTerm::Lit(lv), CanonTerm::Lit(rv)) = (&cl, &cr)
+                && let Some(res) = eval_lit_binop(*op, lv, rv)
+            {
+                return res == expected;
+            }
+            match (op, expected) {
+                (VclBinOp::Ne, true) | (VclBinOp::Eq, false) => {
+                    if is_zero_num_term(&cr) && facts.is_nonzero_canon(&cl) {
+                        return true;
+                    }
+                    if is_zero_num_term(&cl) && facts.is_nonzero_canon(&cr) {
+                        return true;
+                    }
+                    let ne_lr =
+                        CanonTerm::Binary(VclBinOp::Ne, Box::new(cl.clone()), Box::new(cr.clone()));
+                    let ne_rl =
+                        CanonTerm::Binary(VclBinOp::Ne, Box::new(cr.clone()), Box::new(cl.clone()));
+                    let eq_lr = CanonTerm::Binary(VclBinOp::Eq, Box::new(cl), Box::new(cr));
+                    let eq_rl = match &eq_lr {
+                        CanonTerm::Binary(_, l, r) => {
+                            CanonTerm::Binary(VclBinOp::Eq, r.clone(), l.clone())
+                        }
+                        _ => unreachable!(),
+                    };
+                    facts.known_true.contains(&ne_lr)
+                        || facts.known_true.contains(&ne_rl)
+                        || facts.known_false.contains(&eq_lr)
+                        || facts.known_false.contains(&eq_rl)
+                }
+                (VclBinOp::Eq, true) | (VclBinOp::Ne, false) => {
+                    if cl == cr {
+                        return true;
+                    }
+                    let eq_lr =
+                        CanonTerm::Binary(VclBinOp::Eq, Box::new(cl.clone()), Box::new(cr.clone()));
+                    let eq_rl =
+                        CanonTerm::Binary(VclBinOp::Eq, Box::new(cr.clone()), Box::new(cl.clone()));
+                    let ne_lr = CanonTerm::Binary(VclBinOp::Ne, Box::new(cl), Box::new(cr));
+                    let ne_rl = match &ne_lr {
+                        CanonTerm::Binary(_, l, r) => {
+                            CanonTerm::Binary(VclBinOp::Ne, r.clone(), l.clone())
+                        }
+                        _ => unreachable!(),
+                    };
+                    facts.known_true.contains(&eq_lr)
+                        || facts.known_true.contains(&eq_rl)
+                        || facts.known_false.contains(&ne_lr)
+                        || facts.known_false.contains(&ne_rl)
+                }
+                _ => false,
             }
         }
         VclTerm::If {
@@ -1974,14 +2649,34 @@ fn is_provably_true(
             else_branch,
             ..
         } => {
-            let e_canon = CanonTerm::from_term(else_branch, alias_env);
-            let t_canon = CanonTerm::from_term(then_branch, alias_env);
-            if e_canon == CanonTerm::Lit(VclValue::Bool(false)) {
-                is_provably_true(c, alias_env, nonzero)
-                    && is_provably_true(then_branch, alias_env, nonzero)
-            } else if t_canon == CanonTerm::Lit(VclValue::Bool(true)) {
-                is_provably_true(c, alias_env, nonzero)
-                    || is_provably_true(else_branch, alias_env, nonzero)
+            if is_provably_bool(c, true, env, facts) {
+                return is_provably_bool(then_branch, expected, env, facts);
+            }
+            if is_provably_bool(c, false, env, facts) {
+                return is_provably_bool(else_branch, expected, env, facts);
+            }
+            let t_canon = CanonTerm::from_term_env(then_branch, env);
+            let e_canon = CanonTerm::from_term_env(else_branch, env);
+            if e_canon == Some(CanonTerm::Lit(VclValue::Bool(false))) {
+                if expected {
+                    is_provably_bool(c, true, env, facts)
+                        && is_provably_bool(then_branch, true, env, facts)
+                } else {
+                    is_provably_bool(c, false, env, facts)
+                        || is_provably_bool(then_branch, false, env, facts)
+                }
+            } else if t_canon == Some(CanonTerm::Lit(VclValue::Bool(true))) {
+                if expected {
+                    is_provably_bool(c, true, env, facts)
+                        || is_provably_bool(else_branch, true, env, facts)
+                } else {
+                    is_provably_bool(c, false, env, facts)
+                        && is_provably_bool(else_branch, false, env, facts)
+                }
+            } else if t_canon == Some(CanonTerm::Lit(VclValue::Bool(false)))
+                && e_canon == Some(CanonTerm::Lit(VclValue::Bool(true)))
+            {
+                is_provably_bool(c, !expected, env, facts)
             } else {
                 false
             }

@@ -106,7 +106,6 @@ fn capture(y: VarId) -> Result<Vec<UniversalCertificate>, KernelError> {
 }
 
 #[test]
-#[ignore = "K1.2 T27 prevent capture on fresh ID exhaustion"]
 fn substitution_must_avoid_capture_even_at_max_id() {
     for y in [VarId(2), VarId(u32::MAX - 1), VarId(u32::MAX)] {
         let r = capture(y);
@@ -120,7 +119,6 @@ fn substitution_must_avoid_capture_even_at_max_id() {
 }
 
 #[test]
-#[ignore = "K1.2 T26 validate enum literals before MatchSplit"]
 fn match_split_must_reject_nonexistent_variants() {
     // Single has only variant 0. Neither a valid nor an invalid scrutinee may prove 0 = 1.
     for idx in [0, 1] {
@@ -159,7 +157,6 @@ fn match_split_must_reject_nonexistent_variants() {
 }
 
 #[test]
-#[ignore = "K1.2 T32 isolate path facts under pattern binders"]
 fn match_binding_cannot_inherit_nonzero_from_outer_scope() {
     let x = VarId(1);
     let bin = |op, a, b| VclTerm::Binary {
@@ -214,7 +211,6 @@ fn prove(source: &str, script: &str) -> Result<Vec<UniversalCertificate>, ProveE
 }
 
 #[test]
-#[ignore = "K1.2 T30 reject calls violating a literal disequality"]
 fn violated_precondition_must_block_admission() {
     let src = "total fn f(x: Int) -> Int requires x != 1 { x }
              total fn g() -> Int { let unused = f(1); 7 }";
@@ -238,7 +234,6 @@ fn violated_precondition_must_block_admission() {
 }
 
 #[test]
-#[ignore = "K1.2 T31 accept provably distinct nonzero literals"]
 fn different_nonzero_literals_meet_disequality() {
     let src = "total fn f(x: Int) -> Int requires x != 1 { x }
              total fn g() -> Int { let unused = f(2); 7 }";
@@ -251,7 +246,6 @@ fn different_nonzero_literals_meet_disequality() {
 }
 
 #[test]
-#[ignore = "K1.2 T33 require definedness before LetBeta"]
 fn proof_let_beta_must_respect_strict_evaluation() {
     let src = "total fn seven() -> Int { 7 }";
     let script = "proof_module demo for seven {
@@ -340,7 +334,6 @@ fn conservation_pending(doc: &serde_json::Value) -> bool {
 }
 
 #[test]
-#[ignore = "K1.2 T28 bind law discharge to the independently generated goal"]
 fn a_reflexive_theorem_with_the_same_name_cannot_discharge_conservation() {
     let tmp = Scratch::new("t28");
     let proof = tmp.write(
@@ -368,7 +361,6 @@ fn assert_conservation_pending_or_rejected(source: &str, proof: &str) {
 }
 
 #[test]
-#[ignore = "K1.2 T29 invalidate certificates when only the law changes"]
 fn changing_only_the_law_must_reopen_the_obligation() {
     let tmp = Scratch::new("t29");
     let source = fs::read_to_string(example("v1.vch")).unwrap();
@@ -426,7 +418,6 @@ fn changing_only_the_law_must_reopen_the_obligation() {
 }
 
 #[test]
-#[ignore = "K1.2 T34 reject empty proof modules without reporting success"]
 fn an_empty_proof_module_cannot_report_universal_success() {
     let tmp = Scratch::new("t34");
     let proof = tmp.write("empty.vpf", "proof_module demo for settle_model { }");

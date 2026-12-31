@@ -1,10 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use vouch_kernel::{
-    AdmittedEnv, DefId, EnumId, LemmaDecl, MatchSplitArm, ProofModule, ProofStep, ReduceRule,
-    RewriteDir, StructId, TheoremDecl, VarId, VclBinOp, VclContainerOp, VclDef, VclEnumDecl,
-    VclMatchArm, VclPattern, VclProp, VclStructDecl, VclTerm, VclType, VclUnaryOp, VclValue,
-    props_alpha_eq, subst_prop, subst_prop_many, subst_term, subst_term_many, terms_alpha_eq,
+    AdmittedEnv, DefId, EnumId, LemmaDecl, MatchSplitArm, ProofModule, ProofObligation, ProofStep,
+    ReduceRule, RewriteDir, StructId, TheoremDecl, VarId, VclBinOp, VclContainerOp, VclDef,
+    VclEnumDecl, VclMatchArm, VclPattern, VclProp, VclStructDecl, VclTerm, VclType, VclUnaryOp,
+    VclValue, close_theorem_prop, props_alpha_eq, subst_prop, subst_prop_many, subst_term,
+    subst_term_many, terms_alpha_eq,
 };
 use vouch_lower::LoweredEnv;
 use vouch_sir::SirModule;
@@ -14,11 +15,12 @@ use crate::ast::*;
 use crate::lia::{canonical_term_key, synthesize_lia_weights, unwrap_bool_prop};
 use crate::parser::parse_vpf;
 
-pub fn compile_module(
+pub fn compile_module_with_obligations(
     vpf_src: &str,
     _module: &SirModule,
     lowered: &LoweredEnv,
     admitted: &AdmittedEnv,
+    obligations: &[ProofObligation],
 ) -> Result<(String, ProofModule), VpfError> {
     let ast = parse_vpf(vpf_src)?;
     let mut ctx = CompileCtx::new(lowered, admitted, &ast.target_name);
@@ -123,20 +125,65 @@ pub fn compile_module(
             params.push((vid, pname.clone(), ty));
         }
         let statement = ctx.compile_prop(&thm.statement, &scope, &names)?;
-        let state = ProofState {
-            scope,
-            names,
-            hyps: BTreeMap::new(),
-            goal: statement.clone(),
+        let closed_script_stmt = close_theorem_prop(&params, &statement);
+
+        // If `thm.theorem_id` targets a unique ContractLaw obligation whose goal has
+        // contract/law preconditions `P_1 ==> ... ==> Q` and the script proves the exact
+        // consequent `Q` (with matching parameter order and types), introduce `P_i` via
+        // kernel `ImplIntro` so the kernel replays every step to derive exact `ob.goal`.
+        let matched_obs: Vec<&ProofObligation> = obligations
+            .iter()
+            .filter(|ob| {
+                ob.target_def == target_def
+                    && (ob.id.theorem_key() == thm.theorem_id
+                        || ob.id.display_id() == thm.theorem_id)
+            })
+            .collect();
+
+        let (final_statement, final_proof) = if matched_obs.len() == 1
+            && !props_alpha_eq(&closed_script_stmt, &matched_obs[0].goal)
+            && let Some(inst_preconds) =
+                match_unconditional_obligation_consequent(&params, &statement, &matched_obs[0].goal)
+        {
+            let mut hyps = BTreeMap::new();
+            for (idx, pre) in inst_preconds.iter().enumerate() {
+                hyps.insert(format!("__vpf_ob_pre_{idx}"), pre.clone());
+            }
+            let state = ProofState {
+                scope,
+                names,
+                hyps,
+                goal: statement.clone(),
+            };
+            let mut wrapped_proof = ctx.compile_tactic_block(&thm.tactics, &state, thm.pos)?;
+            let mut wrapped_stmt = statement;
+            for (idx, pre) in inst_preconds.into_iter().enumerate().rev() {
+                wrapped_proof = ProofStep::ImplIntro {
+                    hyp_name: format!("__vpf_ob_pre_{idx}"),
+                    antecedent: pre.clone(),
+                    body: Box::new(wrapped_proof),
+                };
+                wrapped_stmt = VclProp::Implies(Box::new(pre), Box::new(wrapped_stmt));
+            }
+            (wrapped_stmt, wrapped_proof)
+        } else {
+            let state = ProofState {
+                scope,
+                names,
+                hyps: BTreeMap::new(),
+                goal: statement.clone(),
+            };
+            let proof = ctx.compile_tactic_block(&thm.tactics, &state, thm.pos)?;
+            (statement, proof)
         };
-        let proof = ctx.compile_tactic_block(&thm.tactics, &state, thm.pos)?;
+
         theorems.push(TheoremDecl {
             theorem_id: thm.theorem_id.clone(),
             target_def,
             expected_target_digest: target_digest.clone(),
             params,
-            statement,
-            proof,
+            statement: final_statement,
+            proof: final_proof,
         });
     }
 
@@ -147,6 +194,54 @@ pub fn compile_module(
         theorems,
     };
     Ok((ast.target_name, proof_module))
+}
+
+fn match_unconditional_obligation_consequent(
+    thm_params: &[(VarId, String, VclType)],
+    thm_statement: &VclProp,
+    obligation_goal: &VclProp,
+) -> Option<Vec<VclProp>> {
+    let mut cur = obligation_goal;
+    let mut ob_binders: Vec<(VarId, VclType)> = Vec::new();
+    while let VclProp::Forall { var, ty, body } = cur {
+        ob_binders.push((*var, ty.clone()));
+        cur = body;
+    }
+    if ob_binders.len() != thm_params.len() {
+        return None;
+    }
+    if !ob_binders
+        .iter()
+        .zip(thm_params)
+        .all(|((_, ob_ty), (_, _, thm_ty))| ob_ty == thm_ty)
+    {
+        return None;
+    }
+
+    let mut ob_preconds: Vec<&VclProp> = Vec::new();
+    while let VclProp::Implies(ant, cons) = cur {
+        ob_preconds.push(ant);
+        cur = cons;
+    }
+    if ob_preconds.is_empty() {
+        return None;
+    }
+
+    let mut subst = BTreeMap::new();
+    for ((ob_vid, _), (thm_vid, _, _)) in ob_binders.iter().zip(thm_params) {
+        subst.insert(*ob_vid, VclTerm::var(*thm_vid));
+    }
+
+    let inst_consequent = subst_prop_many(cur, &subst);
+    if !props_alpha_eq(thm_statement, &inst_consequent) {
+        return None;
+    }
+
+    let inst_preconds = ob_preconds
+        .into_iter()
+        .map(|p| subst_prop_many(p, &subst))
+        .collect();
+    Some(inst_preconds)
 }
 
 #[derive(Debug, Clone)]
