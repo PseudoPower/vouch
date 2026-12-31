@@ -1,0 +1,22 @@
+// Universal non-negativity proof for `abs_ok` in `examples/abs/strict.vch`.
+// Checked independently by `vouch-kernel` (vcl-k1-v1) using DefUnfold + CaseSplit + LinearArith.
+
+proof_module abs_nonneg for abs_ok {
+    theorem nonneg for abs_ok::nonneg (x: Int):
+        abs_ok(x) >= 0
+    by {
+        unfold abs_ok(x) as h_def;
+        case_split (x < 0) as (h_lt, h_ge) {
+            true => {
+                rewrite h_lt in h_def;
+                reduce_hyp h_def;
+                lia;
+            }
+            false => {
+                rewrite h_ge in h_def;
+                reduce_hyp h_def;
+                lia;
+            }
+        }
+    }
+}

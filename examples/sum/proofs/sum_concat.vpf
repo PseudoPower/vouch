@@ -1,0 +1,57 @@
+// Universal list-concatenation additivity proof for `spec sum` in `examples/sum/spec_sum.vch`.
+// Checked independently by `vouch-kernel` (vcl-k1-v1) using ListInduct + DefUnfold + LinearArith.
+
+proof_module sum_concat for sum {
+    lemma fold_acc(xs: List<Int>):
+        forall (acc: Int).
+            list_fold(xs, acc, @lifted(fold, 0), [])
+            == acc + list_fold(xs, 0, @lifted(fold, 0), [])
+    by {
+        list_induct xs {
+            base => {
+                intro acc;
+                reduce;
+                lia;
+            }
+            step (h, t, ih) => {
+                intro acc;
+                reduce;
+                unfold @lifted(fold, 0)(acc, h);
+                unfold @lifted(fold, 0)(0, h);
+                specialize ih(acc + h) as h_lhs;
+                specialize ih(0 + h) as h_rhs;
+                lia;
+            }
+        }
+    }
+
+    lemma fold_concat(xs: List<Int>, ys: List<Int>):
+        list_fold(xs ++ ys, 0, @lifted(fold, 0), [])
+        == list_fold(xs, 0, @lifted(fold, 0), []) + list_fold(ys, 0, @lifted(fold, 0), [])
+    by {
+        list_induct xs {
+            base => {
+                reduce;
+                lia;
+            }
+            step (h, t, ih) => {
+                reduce;
+                unfold @lifted(fold, 0)(0, h);
+                use_lemma fold_acc(t ++ ys) as h_a1;
+                specialize h_a1(0 + h) as h_lhs;
+                use_lemma fold_acc(t) as h_a2;
+                specialize h_a2(0 + h) as h_rhs;
+                lia;
+            }
+        }
+    }
+
+    theorem concat_additive for sum::concat_additive (xs: List<Int>, ys: List<Int>):
+        sum$body(xs ++ ys) == sum$body(xs) + sum$body(ys)
+    by {
+        unfold sum$body(xs ++ ys);
+        unfold sum$body(xs);
+        unfold sum$body(ys);
+        apply_lemma fold_concat(xs, ys);
+    }
+}

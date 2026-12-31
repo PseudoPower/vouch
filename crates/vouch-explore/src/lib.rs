@@ -1,3 +1,18 @@
+pub mod contract_diff;
+pub mod cross_probe;
+pub mod shrink;
+
+pub use contract_diff::{
+    ContractBehaviorWitness, ContractDiffFinding, ContractDiffReport, diff_contracts,
+};
+pub use cross_probe::{
+    BehaviorTableEntry, CrossProbeFinding, CrossProbeReport, probe_contract_cross_laws,
+};
+pub use shrink::{
+    CorpusCase, DEFAULT_SHRINK_ORDER, FalsifyReport, MinimalityStatus, ShrinkBudget, ShrinkReport,
+    TypedCorpusValue, falsify_candidate, load_corpus, save_corpus, shrink_counterexample,
+};
+
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -10,8 +25,8 @@ use vouch_front::ast::{
     BinOp, Determinism, EnumId, ParamMode, QuantifierKind, StructId, UnaryOp, ValType,
 };
 use vouch_front::sema::{
-    CallTarget, ContractId, FnId, FnRole, LocalId, TypedContainerOp, TypedExprKind, TypedPattern,
-    TypedStmt,
+    CallEventId, CallTarget, ContractId, FnId, FnRole, LocalId, TypedContainerOp, TypedExprKind,
+    TypedPattern, TypedStmt,
 };
 use vouch_front::span::Span;
 use vouch_sir::{
@@ -958,6 +973,18 @@ fn evaluate_via_clause_with_fuel(
     })
 }
 
+pub(crate) enum ContractOverride<'a> {
+    Function {
+        contract_id: ContractId,
+        fn_id: FnId,
+        calls: &'a mut u64,
+    },
+    CallEvents {
+        contract_id: ContractId,
+        outputs: &'a BTreeMap<CallEventId, SirValue>,
+    },
+}
+
 pub fn evaluate_expr_with_locals(
     module: &SirModule,
     expr: &SirExpr,
@@ -967,13 +994,41 @@ pub fn evaluate_expr_with_locals(
 ) -> Result<SirValue, SirEvalError> {
     let mut env = locals.clone();
     let mut fuel = fuel_limit;
+    let ov = contract_override.map(|(contract_id, fn_id, calls)| ContractOverride::Function {
+        contract_id,
+        fn_id,
+        calls,
+    });
+    let res = eval_expr_imp(module, expr, &mut env, &mut fuel, fuel_limit, ov)?;
+    match res {
+        Control::Val(v) | Control::Return(v) => Ok(v),
+        Control::Void => Err(SirEvalError::InternalError {
+            message: "expression produced no value".to_string(),
+            span: expr.span,
+        }),
+    }
+}
+
+pub(crate) fn evaluate_expr_with_call_events(
+    module: &SirModule,
+    expr: &SirExpr,
+    locals: &BTreeMap<LocalId, SirValue>,
+    fuel_limit: u64,
+    contract_id: ContractId,
+    call_event_outputs: &BTreeMap<CallEventId, SirValue>,
+) -> Result<SirValue, SirEvalError> {
+    let mut env = locals.clone();
+    let mut fuel = fuel_limit;
     let res = eval_expr_imp(
         module,
         expr,
         &mut env,
         &mut fuel,
         fuel_limit,
-        contract_override,
+        Some(ContractOverride::CallEvents {
+            contract_id,
+            outputs: call_event_outputs,
+        }),
     )?;
     match res {
         Control::Val(v) | Control::Return(v) => Ok(v),
@@ -1048,7 +1103,7 @@ fn eval_expr_imp(
     env: &mut BTreeMap<LocalId, SirValue>,
     fuel: &mut u64,
     limit: u64,
-    mut contract_override: Option<(ContractId, FnId, &mut u64)>,
+    mut contract_override: Option<ContractOverride<'_>>,
 ) -> Result<Control, SirEvalError> {
     if *fuel == 0 {
         return Err(SirEvalError::BudgetExhausted {
@@ -1441,10 +1496,10 @@ fn eval_expr_imp(
             })
         }
         TypedExprKind::Call {
+            event_id,
             target,
             callee_name,
             args,
-            ..
         } => {
             let mut arg_vals = Vec::with_capacity(args.len());
             for a in args {
@@ -1501,21 +1556,33 @@ fn eval_expr_imp(
                     }
                 }
                 CallTarget::Contract(cid) => {
-                    let ov_fid = if let Some((ov_cid, ov_fid, counter)) = contract_override {
-                        if ov_cid == *cid {
-                            *counter += 1;
-                            ov_fid
-                        } else {
+                    let ov_fid = match contract_override {
+                        Some(ContractOverride::CallEvents {
+                            contract_id,
+                            outputs,
+                        }) if contract_id == *cid => {
+                            if let Some(val) = outputs.get(event_id) {
+                                return Ok(Control::Val(val.clone()));
+                            }
                             return Err(SirEvalError::AbstractContractExecuted {
                                 contract: callee_name.clone(),
                                 span: expr.span,
                             });
                         }
-                    } else {
-                        return Err(SirEvalError::AbstractContractExecuted {
-                            contract: callee_name.clone(),
-                            span: expr.span,
-                        });
+                        Some(ContractOverride::Function {
+                            contract_id,
+                            fn_id: ov_fid,
+                            calls: counter,
+                        }) if contract_id == *cid => {
+                            *counter += 1;
+                            ov_fid
+                        }
+                        _ => {
+                            return Err(SirEvalError::AbstractContractExecuted {
+                                contract: callee_name.clone(),
+                                span: expr.span,
+                            });
+                        }
                     };
 
                     let callee = module.function(ov_fid).unwrap();
@@ -1655,7 +1722,7 @@ fn eval_stmts_imp(
     block_declared: &mut Vec<LocalId>,
     fuel: &mut u64,
     limit: u64,
-    mut contract_override: Option<(ContractId, FnId, &mut u64)>,
+    mut contract_override: Option<ContractOverride<'_>>,
 ) -> Result<Option<SirValue>, SirEvalError> {
     for s in stmts {
         match s {
@@ -1786,7 +1853,7 @@ fn eval_container_op_imp(
     env: &mut BTreeMap<LocalId, SirValue>,
     fuel: &mut u64,
     limit: u64,
-    mut contract_override: Option<(ContractId, FnId, &mut u64)>,
+    mut contract_override: Option<ContractOverride<'_>>,
 ) -> Result<Control, SirEvalError> {
     macro_rules! eval_val {
         ($e:expr, $env:expr, $ov:expr) => {
@@ -1987,12 +2054,29 @@ fn eval_container_op_imp(
 }
 
 trait OptionMutTupleExt<'a> {
-    fn as_deref_mut(&mut self) -> Option<(ContractId, FnId, &mut u64)>;
+    fn as_deref_mut(&mut self) -> Option<ContractOverride<'_>>;
 }
 
-impl<'a> OptionMutTupleExt<'a> for Option<(ContractId, FnId, &'a mut u64)> {
-    fn as_deref_mut(&mut self) -> Option<(ContractId, FnId, &mut u64)> {
-        self.as_mut().map(|(c, f, cnt)| (*c, *f, &mut **cnt))
+impl<'a> OptionMutTupleExt<'a> for Option<ContractOverride<'a>> {
+    fn as_deref_mut(&mut self) -> Option<ContractOverride<'_>> {
+        self.as_mut().map(|ov| match ov {
+            ContractOverride::Function {
+                contract_id,
+                fn_id,
+                calls,
+            } => ContractOverride::Function {
+                contract_id: *contract_id,
+                fn_id: *fn_id,
+                calls,
+            },
+            ContractOverride::CallEvents {
+                contract_id,
+                outputs,
+            } => ContractOverride::CallEvents {
+                contract_id: *contract_id,
+                outputs,
+            },
+        })
     }
 }
 
@@ -2447,7 +2531,7 @@ pub fn probe_contract(
     }
 }
 
-fn eval_pointwise_relation(
+pub(crate) fn eval_pointwise_relation(
     module: &SirModule,
     contract: &SirContract,
     base_locals: &BTreeMap<LocalId, SirValue>,
@@ -2482,7 +2566,7 @@ fn eval_pointwise_relation(
     Ok(true)
 }
 
-fn eval_pointwise_law(
+pub(crate) fn eval_pointwise_law(
     module: &SirModule,
     law: &SirLaw,
     x: &[SirValue],
@@ -2584,6 +2668,7 @@ pub struct CheckReport {
     pub valid_calls: u64,
     pub candidate_invocations: u64,
     pub decisions_checked: u64,
+    pub corpus_replayed: u64,
     pub cross_laws_checked: Vec<String>,
     pub failure: Option<FailureDetail>,
     pub error: Option<SirEvalError>,
@@ -2647,6 +2732,28 @@ pub fn check_candidate(
     external_decisions: &[DecisionCase],
     budget: SearchBudget,
 ) -> CheckReport {
+    check_candidate_with_corpus(
+        module,
+        target_fn,
+        input_domain,
+        sampling_profile,
+        external_decisions,
+        &[],
+        budget,
+    )
+}
+
+/// Check a candidate function, replaying matching regression `corpus` entries FIRST before
+/// decisions, finite `input_domain` enumeration, and cross-input law sampling.
+pub fn check_candidate_with_corpus(
+    module: &SirModule,
+    target_fn: &SirFunction,
+    input_domain: Option<&InputDomainSpec>,
+    sampling_profile: Option<&SamplingProfile>,
+    external_decisions: &[DecisionCase],
+    corpus: &[CorpusCase],
+    budget: SearchBudget,
+) -> CheckReport {
     let bound_contract: Option<&SirContract> = match target_fn.role {
         FnRole::Candidate(cid) | FnRole::SpecBody(cid) => module.contract(cid),
         FnRole::Standalone => None,
@@ -2662,7 +2769,98 @@ pub fn check_candidate(
     let mut valid_calls = 0u64;
     let mut candidate_invocations = 0u64;
     let mut decisions_checked = 0u64;
+    let mut corpus_replayed = 0u64;
     let mut cross_laws_checked = Vec::new();
+
+    let all_decs: Vec<&DecisionCase> = if let Some(contract) = bound_contract {
+        let mut decs: Vec<&DecisionCase> = contract
+            .decisions
+            .iter()
+            .filter_map(|&did| module.decision(did))
+            .collect();
+        for ext in external_decisions {
+            if ext.target_contract == contract.id {
+                decs.push(ext);
+            }
+        }
+        decs
+    } else {
+        vec![]
+    };
+
+    // 0. Replay matching regression corpus cases FIRST.
+    for case in corpus {
+        if !shrink::corpus_case_matches_target(case, target_fn, bound_contract) {
+            continue;
+        }
+        corpus_replayed += 1;
+        match shrink::replay_corpus_case(
+            module,
+            target_fn,
+            bound_contract,
+            &all_decs,
+            case,
+            budget.fuel_per_eval,
+            &mut valid_calls,
+            &mut candidate_invocations,
+        ) {
+            Ok(Some(fail)) => {
+                return CheckReport {
+                    command: "check",
+                    target: target_fn.name.clone(),
+                    contract: bound_contract.map(|c| c.name.clone()),
+                    contract_digest: bound_contract.map(|c| c.semantic_digest.clone()),
+                    finding: CheckFinding::Falsified,
+                    input_domain: input_domain.map(|d| d.display_summary()),
+                    inputs_tried,
+                    valid_calls,
+                    candidate_invocations,
+                    decisions_checked,
+                    corpus_replayed,
+                    cross_laws_checked,
+                    failure: Some(fail),
+                    error: None,
+                };
+            }
+            Ok(None) => {}
+            Err(SirEvalError::BudgetExhausted { .. }) => {
+                return CheckReport {
+                    command: "check",
+                    target: target_fn.name.clone(),
+                    contract: bound_contract.map(|c| c.name.clone()),
+                    contract_digest: bound_contract.map(|c| c.semantic_digest.clone()),
+                    finding: CheckFinding::BudgetExhausted,
+                    input_domain: input_domain.map(|d| d.display_summary()),
+                    inputs_tried,
+                    valid_calls,
+                    candidate_invocations,
+                    decisions_checked,
+                    corpus_replayed,
+                    cross_laws_checked,
+                    failure: None,
+                    error: None,
+                };
+            }
+            Err(e) => {
+                return CheckReport {
+                    command: "check",
+                    target: target_fn.name.clone(),
+                    contract: bound_contract.map(|c| c.name.clone()),
+                    contract_digest: bound_contract.map(|c| c.semantic_digest.clone()),
+                    finding: CheckFinding::EvalError,
+                    input_domain: input_domain.map(|d| d.display_summary()),
+                    inputs_tried,
+                    valid_calls,
+                    candidate_invocations,
+                    decisions_checked,
+                    corpus_replayed,
+                    cross_laws_checked,
+                    failure: None,
+                    error: Some(e),
+                };
+            }
+        }
+    }
 
     let finish = |finding: CheckFinding,
                   inputs_tried: u64,
@@ -2682,6 +2880,7 @@ pub fn check_candidate(
         valid_calls,
         candidate_invocations,
         decisions_checked,
+        corpus_replayed,
         cross_laws_checked,
         failure,
         error,
@@ -2707,17 +2906,6 @@ pub fn check_candidate(
 
     // 1. Replay active DecisionCases (already in contract parameter order).
     if let Some(contract) = bound_contract {
-        let mut all_decs: Vec<&DecisionCase> = contract
-            .decisions
-            .iter()
-            .filter_map(|&did| module.decision(did))
-            .collect();
-        for ext in external_decisions {
-            if ext.target_contract == contract.id {
-                all_decs.push(ext);
-            }
-        }
-
         let empty = BTreeMap::new();
         for dec in all_decs {
             let mut x_vals = Vec::with_capacity(dec.inputs.len());
@@ -3716,7 +3904,7 @@ fn sir_values_structurally_equal(a: &SirValue, b: &SirValue) -> bool {
     }
 }
 
-fn remap_sir_value_for_module(val: &SirValue, target_mod: &SirModule) -> SirValue {
+pub(crate) fn remap_sir_value_for_module(val: &SirValue, target_mod: &SirModule) -> SirValue {
     match val {
         SirValue::Bool(_) | SirValue::Int(_) | SirValue::U64(_) => val.clone(),
         SirValue::Tuple(vs) => SirValue::Tuple(

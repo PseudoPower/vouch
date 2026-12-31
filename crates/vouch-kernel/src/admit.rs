@@ -12,6 +12,14 @@ pub(crate) struct TypeRegistry<'a> {
 }
 
 impl<'a> TypeRegistry<'a> {
+    pub(crate) fn from_admitted(env: &'a AdmittedEnv) -> Self {
+        Self {
+            structs: env.structs.iter().map(|(&k, v)| (k, v)).collect(),
+            enums: env.enums.iter().map(|(&k, v)| (k, v)).collect(),
+            defs: env.defs.iter().map(|(&k, v)| (k, &v.def)).collect(),
+        }
+    }
+
     pub(crate) fn validate_type(&self, ty: &VclType) -> Result<(), KernelError> {
         match ty {
             VclType::Unit | VclType::Bool | VclType::Int | VclType::U64 => Ok(()),
@@ -403,7 +411,12 @@ pub(crate) fn collect_callees(term: &VclTerm, out: &mut Vec<DefId>) {
         | VclTerm::FieldProj { base: expr, .. }
         | VclTerm::StepContinue { state: expr, .. }
         | VclTerm::StepReturn { value: expr, .. } => collect_callees(expr, out),
-        VclTerm::Binary { lhs, rhs, .. } => {
+        VclTerm::Binary { lhs, rhs, .. }
+        | VclTerm::ListCons {
+            head: lhs,
+            tail: rhs,
+            ..
+        } => {
             collect_callees(lhs, out);
             collect_callees(rhs, out);
         }
@@ -774,6 +787,27 @@ pub(crate) fn typecheck_term(
                 }
             }
             Ok(VclType::List(Box::new(elem_ty.clone())))
+        }
+        VclTerm::ListCons { head, tail, origin } => {
+            let tail_ty = typecheck_term(tail, scope, reg, context)?;
+            let VclType::List(elem_ty) = tail_ty else {
+                return Err(KernelError::TypeMismatch {
+                    context: format!("cons tail in {context}"),
+                    expected: "List<T>".to_string(),
+                    actual: tail_ty.to_string(),
+                    origin: tail.origin().cloned().or_else(|| origin.clone()),
+                });
+            };
+            let head_ty = typecheck_term(head, scope, reg, context)?;
+            if head_ty != *elem_ty {
+                return Err(KernelError::TypeMismatch {
+                    context: format!("cons head in {context}"),
+                    expected: elem_ty.to_string(),
+                    actual: head_ty.to_string(),
+                    origin: head.origin().cloned().or_else(|| origin.clone()),
+                });
+            }
+            Ok(VclType::List(elem_ty))
         }
         VclTerm::MapLit {
             key_ty,
@@ -1475,7 +1509,11 @@ fn typecheck_container_op(
     }
 }
 
-fn check_pattern(
+pub(crate) fn is_ordered_map_key_type(ty: &VclType) -> bool {
+    ty.is_valid_map_key()
+}
+
+pub(crate) fn check_pattern(
     pat: &VclPattern,
     expected_ty: &VclType,
     reg: &TypeRegistry<'_>,
@@ -1790,6 +1828,10 @@ fn check_domain(
             }
             Ok(())
         }
+        VclTerm::ListCons { head, tail, .. } => {
+            check_domain(def_name, head, facts, reg)?;
+            check_domain(def_name, tail, facts, reg)
+        }
         VclTerm::MapLit { entries, .. } => {
             for (k, v) in entries {
                 check_domain(def_name, k, facts, reg)?;
@@ -1985,7 +2027,7 @@ fn compute_def_digest(
     hex_encode(&hasher.finalize())
 }
 
-fn hash_pattern(
+pub(crate) fn hash_pattern(
     pat: &VclPattern,
     var_indices: &mut BTreeMap<VarId, u32>,
     next_idx: &mut u32,
@@ -2052,7 +2094,7 @@ fn hash_callee_ref(callee: DefId, admitted: &BTreeMap<DefId, AdmittedDef>, hashe
     }
 }
 
-fn hash_term(
+pub(crate) fn hash_term(
     term: &VclTerm,
     var_indices: &BTreeMap<VarId, u32>,
     next_idx: &mut u32,
@@ -2146,6 +2188,13 @@ fn hash_term(
                 hash_term(i, var_indices, next_idx, admitted, hasher);
                 hasher.update(b",");
             }
+            hasher.update(b")");
+        }
+        VclTerm::ListCons { head, tail, .. } => {
+            hasher.update(b"LCons(");
+            hash_term(head, var_indices, next_idx, admitted, hasher);
+            hasher.update(b",");
+            hash_term(tail, var_indices, next_idx, admitted, hasher);
             hasher.update(b")");
         }
         VclTerm::MapLit {
@@ -2402,7 +2451,7 @@ fn hash_term(
     }
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for b in bytes {
         use std::fmt::Write;

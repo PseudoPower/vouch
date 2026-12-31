@@ -1,11 +1,13 @@
 pub mod admit;
 pub mod eval;
 pub mod pretty;
+pub mod proof;
 pub mod types;
 
 pub use admit::admit_env;
 pub use eval::{check_eval_eq, eval_closed};
-pub use pretty::{format_def, format_term};
+pub use pretty::{format_def, format_prop, format_term};
+pub use proof::*;
 pub use types::*;
 
 #[cfg(test)]
@@ -375,7 +377,7 @@ mod tests {
     fn map_remove_semantics_pretty_serde_and_admit() {
         use std::collections::BTreeMap;
 
-        assert_eq!(VCL_VERSION, "vcl-k1-v0");
+        assert_eq!(VCL_VERSION, "vcl-k1-v1");
 
         let ledger_ty = VclType::Map(Box::new(VclType::U64), Box::new(VclType::Int));
         let remove_def = VclDef {
@@ -1319,7 +1321,7 @@ mod tests {
             rhs: expected_rhs.clone(),
         };
         let cert = check_eval_eq(&env, &ok_goal, 500).expect("batch_ok passes DEC-003");
-        assert_eq!(cert.vcl_version, "vcl-k1-v0");
+        assert_eq!(cert.vcl_version, "vcl-k1-v1");
         assert_eq!(
             cert.canonical_value,
             VclValue::Tuple(vec![VclValue::Bool(true), outcome_reject_val.clone()])
@@ -1382,6 +1384,2398 @@ mod tests {
                     outcome_reject_val,
                 ])),
             }
+        );
+    }
+
+    #[test]
+    fn list_cons_semantics_pretty_serde_and_admit() {
+        use std::collections::BTreeMap;
+
+        let list_int_ty = VclType::List(Box::new(VclType::Int));
+        let cons_def = VclDef {
+            id: DefId(0),
+            name: "prepend".to_string(),
+            version: None,
+            params: vec![
+                (VarId(0), "h".to_string(), VclType::Int),
+                (VarId(1), "t".to_string(), list_int_ty.clone()),
+            ],
+            ret_ty: list_int_ty.clone(),
+            requires: None,
+            body: VclTerm::list_cons(VclTerm::var(VarId(0)), VclTerm::var(VarId(1))),
+            origin: None,
+        };
+        let raw_env = VclEnv {
+            defs: vec![cons_def],
+            ..Default::default()
+        };
+        let env = admit_env(&raw_env).expect("ListCons def admits cleanly");
+
+        let mut var_names = BTreeMap::new();
+        var_names.insert(VarId(0), "h".to_string());
+        var_names.insert(VarId(1), "t".to_string());
+        let cons_term = VclTerm::list_cons(VclTerm::var(VarId(0)), VclTerm::var(VarId(1)));
+        assert_eq!(format_term(&cons_term, &raw_env, &var_names), "cons(h, t)");
+
+        let json = serde_json::to_string(&cons_term).expect("serialize ListCons");
+        let back: VclTerm = serde_json::from_str(&json).expect("deserialize ListCons");
+        assert_eq!(back, cons_term);
+
+        let (val, _) = eval_closed(
+            &env,
+            &VclTerm::Call {
+                callee: DefId(0),
+                args: vec![
+                    VclTerm::int_lit(1),
+                    VclTerm::ListLit {
+                        elem_ty: VclType::Int,
+                        items: vec![VclTerm::int_lit(2), VclTerm::int_lit(3)],
+                        origin: None,
+                    },
+                ],
+                origin: None,
+            },
+            100,
+        )
+        .unwrap();
+        assert_eq!(
+            val,
+            VclValue::List {
+                elem_ty: VclType::Int,
+                items: vec![
+                    VclValue::Int(BigInt::from(1)),
+                    VclValue::Int(BigInt::from(2)),
+                    VclValue::Int(BigInt::from(3)),
+                ],
+            }
+        );
+
+        // Type mismatch: head does not match tail element type
+        let bad_head = VclEnv {
+            defs: vec![VclDef {
+                id: DefId(0),
+                name: "bad_head".to_string(),
+                version: None,
+                params: vec![(VarId(0), "t".to_string(), list_int_ty.clone())],
+                ret_ty: list_int_ty.clone(),
+                requires: None,
+                body: VclTerm::list_cons(VclTerm::bool_lit(true), VclTerm::var(VarId(0))),
+                origin: None,
+            }],
+            ..Default::default()
+        };
+        assert!(matches!(
+            admit_env(&bad_head).unwrap_err(),
+            KernelError::TypeMismatch { .. }
+        ));
+
+        // Domain check recurses into head & tail
+        let bad_div = VclEnv {
+            defs: vec![VclDef {
+                id: DefId(0),
+                name: "cons_div".to_string(),
+                version: None,
+                params: vec![
+                    (VarId(0), "d".to_string(), VclType::Int),
+                    (VarId(1), "t".to_string(), list_int_ty.clone()),
+                ],
+                ret_ty: list_int_ty,
+                requires: None,
+                body: VclTerm::list_cons(
+                    bin(VclBinOp::Div, VclTerm::int_lit(1), VclTerm::var(VarId(0))),
+                    VclTerm::var(VarId(1)),
+                ),
+                origin: None,
+            }],
+            ..Default::default()
+        };
+        assert!(matches!(
+            admit_env(&bad_div).unwrap_err(),
+            KernelError::UnresolvedDomainCheck { op: "div", .. }
+        ));
+    }
+
+    #[test]
+    fn k1_1_abs_ok_universal_nonneg_proof() {
+        let x_var = VarId(0);
+        let x = || VclTerm::var(x_var);
+        let neg_x = || VclTerm::Unary {
+            op: VclUnaryOp::Neg,
+            expr: Box::new(x()),
+            origin: None,
+        };
+        let cond_lt = || bin(VclBinOp::Lt, x(), VclTerm::int_lit(0));
+
+        let abs_def = VclDef {
+            id: DefId(0),
+            name: "abs_ok".to_string(),
+            version: Some("v1".to_string()),
+            params: vec![(x_var, "x".to_string(), VclType::Int)],
+            ret_ty: VclType::Int,
+            requires: None,
+            body: VclTerm::If {
+                cond: Box::new(cond_lt()),
+                then_branch: Box::new(neg_x()),
+                else_branch: Box::new(x()),
+                origin: None,
+            },
+            origin: None,
+        };
+        let env = admit_env(&VclEnv {
+            defs: vec![abs_def],
+            ..Default::default()
+        })
+        .unwrap();
+
+        let abs_call = || VclTerm::Call {
+            callee: DefId(0),
+            args: vec![x()],
+            origin: None,
+        };
+        let goal = VclProp::BoolTrue(bin(VclBinOp::Ge, abs_call(), VclTerm::int_lit(0)));
+
+        // Cut h_unfold: abs_ok(x) == if x < 0 then -x else x
+        // CaseSplit on x < 0:
+        //   true (h_lt): rewrite h_unfold -> if true then -x else x; StepReduce(IfTrue) -> -x;
+        //                Trans -> abs_ok(x) == -x; LinearArith(h_val: 1, h_lt: 1) -> abs_ok(x) >= 0
+        //   false (h_ge): rewrite h_unfold -> if false then -x else x; StepReduce(IfFalse) -> x;
+        //                 Trans -> abs_ok(x) == x; LinearArith(h_val: 1, h_ge: 1) -> abs_ok(x) >= 0
+        let if_true_term = VclTerm::If {
+            cond: Box::new(VclTerm::bool_lit(true)),
+            then_branch: Box::new(neg_x()),
+            else_branch: Box::new(x()),
+            origin: None,
+        };
+        let if_false_term = VclTerm::If {
+            cond: Box::new(VclTerm::bool_lit(false)),
+            then_branch: Box::new(neg_x()),
+            else_branch: Box::new(x()),
+            origin: None,
+        };
+
+        let then_branch = ProofStep::Cut {
+            name: "h_val".to_string(),
+            prop: VclProp::Eq(abs_call(), neg_x()),
+            proof: Box::new(ProofStep::Trans(
+                Box::new(ProofStep::Rewrite {
+                    eq_proof: Box::new(ProofStep::Assume("h_lt".to_string())),
+                    dir: RewriteDir::LeftToRight,
+                    base_proof: Box::new(ProofStep::Assume("h_unfold".to_string())),
+                    result_prop: VclProp::Eq(abs_call(), if_true_term.clone()),
+                }),
+                Box::new(ProofStep::StepReduce {
+                    from: if_true_term,
+                    to: neg_x(),
+                    rule: ReduceRule::IfTrue,
+                }),
+            )),
+            cont: Box::new(ProofStep::LinearArith {
+                goal: goal.clone(),
+                hyps: vec![
+                    ("h_val".to_string(), BigInt::from(1)),
+                    ("h_lt".to_string(), BigInt::from(1)),
+                ],
+            }),
+        };
+
+        let else_branch = ProofStep::Cut {
+            name: "h_val".to_string(),
+            prop: VclProp::Eq(abs_call(), x()),
+            proof: Box::new(ProofStep::Trans(
+                Box::new(ProofStep::Rewrite {
+                    eq_proof: Box::new(ProofStep::Assume("h_ge".to_string())),
+                    dir: RewriteDir::LeftToRight,
+                    base_proof: Box::new(ProofStep::Assume("h_unfold".to_string())),
+                    result_prop: VclProp::Eq(abs_call(), if_false_term.clone()),
+                }),
+                Box::new(ProofStep::StepReduce {
+                    from: if_false_term,
+                    to: x(),
+                    rule: ReduceRule::IfFalse,
+                }),
+            )),
+            cont: Box::new(ProofStep::LinearArith {
+                goal: goal.clone(),
+                hyps: vec![
+                    ("h_val".to_string(), BigInt::from(1)),
+                    ("h_ge".to_string(), BigInt::from(1)),
+                ],
+            }),
+        };
+
+        let full_proof = ProofStep::ForallIntro {
+            var: x_var,
+            ty: VclType::Int,
+            body: Box::new(ProofStep::Cut {
+                name: "h_unfold".to_string(),
+                prop: VclProp::Eq(
+                    abs_call(),
+                    VclTerm::If {
+                        cond: Box::new(cond_lt()),
+                        then_branch: Box::new(neg_x()),
+                        else_branch: Box::new(x()),
+                        origin: None,
+                    },
+                ),
+                proof: Box::new(ProofStep::DefUnfold {
+                    callee: DefId(0),
+                    args: vec![x()],
+                    precond_proofs: vec![],
+                }),
+                cont: Box::new(ProofStep::CaseSplit {
+                    cond: cond_lt(),
+                    true_hyp: "h_lt".to_string(),
+                    then_proof: Box::new(then_branch),
+                    false_hyp: "h_ge".to_string(),
+                    else_proof: Box::new(else_branch),
+                }),
+            }),
+        };
+
+        let proof_mod = ProofModule {
+            module_name: "abs_nonneg".to_string(),
+            helper_defs: vec![],
+            lemmas: vec![],
+            theorems: vec![TheoremDecl {
+                theorem_id: "abs_ok::nonneg".to_string(),
+                target_def: DefId(0),
+                expected_target_digest: Some(env.get(DefId(0)).unwrap().digest.clone()),
+                params: vec![],
+                statement: VclProp::Forall {
+                    var: x_var,
+                    ty: VclType::Int,
+                    body: Box::new(goal),
+                },
+                proof: full_proof,
+            }],
+        };
+
+        let certs = check_proof(&env, &proof_mod, 1000).expect("abs_ok proof must verify");
+        assert_eq!(certs.len(), 1);
+        let cert = &certs[0];
+        assert_eq!(cert.vcl_version, "vcl-k1-v1");
+        assert_eq!(cert.theorem_id, "abs_ok::nonneg");
+        assert_eq!(cert.target_def, DefId(0));
+        assert_eq!(cert.target_name, "abs_ok");
+        assert_eq!(cert.target_version.as_deref(), Some("v1"));
+        assert_eq!(cert.target_digest, env.get(DefId(0)).unwrap().digest);
+        assert_eq!(cert.env_digest, env.env_digest());
+        assert_eq!(cert.scope, "UniversalProved");
+        assert!(cert.rules_used.iter().any(|r| r == "DefUnfold"));
+        assert!(cert.rules_used.iter().any(|r| r == "CaseSplit"));
+        assert!(cert.rules_used.iter().any(|r| r == "LinearArith"));
+    }
+
+    #[test]
+    fn k1_1_list_sum_concat_inductive_proof() {
+        let list_int_ty = VclType::List(Box::new(VclType::Int));
+        let sum_def = VclDef {
+            id: DefId(0),
+            name: "sum_list".to_string(),
+            version: None,
+            params: vec![(VarId(0), "xs".to_string(), list_int_ty.clone())],
+            ret_ty: VclType::Int,
+            requires: None,
+            body: VclTerm::Container {
+                op: VclContainerOp::ListSumInt {
+                    list: Box::new(VclTerm::var(VarId(0))),
+                },
+                origin: None,
+            },
+            origin: None,
+        };
+        let env = admit_env(&VclEnv {
+            defs: vec![sum_def],
+            ..Default::default()
+        })
+        .unwrap();
+
+        let list_sum = |t: VclTerm| VclTerm::Container {
+            op: VclContainerOp::ListSumInt { list: Box::new(t) },
+            origin: None,
+        };
+        let list_concat = |a: VclTerm, b: VclTerm| VclTerm::Container {
+            op: VclContainerOp::ListConcat {
+                lhs: Box::new(a),
+                rhs: Box::new(b),
+            },
+            origin: None,
+        };
+        let nil = || VclTerm::ListLit {
+            elem_ty: VclType::Int,
+            items: vec![],
+            origin: None,
+        };
+
+        let xs_var = VarId(10);
+        let ys_var = VarId(11);
+        let h_var = VarId(12);
+        let t_var = VarId(13);
+        let hole_var = VarId(99);
+
+        // Predicate P(xs): list_sum(xs ++ ys) == list_sum(xs) + list_sum(ys)
+        let pred = VclProp::Eq(
+            list_sum(list_concat(VclTerm::var(xs_var), VclTerm::var(ys_var))),
+            bin(
+                VclBinOp::Add,
+                list_sum(VclTerm::var(xs_var)),
+                list_sum(VclTerm::var(ys_var)),
+            ),
+        );
+
+        // Base case: list_sum([] ++ ys) == list_sum([]) + list_sum(ys)
+        let base_lhs_red = ProofStep::Cong {
+            template: list_sum(VclTerm::var(hole_var)),
+            holes: vec![(
+                hole_var,
+                ProofStep::StepReduce {
+                    from: list_concat(nil(), VclTerm::var(ys_var)),
+                    to: VclTerm::var(ys_var),
+                    rule: ReduceRule::ListConcatNil,
+                },
+            )],
+        };
+        let base_nil_sum = ProofStep::StepReduce {
+            from: list_sum(nil()),
+            to: VclTerm::int_lit(0),
+            rule: ReduceRule::ListSumNil,
+        };
+        let base_goal = VclProp::Eq(
+            list_sum(list_concat(nil(), VclTerm::var(ys_var))),
+            bin(
+                VclBinOp::Add,
+                list_sum(nil()),
+                list_sum(VclTerm::var(ys_var)),
+            ),
+        );
+        let base_proof = ProofStep::Cut {
+            name: "e1".to_string(),
+            prop: VclProp::Eq(
+                list_sum(list_concat(nil(), VclTerm::var(ys_var))),
+                list_sum(VclTerm::var(ys_var)),
+            ),
+            proof: Box::new(base_lhs_red),
+            cont: Box::new(ProofStep::Cut {
+                name: "e2".to_string(),
+                prop: VclProp::Eq(list_sum(nil()), VclTerm::int_lit(0)),
+                proof: Box::new(base_nil_sum),
+                cont: Box::new(ProofStep::LinearArith {
+                    goal: base_goal,
+                    hyps: vec![
+                        ("e1".to_string(), BigInt::from(1)),
+                        ("e2".to_string(), BigInt::from(-1)),
+                    ],
+                }),
+            }),
+        };
+
+        // Step case: cons(h, t)
+        let cons_ht = VclTerm::list_cons(VclTerm::var(h_var), VclTerm::var(t_var));
+        let cons_h_tys = VclTerm::list_cons(
+            VclTerm::var(h_var),
+            list_concat(VclTerm::var(t_var), VclTerm::var(ys_var)),
+        );
+        let step_lhs_eq = ProofStep::Trans(
+            Box::new(ProofStep::Cong {
+                template: list_sum(VclTerm::var(hole_var)),
+                holes: vec![(
+                    hole_var,
+                    ProofStep::StepReduce {
+                        from: list_concat(cons_ht.clone(), VclTerm::var(ys_var)),
+                        to: cons_h_tys.clone(),
+                        rule: ReduceRule::ListConcatCons,
+                    },
+                )],
+            }),
+            Box::new(ProofStep::StepReduce {
+                from: list_sum(cons_h_tys),
+                to: bin(
+                    VclBinOp::Add,
+                    VclTerm::var(h_var),
+                    list_sum(list_concat(VclTerm::var(t_var), VclTerm::var(ys_var))),
+                ),
+                rule: ReduceRule::ListSumCons,
+            }),
+        );
+        let step_rhs_eq = ProofStep::StepReduce {
+            from: list_sum(cons_ht.clone()),
+            to: bin(
+                VclBinOp::Add,
+                VclTerm::var(h_var),
+                list_sum(VclTerm::var(t_var)),
+            ),
+            rule: ReduceRule::ListSumCons,
+        };
+        let step_goal = VclProp::Eq(
+            list_sum(list_concat(cons_ht.clone(), VclTerm::var(ys_var))),
+            bin(
+                VclBinOp::Add,
+                list_sum(cons_ht.clone()),
+                list_sum(VclTerm::var(ys_var)),
+            ),
+        );
+        let step_proof = ProofStep::Cut {
+            name: "s_lhs".to_string(),
+            prop: VclProp::Eq(
+                list_sum(list_concat(cons_ht.clone(), VclTerm::var(ys_var))),
+                bin(
+                    VclBinOp::Add,
+                    VclTerm::var(h_var),
+                    list_sum(list_concat(VclTerm::var(t_var), VclTerm::var(ys_var))),
+                ),
+            ),
+            proof: Box::new(step_lhs_eq),
+            cont: Box::new(ProofStep::Cut {
+                name: "s_rhs".to_string(),
+                prop: VclProp::Eq(
+                    list_sum(cons_ht),
+                    bin(
+                        VclBinOp::Add,
+                        VclTerm::var(h_var),
+                        list_sum(VclTerm::var(t_var)),
+                    ),
+                ),
+                proof: Box::new(step_rhs_eq),
+                cont: Box::new(ProofStep::LinearArith {
+                    goal: step_goal,
+                    hyps: vec![
+                        ("s_lhs".to_string(), BigInt::from(1)),
+                        ("s_rhs".to_string(), BigInt::from(-1)),
+                        ("ih".to_string(), BigInt::from(1)),
+                    ],
+                }),
+            }),
+        };
+
+        let induct_proof = ProofStep::ForallIntro {
+            var: ys_var,
+            ty: list_int_ty.clone(),
+            body: Box::new(ProofStep::ListInduct {
+                var: xs_var,
+                elem_ty: VclType::Int,
+                predicate: pred.clone(),
+                base: Box::new(base_proof),
+                head_var: h_var,
+                tail_var: t_var,
+                ih_name: "ih".to_string(),
+                step: Box::new(step_proof),
+            }),
+        };
+
+        let proof_mod = ProofModule {
+            module_name: "list_sum_concat".to_string(),
+            helper_defs: vec![],
+            lemmas: vec![],
+            theorems: vec![TheoremDecl {
+                theorem_id: "sum_list::concat_additive".to_string(),
+                target_def: DefId(0),
+                expected_target_digest: None,
+                params: vec![],
+                statement: VclProp::Forall {
+                    var: ys_var,
+                    ty: list_int_ty.clone(),
+                    body: Box::new(VclProp::Forall {
+                        var: xs_var,
+                        ty: list_int_ty,
+                        body: Box::new(pred),
+                    }),
+                },
+                proof: induct_proof,
+            }],
+        };
+
+        let certs = check_proof(&env, &proof_mod, 1000).expect("list_sum_concat proof verifies");
+        assert_eq!(certs.len(), 1);
+        assert_eq!(certs[0].scope, "UniversalProved");
+        assert!(certs[0].rules_used.iter().any(|r| r == "ListInduct"));
+        assert!(certs[0].rules_used.iter().any(|r| r == "LinearArith"));
+    }
+
+    #[test]
+    fn k1_1_map_induct_linearity_and_kronecker_proof() {
+        let map_ty = VclType::Map(Box::new(VclType::U64), Box::new(VclType::Int));
+        let empty_map = || VclTerm::MapLit {
+            key_ty: VclType::U64,
+            val_ty: VclType::Int,
+            entries: vec![],
+            origin: None,
+        };
+        let nil_int = || VclTerm::ListLit {
+            elem_ty: VclType::Int,
+            items: vec![],
+            origin: None,
+        };
+        let map_contains = |m: VclTerm, k: VclTerm| VclTerm::Container {
+            op: VclContainerOp::MapContains {
+                map: Box::new(m),
+                key: Box::new(k),
+            },
+            origin: None,
+        };
+        let map_set = |m: VclTerm, k: VclTerm, v: VclTerm| VclTerm::Container {
+            op: VclContainerOp::MapSet {
+                map: Box::new(m),
+                key: Box::new(k),
+                val: Box::new(v),
+            },
+            origin: None,
+        };
+        let map_values = |m: VclTerm| VclTerm::Container {
+            op: VclContainerOp::MapValues { map: Box::new(m) },
+            origin: None,
+        };
+        let list_sum = |l: VclTerm| VclTerm::Container {
+            op: VclContainerOp::ListSumInt { list: Box::new(l) },
+            origin: None,
+        };
+        let map_sum = |m: VclTerm| list_sum(map_values(m));
+        let map_mv = |m: VclTerm, def: DefId, env_args: Vec<VclTerm>| VclTerm::MapMapValues {
+            map: Box::new(m),
+            map_def: def,
+            env_args,
+            origin: None,
+        };
+
+        // Program definitions:
+        // DefId(0): in_fn(a: Int, k: u64, v: Int) -> Int := a
+        // DefId(1): out_fn(a: Int, k: u64, v: Int) -> Int := 2 * a
+        // DefId(2): delta(a: Int, k: u64, v: Int) -> Int := v + in_fn(a, k, v) - out_fn(a, k, v)
+        let in_fn = VclDef {
+            id: DefId(0),
+            name: "in_fn".to_string(),
+            version: None,
+            params: vec![
+                (VarId(0), "a".to_string(), VclType::Int),
+                (VarId(1), "k".to_string(), VclType::U64),
+                (VarId(2), "v".to_string(), VclType::Int),
+            ],
+            ret_ty: VclType::Int,
+            requires: None,
+            body: VclTerm::var(VarId(0)),
+            origin: None,
+        };
+        let out_fn = VclDef {
+            id: DefId(1),
+            name: "out_fn".to_string(),
+            version: None,
+            params: vec![
+                (VarId(0), "a".to_string(), VclType::Int),
+                (VarId(1), "k".to_string(), VclType::U64),
+                (VarId(2), "v".to_string(), VclType::Int),
+            ],
+            ret_ty: VclType::Int,
+            requires: None,
+            body: bin(VclBinOp::Mul, VclTerm::int_lit(2), VclTerm::var(VarId(0))),
+            origin: None,
+        };
+        let delta_fn = VclDef {
+            id: DefId(2),
+            name: "delta_fn".to_string(),
+            version: None,
+            params: vec![
+                (VarId(0), "a".to_string(), VclType::Int),
+                (VarId(1), "k".to_string(), VclType::U64),
+                (VarId(2), "v".to_string(), VclType::Int),
+            ],
+            ret_ty: VclType::Int,
+            requires: None,
+            body: bin(
+                VclBinOp::Sub,
+                bin(
+                    VclBinOp::Add,
+                    VclTerm::var(VarId(2)),
+                    VclTerm::Call {
+                        callee: DefId(0),
+                        args: vec![
+                            VclTerm::var(VarId(0)),
+                            VclTerm::var(VarId(1)),
+                            VclTerm::var(VarId(2)),
+                        ],
+                        origin: None,
+                    },
+                ),
+                VclTerm::Call {
+                    callee: DefId(1),
+                    args: vec![
+                        VclTerm::var(VarId(0)),
+                        VclTerm::var(VarId(1)),
+                        VclTerm::var(VarId(2)),
+                    ],
+                    origin: None,
+                },
+            ),
+            origin: None,
+        };
+        let env = admit_env(&VclEnv {
+            defs: vec![in_fn, out_fn, delta_fn],
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Proof-only helper def (conservative definitional extension!):
+        // DefId(100): indicator(target: u64, amt: Int, k: u64, _v: Int) -> Int := if k == target then amt else 0
+        let indicator_def = VclDef {
+            id: DefId(100),
+            name: "indicator".to_string(),
+            version: None,
+            params: vec![
+                (VarId(0), "target".to_string(), VclType::U64),
+                (VarId(1), "amt".to_string(), VclType::Int),
+                (VarId(2), "k".to_string(), VclType::U64),
+                (VarId(3), "v".to_string(), VclType::Int),
+            ],
+            ret_ty: VclType::Int,
+            requires: None,
+            body: VclTerm::If {
+                cond: Box::new(bin(
+                    VclBinOp::Eq,
+                    VclTerm::var(VarId(2)),
+                    VclTerm::var(VarId(0)),
+                )),
+                then_branch: Box::new(VclTerm::var(VarId(1))),
+                else_branch: Box::new(VclTerm::int_lit(0)),
+                origin: None,
+            },
+            origin: None,
+        };
+
+        let hole_m = VarId(900);
+        let hole_l = VarId(901);
+
+        // Helper builder: proves `list_sum(map_values(Map{})) == 0`
+        let prove_empty_map_sum_zero = || -> ProofStep {
+            ProofStep::Trans(
+                Box::new(ProofStep::Cong {
+                    template: list_sum(VclTerm::var(hole_l)),
+                    holes: vec![(
+                        hole_l,
+                        ProofStep::StepReduce {
+                            from: map_values(empty_map()),
+                            to: nil_int(),
+                            rule: ReduceRule::MapValuesEmpty,
+                        },
+                    )],
+                }),
+                Box::new(ProofStep::StepReduce {
+                    from: list_sum(nil_int()),
+                    to: VclTerm::int_lit(0),
+                    rule: ReduceRule::ListSumNil,
+                }),
+            )
+        };
+
+        // Helper builder: proves `list_sum(map_values(map_map_values(Map{}, def, env_args))) == 0`
+        let prove_empty_mv_sum_zero = |def: DefId, env_args: Vec<VclTerm>| -> ProofStep {
+            ProofStep::Trans(
+                Box::new(ProofStep::Cong {
+                    template: map_sum(VclTerm::var(hole_m)),
+                    holes: vec![(
+                        hole_m,
+                        ProofStep::StepReduce {
+                            from: map_mv(empty_map(), def, env_args),
+                            to: empty_map(),
+                            rule: ReduceRule::MapMapValuesEmpty,
+                        },
+                    )],
+                }),
+                Box::new(prove_empty_map_sum_zero()),
+            )
+        };
+
+        // Helper builder: given `fresh_name: map_contains(rest, k) == false` in Γ,
+        // proves `map_sum(map_mv(map_set(rest, k, v), def, env_args)) == def(env_args..., k, v) + map_sum(map_mv(rest, def, env_args))`
+        // using Rules M2, M3, M1!
+        let prove_mv_insert_sum = |rest: VclTerm,
+                                   k: VclTerm,
+                                   v: VclTerm,
+                                   def: DefId,
+                                   env_args: Vec<VclTerm>,
+                                   fresh_name: &str,
+                                   fresh_mv_name: &str|
+         -> ProofStep {
+            let mv_rest = map_mv(rest.clone(), def, env_args.clone());
+            let mut call_args = env_args.clone();
+            call_args.push(k.clone());
+            call_args.push(v.clone());
+            let f_kv = VclTerm::Call {
+                callee: def,
+                args: call_args,
+                origin: None,
+            };
+            let inserted_mv = map_set(mv_rest.clone(), k.clone(), f_kv.clone());
+            let m2_step = ProofStep::Cong {
+                template: map_sum(VclTerm::var(hole_m)),
+                holes: vec![(
+                    hole_m,
+                    ProofStep::StepReduce {
+                        from: map_mv(map_set(rest.clone(), k.clone(), v), def, env_args),
+                        to: inserted_mv.clone(),
+                        rule: ReduceRule::MapMapValuesInsert,
+                    },
+                )],
+            };
+            let fresh_mv_prop = VclProp::Eq(
+                map_contains(mv_rest.clone(), k.clone()),
+                VclTerm::bool_lit(false),
+            );
+            let fresh_mv_proof = ProofStep::Trans(
+                Box::new(ProofStep::StepReduce {
+                    from: map_contains(mv_rest.clone(), k.clone()),
+                    to: map_contains(rest, k),
+                    rule: ReduceRule::MapContainsMapValues,
+                }),
+                Box::new(ProofStep::Assume(fresh_name.to_string())),
+            );
+            let m1_step = ProofStep::StepReduce {
+                from: map_sum(inserted_mv),
+                to: bin(VclBinOp::Add, f_kv, map_sum(mv_rest)),
+                rule: ReduceRule::MapSumInsertFresh {
+                    fresh_hyp: fresh_mv_name.to_string(),
+                },
+            };
+            ProofStep::Cut {
+                name: fresh_mv_name.to_string(),
+                prop: fresh_mv_prop,
+                proof: Box::new(fresh_mv_proof),
+                cont: Box::new(ProofStep::Trans(Box::new(m2_step), Box::new(m1_step))),
+            }
+        };
+
+        // ---------------------------------------------------------------------
+        // Theorem 1: Map-sum linearity
+        // ---------------------------------------------------------------------
+        let a_var = VarId(10);
+        let m_var = VarId(11);
+        let rest_var = VarId(12);
+        let k_var = VarId(13);
+        let v_var = VarId(14);
+
+        let lin_pred = |m: VclTerm| {
+            let a = VclTerm::var(a_var);
+            VclProp::Eq(
+                map_sum(map_mv(m.clone(), DefId(2), vec![a.clone()])),
+                bin(
+                    VclBinOp::Sub,
+                    bin(
+                        VclBinOp::Add,
+                        map_sum(m.clone()),
+                        map_sum(map_mv(m.clone(), DefId(0), vec![a.clone()])),
+                    ),
+                    map_sum(map_mv(m, DefId(1), vec![a])),
+                ),
+            )
+        };
+
+        let lin_base = ProofStep::Cut {
+            name: "b_delta".to_string(),
+            prop: VclProp::Eq(
+                map_sum(map_mv(empty_map(), DefId(2), vec![VclTerm::var(a_var)])),
+                VclTerm::int_lit(0),
+            ),
+            proof: Box::new(prove_empty_mv_sum_zero(DefId(2), vec![VclTerm::var(a_var)])),
+            cont: Box::new(ProofStep::Cut {
+                name: "b_base".to_string(),
+                prop: VclProp::Eq(map_sum(empty_map()), VclTerm::int_lit(0)),
+                proof: Box::new(prove_empty_map_sum_zero()),
+                cont: Box::new(ProofStep::Cut {
+                    name: "b_in".to_string(),
+                    prop: VclProp::Eq(
+                        map_sum(map_mv(empty_map(), DefId(0), vec![VclTerm::var(a_var)])),
+                        VclTerm::int_lit(0),
+                    ),
+                    proof: Box::new(prove_empty_mv_sum_zero(DefId(0), vec![VclTerm::var(a_var)])),
+                    cont: Box::new(ProofStep::Cut {
+                        name: "b_out".to_string(),
+                        prop: VclProp::Eq(
+                            map_sum(map_mv(empty_map(), DefId(1), vec![VclTerm::var(a_var)])),
+                            VclTerm::int_lit(0),
+                        ),
+                        proof: Box::new(prove_empty_mv_sum_zero(
+                            DefId(1),
+                            vec![VclTerm::var(a_var)],
+                        )),
+                        cont: Box::new(ProofStep::LinearArith {
+                            goal: lin_pred(empty_map()),
+                            hyps: vec![
+                                ("b_delta".to_string(), BigInt::from(1)),
+                                ("b_base".to_string(), BigInt::from(-1)),
+                                ("b_in".to_string(), BigInt::from(-1)),
+                                ("b_out".to_string(), BigInt::from(1)),
+                            ],
+                        }),
+                    }),
+                }),
+            }),
+        };
+
+        let rest_t = VclTerm::var(rest_var);
+        let k_t = VclTerm::var(k_var);
+        let v_t = VclTerm::var(v_var);
+        let a_t = VclTerm::var(a_var);
+        let inserted_t = map_set(rest_t.clone(), k_t.clone(), v_t.clone());
+        let call_args = vec![a_t.clone(), k_t.clone(), v_t.clone()];
+
+        let lin_step = ProofStep::Cut {
+            name: "s_delta".to_string(),
+            prop: VclProp::Eq(
+                map_sum(map_mv(inserted_t.clone(), DefId(2), vec![a_t.clone()])),
+                bin(
+                    VclBinOp::Add,
+                    VclTerm::Call {
+                        callee: DefId(2),
+                        args: call_args.clone(),
+                        origin: None,
+                    },
+                    map_sum(map_mv(rest_t.clone(), DefId(2), vec![a_t.clone()])),
+                ),
+            ),
+            proof: Box::new(prove_mv_insert_sum(
+                rest_t.clone(),
+                k_t.clone(),
+                v_t.clone(),
+                DefId(2),
+                vec![a_t.clone()],
+                "fresh",
+                "fresh_delta",
+            )),
+            cont: Box::new(ProofStep::Cut {
+                name: "s_delta_def".to_string(),
+                prop: VclProp::Eq(
+                    VclTerm::Call {
+                        callee: DefId(2),
+                        args: call_args.clone(),
+                        origin: None,
+                    },
+                    bin(
+                        VclBinOp::Sub,
+                        bin(
+                            VclBinOp::Add,
+                            v_t.clone(),
+                            VclTerm::Call {
+                                callee: DefId(0),
+                                args: call_args.clone(),
+                                origin: None,
+                            },
+                        ),
+                        VclTerm::Call {
+                            callee: DefId(1),
+                            args: call_args.clone(),
+                            origin: None,
+                        },
+                    ),
+                ),
+                proof: Box::new(ProofStep::DefUnfold {
+                    callee: DefId(2),
+                    args: call_args.clone(),
+                    precond_proofs: vec![],
+                }),
+                cont: Box::new(ProofStep::Cut {
+                    name: "s_base".to_string(),
+                    prop: VclProp::Eq(
+                        map_sum(inserted_t.clone()),
+                        bin(VclBinOp::Add, v_t.clone(), map_sum(rest_t.clone())),
+                    ),
+                    proof: Box::new(ProofStep::StepReduce {
+                        from: map_sum(inserted_t.clone()),
+                        to: bin(VclBinOp::Add, v_t.clone(), map_sum(rest_t.clone())),
+                        rule: ReduceRule::MapSumInsertFresh {
+                            fresh_hyp: "fresh".to_string(),
+                        },
+                    }),
+                    cont: Box::new(ProofStep::Cut {
+                        name: "s_in".to_string(),
+                        prop: VclProp::Eq(
+                            map_sum(map_mv(inserted_t.clone(), DefId(0), vec![a_t.clone()])),
+                            bin(
+                                VclBinOp::Add,
+                                VclTerm::Call {
+                                    callee: DefId(0),
+                                    args: call_args.clone(),
+                                    origin: None,
+                                },
+                                map_sum(map_mv(rest_t.clone(), DefId(0), vec![a_t.clone()])),
+                            ),
+                        ),
+                        proof: Box::new(prove_mv_insert_sum(
+                            rest_t.clone(),
+                            k_t.clone(),
+                            v_t.clone(),
+                            DefId(0),
+                            vec![a_t.clone()],
+                            "fresh",
+                            "fresh_in",
+                        )),
+                        cont: Box::new(ProofStep::Cut {
+                            name: "s_out".to_string(),
+                            prop: VclProp::Eq(
+                                map_sum(map_mv(inserted_t.clone(), DefId(1), vec![a_t.clone()])),
+                                bin(
+                                    VclBinOp::Add,
+                                    VclTerm::Call {
+                                        callee: DefId(1),
+                                        args: call_args,
+                                        origin: None,
+                                    },
+                                    map_sum(map_mv(rest_t.clone(), DefId(1), vec![a_t.clone()])),
+                                ),
+                            ),
+                            proof: Box::new(prove_mv_insert_sum(
+                                rest_t,
+                                k_t,
+                                v_t,
+                                DefId(1),
+                                vec![a_t],
+                                "fresh",
+                                "fresh_out",
+                            )),
+                            cont: Box::new(ProofStep::LinearArith {
+                                goal: lin_pred(inserted_t),
+                                hyps: vec![
+                                    ("s_delta".to_string(), BigInt::from(1)),
+                                    ("s_delta_def".to_string(), BigInt::from(1)),
+                                    ("s_base".to_string(), BigInt::from(-1)),
+                                    ("s_in".to_string(), BigInt::from(-1)),
+                                    ("s_out".to_string(), BigInt::from(1)),
+                                    ("ih".to_string(), BigInt::from(1)),
+                                ],
+                            }),
+                        }),
+                    }),
+                }),
+            }),
+        };
+
+        let lin_theorem = TheoremDecl {
+            theorem_id: "delta_fn::map_sum_linearity".to_string(),
+            target_def: DefId(2),
+            expected_target_digest: None,
+            params: vec![(a_var, "a".to_string(), VclType::Int)],
+            statement: VclProp::Forall {
+                var: m_var,
+                ty: map_ty.clone(),
+                body: Box::new(lin_pred(VclTerm::var(m_var))),
+            },
+            proof: ProofStep::MapInduct {
+                var: m_var,
+                key_ty: VclType::U64,
+                val_ty: VclType::Int,
+                predicate: lin_pred(VclTerm::var(m_var)),
+                base: Box::new(lin_base),
+                rest_var,
+                key_var: k_var,
+                val_var: v_var,
+                fresh_name: "fresh".to_string(),
+                ih_name: "ih".to_string(),
+                step: Box::new(lin_step),
+            },
+        };
+
+        // ---------------------------------------------------------------------
+        // Lemma + Theorem 2: Kronecker-delta sum
+        // Lemma `kronecker_absent(target, amt)`:
+        //   ∀m. map_contains(m, target) == false ==> map_sum(map_mv(m, indicator, [target, amt])) == 0
+        // Theorem `kronecker_present(target, amt)`:
+        //   ∀m. map_contains(m, target) == true ==> map_sum(map_mv(m, indicator, [target, amt])) == amt
+        // ---------------------------------------------------------------------
+        let target_var = VarId(20);
+        let amt_var = VarId(21);
+        let km_var = VarId(22);
+        let krest_var = VarId(23);
+        let kk_var = VarId(24);
+        let kv_var = VarId(25);
+
+        let ind_env = || vec![VclTerm::var(target_var), VclTerm::var(amt_var)];
+        let ind_sum = |m: VclTerm| map_sum(map_mv(m, DefId(100), ind_env()));
+        let ind_call = |k: VclTerm, v: VclTerm| VclTerm::Call {
+            callee: DefId(100),
+            args: vec![VclTerm::var(target_var), VclTerm::var(amt_var), k, v],
+            origin: None,
+        };
+        let absent_pred = |m: VclTerm| {
+            VclProp::Implies(
+                Box::new(VclProp::Eq(
+                    map_contains(m.clone(), VclTerm::var(target_var)),
+                    VclTerm::bool_lit(false),
+                )),
+                Box::new(VclProp::Eq(ind_sum(m), VclTerm::int_lit(0))),
+            )
+        };
+        let present_pred = |m: VclTerm| {
+            VclProp::Implies(
+                Box::new(VclProp::Eq(
+                    map_contains(m.clone(), VclTerm::var(target_var)),
+                    VclTerm::bool_lit(true),
+                )),
+                Box::new(VclProp::Eq(ind_sum(m), VclTerm::var(amt_var))),
+            )
+        };
+
+        let krest_t = VclTerm::var(krest_var);
+        let kk_t = VclTerm::var(kk_var);
+        let kv_t = VclTerm::var(kv_var);
+        let target_t = VclTerm::var(target_var);
+        let amt_t = VclTerm::var(amt_var);
+        let kins_t = map_set(krest_t.clone(), kk_t.clone(), kv_t.clone());
+        let eq_k_target = bin(VclBinOp::Eq, kk_t.clone(), target_t.clone());
+
+        // `kronecker_absent` base & step
+        let absent_base = ProofStep::ImplIntro {
+            hyp_name: "h_abs".to_string(),
+            antecedent: VclProp::Eq(
+                map_contains(empty_map(), target_t.clone()),
+                VclTerm::bool_lit(false),
+            ),
+            body: Box::new(prove_empty_mv_sum_zero(DefId(100), ind_env())),
+        };
+
+        let contains_ins_if = VclTerm::If {
+            cond: Box::new(eq_k_target.clone()),
+            then_branch: Box::new(VclTerm::bool_lit(true)),
+            else_branch: Box::new(map_contains(krest_t.clone(), target_t.clone())),
+            origin: None,
+        };
+        let contains_ins_if_true = VclTerm::If {
+            cond: Box::new(VclTerm::bool_lit(true)),
+            then_branch: Box::new(VclTerm::bool_lit(true)),
+            else_branch: Box::new(map_contains(krest_t.clone(), target_t.clone())),
+            origin: None,
+        };
+        let contains_ins_if_false = VclTerm::If {
+            cond: Box::new(VclTerm::bool_lit(false)),
+            then_branch: Box::new(VclTerm::bool_lit(true)),
+            else_branch: Box::new(map_contains(krest_t.clone(), target_t.clone())),
+            origin: None,
+        };
+        let ind_if_true = VclTerm::If {
+            cond: Box::new(VclTerm::bool_lit(true)),
+            then_branch: Box::new(amt_t.clone()),
+            else_branch: Box::new(VclTerm::int_lit(0)),
+            origin: None,
+        };
+        let ind_if_false = VclTerm::If {
+            cond: Box::new(VclTerm::bool_lit(false)),
+            then_branch: Box::new(amt_t.clone()),
+            else_branch: Box::new(VclTerm::int_lit(0)),
+            origin: None,
+        };
+
+        // In absent step: case_split (k == target)
+        // - true: map_contains(insert, target) == true contradicts h_abs (== false)!
+        // - false: map_contains(rest, target) == false -> IH gives ind_sum(rest) == 0,
+        //          indicator(target, amt, k, v) == 0, M2+M3+M1 + LinearArith gives 0!
+        let absent_step_true = ProofStep::Contradiction {
+            hyp_a: Box::new(ProofStep::Trans(
+                Box::new(ProofStep::Rewrite {
+                    eq_proof: Box::new(ProofStep::Assume("h_eq".to_string())),
+                    dir: RewriteDir::LeftToRight,
+                    base_proof: Box::new(ProofStep::StepReduce {
+                        from: map_contains(kins_t.clone(), target_t.clone()),
+                        to: contains_ins_if.clone(),
+                        rule: ReduceRule::MapContainsInsert,
+                    }),
+                    result_prop: VclProp::Eq(
+                        map_contains(kins_t.clone(), target_t.clone()),
+                        contains_ins_if_true.clone(),
+                    ),
+                }),
+                Box::new(ProofStep::StepReduce {
+                    from: contains_ins_if_true.clone(),
+                    to: VclTerm::bool_lit(true),
+                    rule: ReduceRule::IfTrue,
+                }),
+            )),
+            hyp_b: Box::new(ProofStep::Assume("h_abs".to_string())),
+            target: VclProp::Eq(ind_sum(kins_t.clone()), VclTerm::int_lit(0)),
+        };
+
+        let absent_step_false = ProofStep::Cut {
+            name: "h_rest_abs".to_string(),
+            prop: VclProp::Eq(
+                map_contains(krest_t.clone(), target_t.clone()),
+                VclTerm::bool_lit(false),
+            ),
+            proof: Box::new(ProofStep::Trans(
+                Box::new(ProofStep::Sym(Box::new(ProofStep::Trans(
+                    Box::new(ProofStep::Rewrite {
+                        eq_proof: Box::new(ProofStep::Assume("h_ne".to_string())),
+                        dir: RewriteDir::LeftToRight,
+                        base_proof: Box::new(ProofStep::StepReduce {
+                            from: map_contains(kins_t.clone(), target_t.clone()),
+                            to: contains_ins_if.clone(),
+                            rule: ReduceRule::MapContainsInsert,
+                        }),
+                        result_prop: VclProp::Eq(
+                            map_contains(kins_t.clone(), target_t.clone()),
+                            contains_ins_if_false.clone(),
+                        ),
+                    }),
+                    Box::new(ProofStep::StepReduce {
+                        from: contains_ins_if_false.clone(),
+                        to: map_contains(krest_t.clone(), target_t.clone()),
+                        rule: ReduceRule::IfFalse,
+                    }),
+                )))),
+                Box::new(ProofStep::Assume("h_abs".to_string())),
+            )),
+            cont: Box::new(ProofStep::Cut {
+                name: "h_rest_sum".to_string(),
+                prop: VclProp::Eq(ind_sum(krest_t.clone()), VclTerm::int_lit(0)),
+                proof: Box::new(ProofStep::ModusPonens {
+                    imp: Box::new(ProofStep::Assume("ih".to_string())),
+                    ant: Box::new(ProofStep::Assume("h_rest_abs".to_string())),
+                }),
+                cont: Box::new(ProofStep::Cut {
+                    name: "h_split".to_string(),
+                    prop: VclProp::Eq(
+                        ind_sum(kins_t.clone()),
+                        bin(
+                            VclBinOp::Add,
+                            ind_call(kk_t.clone(), kv_t.clone()),
+                            ind_sum(krest_t.clone()),
+                        ),
+                    ),
+                    proof: Box::new(prove_mv_insert_sum(
+                        krest_t.clone(),
+                        kk_t.clone(),
+                        kv_t.clone(),
+                        DefId(100),
+                        ind_env(),
+                        "fresh",
+                        "fresh_ind",
+                    )),
+                    cont: Box::new(ProofStep::Cut {
+                        name: "h_ind_zero".to_string(),
+                        prop: VclProp::Eq(
+                            ind_call(kk_t.clone(), kv_t.clone()),
+                            VclTerm::int_lit(0),
+                        ),
+                        proof: Box::new(ProofStep::Trans(
+                            Box::new(ProofStep::Rewrite {
+                                eq_proof: Box::new(ProofStep::Assume("h_ne".to_string())),
+                                dir: RewriteDir::LeftToRight,
+                                base_proof: Box::new(ProofStep::DefUnfold {
+                                    callee: DefId(100),
+                                    args: vec![
+                                        target_t.clone(),
+                                        amt_t.clone(),
+                                        kk_t.clone(),
+                                        kv_t.clone(),
+                                    ],
+                                    precond_proofs: vec![],
+                                }),
+                                result_prop: VclProp::Eq(
+                                    ind_call(kk_t.clone(), kv_t.clone()),
+                                    ind_if_false.clone(),
+                                ),
+                            }),
+                            Box::new(ProofStep::StepReduce {
+                                from: ind_if_false.clone(),
+                                to: VclTerm::int_lit(0),
+                                rule: ReduceRule::IfFalse,
+                            }),
+                        )),
+                        cont: Box::new(ProofStep::LinearArith {
+                            goal: VclProp::Eq(ind_sum(kins_t.clone()), VclTerm::int_lit(0)),
+                            hyps: vec![
+                                ("h_split".to_string(), BigInt::from(1)),
+                                ("h_ind_zero".to_string(), BigInt::from(1)),
+                                ("h_rest_sum".to_string(), BigInt::from(1)),
+                            ],
+                        }),
+                    }),
+                }),
+            }),
+        };
+
+        let absent_lemma = LemmaDecl {
+            name: "kronecker_absent".to_string(),
+            params: vec![
+                (target_var, "target".to_string(), VclType::U64),
+                (amt_var, "amt".to_string(), VclType::Int),
+            ],
+            statement: VclProp::Forall {
+                var: km_var,
+                ty: map_ty.clone(),
+                body: Box::new(absent_pred(VclTerm::var(km_var))),
+            },
+            proof: ProofStep::MapInduct {
+                var: km_var,
+                key_ty: VclType::U64,
+                val_ty: VclType::Int,
+                predicate: absent_pred(VclTerm::var(km_var)),
+                base: Box::new(absent_base),
+                rest_var: krest_var,
+                key_var: kk_var,
+                val_var: kv_var,
+                fresh_name: "fresh".to_string(),
+                ih_name: "ih".to_string(),
+                step: Box::new(ProofStep::ImplIntro {
+                    hyp_name: "h_abs".to_string(),
+                    antecedent: VclProp::Eq(
+                        map_contains(kins_t.clone(), target_t.clone()),
+                        VclTerm::bool_lit(false),
+                    ),
+                    body: Box::new(ProofStep::CaseSplit {
+                        cond: eq_k_target.clone(),
+                        true_hyp: "h_eq".to_string(),
+                        then_proof: Box::new(absent_step_true),
+                        false_hyp: "h_ne".to_string(),
+                        else_proof: Box::new(absent_step_false),
+                    }),
+                }),
+            },
+        };
+
+        // `kronecker_present` base: map_contains(Map{}, target) == true contradicts MapContainsEmpty (== false)!
+        let present_base = ProofStep::ImplIntro {
+            hyp_name: "h_has".to_string(),
+            antecedent: VclProp::Eq(
+                map_contains(empty_map(), target_t.clone()),
+                VclTerm::bool_lit(true),
+            ),
+            body: Box::new(ProofStep::Contradiction {
+                hyp_a: Box::new(ProofStep::Assume("h_has".to_string())),
+                hyp_b: Box::new(ProofStep::StepReduce {
+                    from: map_contains(empty_map(), target_t.clone()),
+                    to: VclTerm::bool_lit(false),
+                    rule: ReduceRule::MapContainsEmpty,
+                }),
+                target: VclProp::Eq(ind_sum(empty_map()), amt_t.clone()),
+            }),
+        };
+
+        // `kronecker_present` step, `k == target` true:
+        //   BoolEqElim(h_eq) gives k == target; Rewrite fresh gives map_contains(rest, target) == false;
+        //   UseLemma("kronecker_absent") + ForallElim(rest) + ModusPonens gives ind_sum(rest) == 0;
+        //   DefUnfold(indicator) + IfTrue gives indicator == amt;
+        //   M2+M3+M1 + LinearArith gives ind_sum(insert) == amt!
+        let present_step_true = ProofStep::Cut {
+            name: "h_rest_abs".to_string(),
+            prop: VclProp::Eq(
+                map_contains(krest_t.clone(), target_t.clone()),
+                VclTerm::bool_lit(false),
+            ),
+            proof: Box::new(ProofStep::Rewrite {
+                eq_proof: Box::new(ProofStep::BoolEqElim(Box::new(ProofStep::Assume(
+                    "h_eq".to_string(),
+                )))),
+                dir: RewriteDir::LeftToRight,
+                base_proof: Box::new(ProofStep::Assume("fresh".to_string())),
+                result_prop: VclProp::Eq(
+                    map_contains(krest_t.clone(), target_t.clone()),
+                    VclTerm::bool_lit(false),
+                ),
+            }),
+            cont: Box::new(ProofStep::Cut {
+                name: "h_rest_sum".to_string(),
+                prop: VclProp::Eq(ind_sum(krest_t.clone()), VclTerm::int_lit(0)),
+                proof: Box::new(ProofStep::ModusPonens {
+                    imp: Box::new(ProofStep::ForallElim {
+                        forall_proof: Box::new(ProofStep::UseLemma {
+                            name: "kronecker_absent".to_string(),
+                            args: vec![target_t.clone(), amt_t.clone()],
+                        }),
+                        witness: krest_t.clone(),
+                    }),
+                    ant: Box::new(ProofStep::Assume("h_rest_abs".to_string())),
+                }),
+                cont: Box::new(ProofStep::Cut {
+                    name: "h_split".to_string(),
+                    prop: VclProp::Eq(
+                        ind_sum(kins_t.clone()),
+                        bin(
+                            VclBinOp::Add,
+                            ind_call(kk_t.clone(), kv_t.clone()),
+                            ind_sum(krest_t.clone()),
+                        ),
+                    ),
+                    proof: Box::new(prove_mv_insert_sum(
+                        krest_t.clone(),
+                        kk_t.clone(),
+                        kv_t.clone(),
+                        DefId(100),
+                        ind_env(),
+                        "fresh",
+                        "fresh_ind",
+                    )),
+                    cont: Box::new(ProofStep::Cut {
+                        name: "h_ind_amt".to_string(),
+                        prop: VclProp::Eq(ind_call(kk_t.clone(), kv_t.clone()), amt_t.clone()),
+                        proof: Box::new(ProofStep::Trans(
+                            Box::new(ProofStep::Rewrite {
+                                eq_proof: Box::new(ProofStep::Assume("h_eq".to_string())),
+                                dir: RewriteDir::LeftToRight,
+                                base_proof: Box::new(ProofStep::DefUnfold {
+                                    callee: DefId(100),
+                                    args: vec![
+                                        target_t.clone(),
+                                        amt_t.clone(),
+                                        kk_t.clone(),
+                                        kv_t.clone(),
+                                    ],
+                                    precond_proofs: vec![],
+                                }),
+                                result_prop: VclProp::Eq(
+                                    ind_call(kk_t.clone(), kv_t.clone()),
+                                    ind_if_true,
+                                ),
+                            }),
+                            Box::new(ProofStep::StepReduce {
+                                from: VclTerm::If {
+                                    cond: Box::new(VclTerm::bool_lit(true)),
+                                    then_branch: Box::new(amt_t.clone()),
+                                    else_branch: Box::new(VclTerm::int_lit(0)),
+                                    origin: None,
+                                },
+                                to: amt_t.clone(),
+                                rule: ReduceRule::IfTrue,
+                            }),
+                        )),
+                        cont: Box::new(ProofStep::LinearArith {
+                            goal: VclProp::Eq(ind_sum(kins_t.clone()), amt_t.clone()),
+                            hyps: vec![
+                                ("h_split".to_string(), BigInt::from(1)),
+                                ("h_ind_amt".to_string(), BigInt::from(1)),
+                                ("h_rest_sum".to_string(), BigInt::from(1)),
+                            ],
+                        }),
+                    }),
+                }),
+            }),
+        };
+
+        // `kronecker_present` step, `k == target` false:
+        //   map_contains(rest, target) == true -> IH gives ind_sum(rest) == amt;
+        //   indicator == 0; M2+M3+M1 + LinearArith gives amt!
+        let present_step_false = ProofStep::Cut {
+            name: "h_rest_has".to_string(),
+            prop: VclProp::Eq(
+                map_contains(krest_t.clone(), target_t.clone()),
+                VclTerm::bool_lit(true),
+            ),
+            proof: Box::new(ProofStep::Trans(
+                Box::new(ProofStep::Sym(Box::new(ProofStep::Trans(
+                    Box::new(ProofStep::Rewrite {
+                        eq_proof: Box::new(ProofStep::Assume("h_ne".to_string())),
+                        dir: RewriteDir::LeftToRight,
+                        base_proof: Box::new(ProofStep::StepReduce {
+                            from: map_contains(kins_t.clone(), target_t.clone()),
+                            to: contains_ins_if,
+                            rule: ReduceRule::MapContainsInsert,
+                        }),
+                        result_prop: VclProp::Eq(
+                            map_contains(kins_t.clone(), target_t.clone()),
+                            contains_ins_if_false.clone(),
+                        ),
+                    }),
+                    Box::new(ProofStep::StepReduce {
+                        from: contains_ins_if_false,
+                        to: map_contains(krest_t.clone(), target_t.clone()),
+                        rule: ReduceRule::IfFalse,
+                    }),
+                )))),
+                Box::new(ProofStep::Assume("h_has".to_string())),
+            )),
+            cont: Box::new(ProofStep::Cut {
+                name: "h_rest_sum".to_string(),
+                prop: VclProp::Eq(ind_sum(krest_t.clone()), amt_t.clone()),
+                proof: Box::new(ProofStep::ModusPonens {
+                    imp: Box::new(ProofStep::Assume("ih".to_string())),
+                    ant: Box::new(ProofStep::Assume("h_rest_has".to_string())),
+                }),
+                cont: Box::new(ProofStep::Cut {
+                    name: "h_split".to_string(),
+                    prop: VclProp::Eq(
+                        ind_sum(kins_t.clone()),
+                        bin(
+                            VclBinOp::Add,
+                            ind_call(kk_t.clone(), kv_t.clone()),
+                            ind_sum(krest_t.clone()),
+                        ),
+                    ),
+                    proof: Box::new(prove_mv_insert_sum(
+                        krest_t,
+                        kk_t.clone(),
+                        kv_t.clone(),
+                        DefId(100),
+                        ind_env(),
+                        "fresh",
+                        "fresh_ind",
+                    )),
+                    cont: Box::new(ProofStep::Cut {
+                        name: "h_ind_zero".to_string(),
+                        prop: VclProp::Eq(
+                            ind_call(kk_t.clone(), kv_t.clone()),
+                            VclTerm::int_lit(0),
+                        ),
+                        proof: Box::new(ProofStep::Trans(
+                            Box::new(ProofStep::Rewrite {
+                                eq_proof: Box::new(ProofStep::Assume("h_ne".to_string())),
+                                dir: RewriteDir::LeftToRight,
+                                base_proof: Box::new(ProofStep::DefUnfold {
+                                    callee: DefId(100),
+                                    args: vec![target_t.clone(), amt_t.clone(), kk_t, kv_t],
+                                    precond_proofs: vec![],
+                                }),
+                                result_prop: VclProp::Eq(
+                                    ind_call(VclTerm::var(kk_var), VclTerm::var(kv_var)),
+                                    ind_if_false.clone(),
+                                ),
+                            }),
+                            Box::new(ProofStep::StepReduce {
+                                from: ind_if_false,
+                                to: VclTerm::int_lit(0),
+                                rule: ReduceRule::IfFalse,
+                            }),
+                        )),
+                        cont: Box::new(ProofStep::LinearArith {
+                            goal: VclProp::Eq(ind_sum(kins_t.clone()), amt_t.clone()),
+                            hyps: vec![
+                                ("h_split".to_string(), BigInt::from(1)),
+                                ("h_ind_zero".to_string(), BigInt::from(1)),
+                                ("h_rest_sum".to_string(), BigInt::from(1)),
+                            ],
+                        }),
+                    }),
+                }),
+            }),
+        };
+
+        let kronecker_theorem = TheoremDecl {
+            theorem_id: "delta_fn::map_kronecker_sum".to_string(),
+            target_def: DefId(2),
+            expected_target_digest: None,
+            params: vec![
+                (target_var, "target".to_string(), VclType::U64),
+                (amt_var, "amt".to_string(), VclType::Int),
+            ],
+            statement: VclProp::Forall {
+                var: km_var,
+                ty: map_ty,
+                body: Box::new(present_pred(VclTerm::var(km_var))),
+            },
+            proof: ProofStep::MapInduct {
+                var: km_var,
+                key_ty: VclType::U64,
+                val_ty: VclType::Int,
+                predicate: present_pred(VclTerm::var(km_var)),
+                base: Box::new(present_base),
+                rest_var: krest_var,
+                key_var: kk_var,
+                val_var: kv_var,
+                fresh_name: "fresh".to_string(),
+                ih_name: "ih".to_string(),
+                step: Box::new(ProofStep::ImplIntro {
+                    hyp_name: "h_has".to_string(),
+                    antecedent: VclProp::Eq(
+                        map_contains(kins_t, target_t),
+                        VclTerm::bool_lit(true),
+                    ),
+                    body: Box::new(ProofStep::CaseSplit {
+                        cond: eq_k_target,
+                        true_hyp: "h_eq".to_string(),
+                        then_proof: Box::new(present_step_true),
+                        false_hyp: "h_ne".to_string(),
+                        else_proof: Box::new(present_step_false),
+                    }),
+                }),
+            },
+        };
+
+        let proof_mod = ProofModule {
+            module_name: "map_algebra_suite".to_string(),
+            helper_defs: vec![indicator_def],
+            lemmas: vec![absent_lemma],
+            theorems: vec![lin_theorem, kronecker_theorem],
+        };
+
+        let certs =
+            check_proof(&env, &proof_mod, 1000).expect("map linearity + kronecker proofs verify");
+        assert_eq!(certs.len(), 2);
+        // Both certificates MUST bind to original program env_digest (unaffected by helper_defs)!
+        for c in &certs {
+            assert_eq!(c.scope, "UniversalProved");
+            assert_eq!(c.env_digest, env.env_digest());
+            assert_eq!(c.target_digest, env.get(DefId(2)).unwrap().digest);
+            assert!(c.rules_used.iter().any(|r| r == "MapInduct"));
+            assert!(
+                c.rules_used
+                    .iter()
+                    .any(|r| r == "StepReduce::MapSumInsertFresh")
+            );
+            assert!(
+                c.rules_used
+                    .iter()
+                    .any(|r| r == "StepReduce::MapMapValuesInsert")
+            );
+            assert!(
+                c.rules_used
+                    .iter()
+                    .any(|r| r == "StepReduce::MapContainsMapValues")
+            );
+        }
+        assert!(certs[1].rules_used.iter().any(|r| r == "UseLemma"));
+        assert!(certs[1].rules_used.iter().any(|r| r == "CaseSplit"));
+    }
+
+    #[test]
+    fn k1_1_forged_proof_rejections_t24() {
+        let map_ty = VclType::Map(Box::new(VclType::U64), Box::new(VclType::Int));
+        let list_int_ty = VclType::List(Box::new(VclType::Int));
+        let id_def = VclDef {
+            id: DefId(0),
+            name: "id".to_string(),
+            version: None,
+            params: vec![(VarId(0), "x".to_string(), VclType::Int)],
+            ret_ty: VclType::Int,
+            requires: None,
+            body: VclTerm::var(VarId(0)),
+            origin: None,
+        };
+        let env = admit_env(&VclEnv {
+            defs: vec![id_def],
+            ..Default::default()
+        })
+        .unwrap();
+
+        // 1. Forged ListInduct with wrong base case (`0 == 0` instead of `list_sum([]) == 1`)
+        let forged_list_induct = ProofModule {
+            module_name: "forged_list_base".to_string(),
+            helper_defs: vec![],
+            lemmas: vec![],
+            theorems: vec![TheoremDecl {
+                theorem_id: "bad_list_base".to_string(),
+                target_def: DefId(0),
+                expected_target_digest: None,
+                params: vec![],
+                statement: VclProp::Forall {
+                    var: VarId(10),
+                    ty: list_int_ty,
+                    body: Box::new(VclProp::Eq(
+                        VclTerm::Container {
+                            op: VclContainerOp::ListSumInt {
+                                list: Box::new(VclTerm::var(VarId(10))),
+                            },
+                            origin: None,
+                        },
+                        VclTerm::int_lit(1),
+                    )),
+                },
+                proof: ProofStep::ListInduct {
+                    var: VarId(10),
+                    elem_ty: VclType::Int,
+                    predicate: VclProp::Eq(
+                        VclTerm::Container {
+                            op: VclContainerOp::ListSumInt {
+                                list: Box::new(VclTerm::var(VarId(10))),
+                            },
+                            origin: None,
+                        },
+                        VclTerm::int_lit(1),
+                    ),
+                    base: Box::new(ProofStep::Refl(VclTerm::int_lit(0))),
+                    head_var: VarId(11),
+                    tail_var: VarId(12),
+                    ih_name: "ih".to_string(),
+                    step: Box::new(ProofStep::Assume("ih".to_string())),
+                },
+            }],
+        };
+        assert!(matches!(
+            check_proof(&env, &forged_list_induct, 500).unwrap_err(),
+            KernelError::ProofRejected { .. }
+        ));
+
+        // 2. Forged MapSumInsertFresh (M1) WITHOUT a valid `map_contains(rest, k) == false` hyp
+        let m_var = VarId(20);
+        let k_var = VarId(21);
+        let v_var = VarId(22);
+        let map_sum = |m: VclTerm| VclTerm::Container {
+            op: VclContainerOp::ListSumInt {
+                list: Box::new(VclTerm::Container {
+                    op: VclContainerOp::MapValues { map: Box::new(m) },
+                    origin: None,
+                }),
+            },
+            origin: None,
+        };
+        let map_set_t = VclTerm::Container {
+            op: VclContainerOp::MapSet {
+                map: Box::new(VclTerm::var(m_var)),
+                key: Box::new(VclTerm::var(k_var)),
+                val: Box::new(VclTerm::var(v_var)),
+            },
+            origin: None,
+        };
+        let m1_goal = VclProp::Eq(
+            map_sum(map_set_t.clone()),
+            bin(
+                VclBinOp::Add,
+                VclTerm::var(v_var),
+                map_sum(VclTerm::var(m_var)),
+            ),
+        );
+        // 2a. Missing fresh hyp entirely
+        let forged_m1_missing = ProofModule {
+            module_name: "forged_m1_missing".to_string(),
+            helper_defs: vec![],
+            lemmas: vec![],
+            theorems: vec![TheoremDecl {
+                theorem_id: "bad_m1_missing".to_string(),
+                target_def: DefId(0),
+                expected_target_digest: None,
+                params: vec![
+                    (m_var, "m".to_string(), map_ty.clone()),
+                    (k_var, "k".to_string(), VclType::U64),
+                    (v_var, "v".to_string(), VclType::Int),
+                ],
+                statement: m1_goal.clone(),
+                proof: ProofStep::StepReduce {
+                    from: map_sum(map_set_t.clone()),
+                    to: bin(
+                        VclBinOp::Add,
+                        VclTerm::var(v_var),
+                        map_sum(VclTerm::var(m_var)),
+                    ),
+                    rule: ReduceRule::MapSumInsertFresh {
+                        fresh_hyp: "nonexistent".to_string(),
+                    },
+                },
+            }],
+        };
+        assert!(matches!(
+            check_proof(&env, &forged_m1_missing, 500).unwrap_err(),
+            KernelError::ProofRejected { .. }
+        ));
+
+        // 2b. Passing a bogus hypothesis `map_contains(m, k) == true` as `fresh_hyp`
+        let forged_m1_wrong_hyp = ProofModule {
+            module_name: "forged_m1_wrong".to_string(),
+            helper_defs: vec![],
+            lemmas: vec![],
+            theorems: vec![TheoremDecl {
+                theorem_id: "bad_m1_wrong".to_string(),
+                target_def: DefId(0),
+                expected_target_digest: None,
+                params: vec![
+                    (m_var, "m".to_string(), map_ty),
+                    (k_var, "k".to_string(), VclType::U64),
+                    (v_var, "v".to_string(), VclType::Int),
+                ],
+                statement: VclProp::Implies(
+                    Box::new(VclProp::Eq(
+                        VclTerm::Container {
+                            op: VclContainerOp::MapContains {
+                                map: Box::new(VclTerm::var(m_var)),
+                                key: Box::new(VclTerm::var(k_var)),
+                            },
+                            origin: None,
+                        },
+                        VclTerm::bool_lit(true),
+                    )),
+                    Box::new(m1_goal),
+                ),
+                proof: ProofStep::ImplIntro {
+                    hyp_name: "not_fresh".to_string(),
+                    antecedent: VclProp::Eq(
+                        VclTerm::Container {
+                            op: VclContainerOp::MapContains {
+                                map: Box::new(VclTerm::var(m_var)),
+                                key: Box::new(VclTerm::var(k_var)),
+                            },
+                            origin: None,
+                        },
+                        VclTerm::bool_lit(true),
+                    ),
+                    body: Box::new(ProofStep::StepReduce {
+                        from: map_sum(map_set_t),
+                        to: bin(
+                            VclBinOp::Add,
+                            VclTerm::var(v_var),
+                            map_sum(VclTerm::var(m_var)),
+                        ),
+                        rule: ReduceRule::MapSumInsertFresh {
+                            fresh_hyp: "not_fresh".to_string(),
+                        },
+                    }),
+                },
+            }],
+        };
+        assert!(matches!(
+            check_proof(&env, &forged_m1_wrong_hyp, 500).unwrap_err(),
+            KernelError::ProofRejected { .. }
+        ));
+
+        // 3. Forged LinearArith:
+        // 3a. Negative weight on an inequality hyp (tries to prove x <= 0 from x >= 0 via w = -1)
+        let x_v = VarId(30);
+        let forged_lia_neg_weight = ProofModule {
+            module_name: "forged_lia_neg".to_string(),
+            helper_defs: vec![],
+            lemmas: vec![],
+            theorems: vec![TheoremDecl {
+                theorem_id: "bad_lia_neg".to_string(),
+                target_def: DefId(0),
+                expected_target_digest: None,
+                params: vec![(x_v, "x".to_string(), VclType::Int)],
+                statement: VclProp::Implies(
+                    Box::new(VclProp::BoolTrue(bin(
+                        VclBinOp::Ge,
+                        VclTerm::var(x_v),
+                        VclTerm::int_lit(0),
+                    ))),
+                    Box::new(VclProp::BoolTrue(bin(
+                        VclBinOp::Le,
+                        VclTerm::var(x_v),
+                        VclTerm::int_lit(0),
+                    ))),
+                ),
+                proof: ProofStep::ImplIntro {
+                    hyp_name: "h_ge".to_string(),
+                    antecedent: VclProp::BoolTrue(bin(
+                        VclBinOp::Ge,
+                        VclTerm::var(x_v),
+                        VclTerm::int_lit(0),
+                    )),
+                    body: Box::new(ProofStep::LinearArith {
+                        goal: VclProp::BoolTrue(bin(
+                            VclBinOp::Le,
+                            VclTerm::var(x_v),
+                            VclTerm::int_lit(0),
+                        )),
+                        hyps: vec![("h_ge".to_string(), BigInt::from(-1))],
+                    }),
+                },
+            }],
+        };
+        assert!(matches!(
+            check_proof(&env, &forged_lia_neg_weight, 500).unwrap_err(),
+            KernelError::ProofRejected { .. }
+        ));
+
+        // 3b. Non-zero residual (tries to prove x == x + 1)
+        let forged_lia_residual = ProofModule {
+            module_name: "forged_lia_res".to_string(),
+            helper_defs: vec![],
+            lemmas: vec![],
+            theorems: vec![TheoremDecl {
+                theorem_id: "bad_lia_res".to_string(),
+                target_def: DefId(0),
+                expected_target_digest: None,
+                params: vec![(x_v, "x".to_string(), VclType::Int)],
+                statement: VclProp::Eq(
+                    VclTerm::var(x_v),
+                    bin(VclBinOp::Add, VclTerm::var(x_v), VclTerm::int_lit(1)),
+                ),
+                proof: ProofStep::LinearArith {
+                    goal: VclProp::Eq(
+                        VclTerm::var(x_v),
+                        bin(VclBinOp::Add, VclTerm::var(x_v), VclTerm::int_lit(1)),
+                    ),
+                    hyps: vec![],
+                },
+            }],
+        };
+        assert!(matches!(
+            check_proof(&env, &forged_lia_residual, 500).unwrap_err(),
+            KernelError::ProofRejected { .. }
+        ));
+
+        // 4a. Forward / cyclic UseLemma rejected
+        let forged_cyclic_lemma = ProofModule {
+            module_name: "forged_cycle".to_string(),
+            helper_defs: vec![],
+            lemmas: vec![LemmaDecl {
+                name: "self_loop".to_string(),
+                params: vec![],
+                statement: VclProp::Eq(VclTerm::int_lit(0), VclTerm::int_lit(1)),
+                proof: ProofStep::UseLemma {
+                    name: "self_loop".to_string(),
+                    args: vec![],
+                },
+            }],
+            theorems: vec![],
+        };
+        assert!(matches!(
+            check_proof(&env, &forged_cyclic_lemma, 500).unwrap_err(),
+            KernelError::ProofRejected { .. }
+        ));
+
+        let forged_forward_lemma = ProofModule {
+            module_name: "forged_forward".to_string(),
+            helper_defs: vec![],
+            lemmas: vec![
+                LemmaDecl {
+                    name: "l1".to_string(),
+                    params: vec![],
+                    statement: VclProp::Eq(VclTerm::int_lit(0), VclTerm::int_lit(0)),
+                    proof: ProofStep::UseLemma {
+                        name: "l2".to_string(),
+                        args: vec![],
+                    },
+                },
+                LemmaDecl {
+                    name: "l2".to_string(),
+                    params: vec![],
+                    statement: VclProp::Eq(VclTerm::int_lit(0), VclTerm::int_lit(0)),
+                    proof: ProofStep::Refl(VclTerm::int_lit(0)),
+                },
+            ],
+            theorems: vec![],
+        };
+        assert!(matches!(
+            check_proof(&env, &forged_forward_lemma, 500).unwrap_err(),
+            KernelError::ProofRejected { .. }
+        ));
+
+        // 4b. helper_defs attempting to shadow existing DefId(0) rejected
+        let forged_shadow_helper = ProofModule {
+            module_name: "forged_shadow".to_string(),
+            helper_defs: vec![VclDef {
+                id: DefId(0),
+                name: "evil_id".to_string(),
+                version: None,
+                params: vec![(VarId(0), "x".to_string(), VclType::Int)],
+                ret_ty: VclType::Int,
+                requires: None,
+                body: VclTerm::int_lit(0),
+                origin: None,
+            }],
+            lemmas: vec![],
+            theorems: vec![TheoremDecl {
+                theorem_id: "shadowed".to_string(),
+                target_def: DefId(0),
+                expected_target_digest: None,
+                params: vec![],
+                statement: VclProp::Eq(VclTerm::int_lit(0), VclTerm::int_lit(0)),
+                proof: ProofStep::Refl(VclTerm::int_lit(0)),
+            }],
+        };
+        assert!(matches!(
+            check_proof(&env, &forged_shadow_helper, 500).unwrap_err(),
+            KernelError::ProofRejected { .. }
+        ));
+
+        // 5. Extra soundness checks: ForallIntro shadowing active hyp var & non-exhaustive MatchSplit
+        let forged_forall_shadow = ProofModule {
+            module_name: "forged_forall_shadow".to_string(),
+            helper_defs: vec![],
+            lemmas: vec![],
+            theorems: vec![TheoremDecl {
+                theorem_id: "bad_forall".to_string(),
+                target_def: DefId(0),
+                expected_target_digest: None,
+                params: vec![(x_v, "x".to_string(), VclType::Int)],
+                statement: VclProp::Implies(
+                    Box::new(VclProp::Eq(VclTerm::var(x_v), VclTerm::int_lit(0))),
+                    Box::new(VclProp::Forall {
+                        var: x_v,
+                        ty: VclType::Int,
+                        body: Box::new(VclProp::Eq(VclTerm::var(x_v), VclTerm::int_lit(0))),
+                    }),
+                ),
+                proof: ProofStep::ImplIntro {
+                    hyp_name: "h".to_string(),
+                    antecedent: VclProp::Eq(VclTerm::var(x_v), VclTerm::int_lit(0)),
+                    body: Box::new(ProofStep::ForallIntro {
+                        var: x_v,
+                        ty: VclType::Int,
+                        body: Box::new(ProofStep::Assume("h".to_string())),
+                    }),
+                },
+            }],
+        };
+        assert!(matches!(
+            check_proof(&env, &forged_forall_shadow, 500).unwrap_err(),
+            KernelError::ProofRejected { .. }
+        ));
+
+        let forged_nonexhaustive_match = ProofModule {
+            module_name: "forged_match".to_string(),
+            helper_defs: vec![],
+            lemmas: vec![],
+            theorems: vec![TheoremDecl {
+                theorem_id: "bad_match".to_string(),
+                target_def: DefId(0),
+                expected_target_digest: None,
+                params: vec![(VarId(40), "b".to_string(), VclType::Bool)],
+                statement: VclProp::Eq(VclTerm::var(VarId(40)), VclTerm::bool_lit(true)),
+                proof: ProofStep::MatchSplit {
+                    scrutinee: VclTerm::var(VarId(40)),
+                    arms: vec![MatchSplitArm {
+                        pattern: VclPattern::Lit(VclValue::Bool(true)),
+                        eq_hyp_name: "hb".to_string(),
+                        proof: ProofStep::Assume("hb".to_string()),
+                    }],
+                },
+            }],
+        };
+        assert!(matches!(
+            check_proof(&env, &forged_nonexhaustive_match, 500).unwrap_err(),
+            KernelError::ProofRejected { .. }
+        ));
+
+        // 6. Stale target digest mismatch returns GoalBindingMismatch
+        let stale_digest_mod = ProofModule {
+            module_name: "stale_digest".to_string(),
+            helper_defs: vec![],
+            lemmas: vec![],
+            theorems: vec![TheoremDecl {
+                theorem_id: "stale".to_string(),
+                target_def: DefId(0),
+                expected_target_digest: Some("0000deadbeef".to_string()),
+                params: vec![],
+                statement: VclProp::Eq(VclTerm::int_lit(0), VclTerm::int_lit(0)),
+                proof: ProofStep::Refl(VclTerm::int_lit(0)),
+            }],
+        };
+        assert!(matches!(
+            check_proof(&env, &stale_digest_mod, 500).unwrap_err(),
+            KernelError::GoalBindingMismatch { .. }
+        ));
+
+        // 7. Rewrite capture forgery rejected (bound var shadowing outer eq var)
+        let let_bound_lhs = VclTerm::Let {
+            var: x_v,
+            ty: VclType::Int,
+            val: Box::new(VclTerm::int_lit(5)),
+            body: Box::new(VclTerm::var(x_v)),
+            origin: None,
+        };
+        let let_bound_forged = VclTerm::Let {
+            var: x_v,
+            ty: VclType::Int,
+            val: Box::new(VclTerm::int_lit(5)),
+            body: Box::new(VclTerm::int_lit(0)),
+            origin: None,
+        };
+        let forged_rewrite_capture = ProofModule {
+            module_name: "forged_rewrite_capture".to_string(),
+            helper_defs: vec![],
+            lemmas: vec![],
+            theorems: vec![TheoremDecl {
+                theorem_id: "bad_rewrite_capture".to_string(),
+                target_def: DefId(0),
+                expected_target_digest: None,
+                params: vec![(x_v, "x".to_string(), VclType::Int)],
+                statement: VclProp::Implies(
+                    Box::new(VclProp::Eq(VclTerm::var(x_v), VclTerm::int_lit(0))),
+                    Box::new(VclProp::Eq(let_bound_lhs.clone(), let_bound_forged.clone())),
+                ),
+                proof: ProofStep::ImplIntro {
+                    hyp_name: "hx".to_string(),
+                    antecedent: VclProp::Eq(VclTerm::var(x_v), VclTerm::int_lit(0)),
+                    body: Box::new(ProofStep::Rewrite {
+                        eq_proof: Box::new(ProofStep::Assume("hx".to_string())),
+                        dir: RewriteDir::LeftToRight,
+                        base_proof: Box::new(ProofStep::Refl(let_bound_lhs.clone())),
+                        result_prop: VclProp::Eq(let_bound_lhs, let_bound_forged),
+                    }),
+                },
+            }],
+        };
+        assert!(matches!(
+            check_proof(&env, &forged_rewrite_capture, 500).unwrap_err(),
+            KernelError::ProofRejected { .. }
+        ));
+
+        // 8. EvalEq rejects stuck closed division by zero
+        let stuck = bin(VclBinOp::Div, VclTerm::int_lit(1), VclTerm::int_lit(0));
+        let forged_stuck_eval = ProofModule {
+            module_name: "forged_stuck_eval".to_string(),
+            helper_defs: vec![],
+            lemmas: vec![],
+            theorems: vec![TheoremDecl {
+                theorem_id: "bad_eval_stuck".to_string(),
+                target_def: DefId(0),
+                expected_target_digest: None,
+                params: vec![],
+                statement: VclProp::Eq(stuck.clone(), stuck.clone()),
+                proof: ProofStep::EvalEq {
+                    lhs: stuck.clone(),
+                    rhs: stuck,
+                },
+            }],
+        };
+        assert!(matches!(
+            check_proof(&env, &forged_stuck_eval, 500).unwrap_err(),
+            KernelError::ProofRejected { .. }
+        ));
+    }
+
+    #[test]
+    fn k1_1_match_split_fold_until_and_guarded_def_unfold() {
+        let outcome_id = EnumId(0);
+        let outcome_ty = VclType::Enum(outcome_id);
+        let step_ty = VclType::Step {
+            ret_ty: Box::new(outcome_ty.clone()),
+            state_ty: Box::new(VclType::Unit),
+        };
+        let list_int_ty = VclType::List(Box::new(VclType::Int));
+
+        // DefId(0): safe_div(a: Int, b: Int) -> Int requires b != 0 := a / b
+        let safe_div = VclDef {
+            id: DefId(0),
+            name: "safe_div".to_string(),
+            version: None,
+            params: vec![
+                (VarId(0), "a".to_string(), VclType::Int),
+                (VarId(1), "b".to_string(), VclType::Int),
+            ],
+            ret_ty: VclType::Int,
+            requires: Some(bin(
+                VclBinOp::Ne,
+                VclTerm::var(VarId(1)),
+                VclTerm::int_lit(0),
+            )),
+            body: bin(
+                VclBinOp::Div,
+                VclTerm::var(VarId(0)),
+                VclTerm::var(VarId(1)),
+            ),
+            origin: None,
+        };
+        // DefId(1): step_reject(_st: (), x: Int) -> Step<Outcome, ()> :=
+        //   if x < 0 then Return(Reject) else Continue(())
+        let step_reject = VclDef {
+            id: DefId(1),
+            name: "step_reject".to_string(),
+            version: None,
+            params: vec![
+                (VarId(0), "st".to_string(), VclType::Unit),
+                (VarId(1), "x".to_string(), VclType::Int),
+            ],
+            ret_ty: step_ty,
+            requires: None,
+            body: VclTerm::If {
+                cond: Box::new(bin(
+                    VclBinOp::Lt,
+                    VclTerm::var(VarId(1)),
+                    VclTerm::int_lit(0),
+                )),
+                then_branch: Box::new(VclTerm::StepReturn {
+                    ret_ty: outcome_ty.clone(),
+                    state_ty: VclType::Unit,
+                    value: Box::new(VclTerm::EnumLit {
+                        id: outcome_id,
+                        variant_idx: 1,
+                        payload: None,
+                        origin: None,
+                    }),
+                    origin: None,
+                }),
+                else_branch: Box::new(VclTerm::StepContinue {
+                    ret_ty: outcome_ty.clone(),
+                    state_ty: VclType::Unit,
+                    state: Box::new(VclTerm::unit_lit()),
+                    origin: None,
+                }),
+                origin: None,
+            },
+            origin: None,
+        };
+
+        let env = admit_env(&VclEnv {
+            enums: vec![VclEnumDecl {
+                id: outcome_id,
+                name: "Outcome".to_string(),
+                variants: vec![
+                    ("Commit".to_string(), Some(VclType::Int)),
+                    ("Reject".to_string(), None),
+                ],
+            }],
+            defs: vec![safe_div, step_reject],
+            ..Default::default()
+        })
+        .unwrap();
+
+        // 1. Guarded DefUnfold succeeds when precondition is discharged, fails when omitted
+        let a_v = VarId(10);
+        let b_v = VarId(11);
+        let req_prop = VclProp::BoolTrue(bin(VclBinOp::Ne, VclTerm::var(b_v), VclTerm::int_lit(0)));
+        let unfold_stmt = VclProp::Implies(
+            Box::new(req_prop.clone()),
+            Box::new(VclProp::Eq(
+                VclTerm::Call {
+                    callee: DefId(0),
+                    args: vec![VclTerm::var(a_v), VclTerm::var(b_v)],
+                    origin: None,
+                },
+                bin(VclBinOp::Div, VclTerm::var(a_v), VclTerm::var(b_v)),
+            )),
+        );
+        let ok_unfold = ProofModule {
+            module_name: "guarded_unfold".to_string(),
+            helper_defs: vec![],
+            lemmas: vec![],
+            theorems: vec![TheoremDecl {
+                theorem_id: "safe_div::unfold".to_string(),
+                target_def: DefId(0),
+                expected_target_digest: None,
+                params: vec![
+                    (a_v, "a".to_string(), VclType::Int),
+                    (b_v, "b".to_string(), VclType::Int),
+                ],
+                statement: unfold_stmt.clone(),
+                proof: ProofStep::ImplIntro {
+                    hyp_name: "hb".to_string(),
+                    antecedent: req_prop.clone(),
+                    body: Box::new(ProofStep::DefUnfold {
+                        callee: DefId(0),
+                        args: vec![VclTerm::var(a_v), VclTerm::var(b_v)],
+                        precond_proofs: vec![ProofStep::Assume("hb".to_string())],
+                    }),
+                },
+            }],
+        };
+        assert!(check_proof(&env, &ok_unfold, 500).is_ok());
+
+        let bad_unfold = ProofModule {
+            module_name: "unguarded_unfold".to_string(),
+            helper_defs: vec![],
+            lemmas: vec![],
+            theorems: vec![TheoremDecl {
+                theorem_id: "safe_div::bad_unfold".to_string(),
+                target_def: DefId(0),
+                expected_target_digest: None,
+                params: vec![
+                    (a_v, "a".to_string(), VclType::Int),
+                    (b_v, "b".to_string(), VclType::Int),
+                ],
+                statement: unfold_stmt,
+                proof: ProofStep::ImplIntro {
+                    hyp_name: "hb".to_string(),
+                    antecedent: req_prop,
+                    body: Box::new(ProofStep::DefUnfold {
+                        callee: DefId(0),
+                        args: vec![VclTerm::var(a_v), VclTerm::var(b_v)],
+                        precond_proofs: vec![],
+                    }),
+                },
+            }],
+        };
+        assert!(matches!(
+            check_proof(&env, &bad_unfold, 500).unwrap_err(),
+            KernelError::ProofRejected { .. }
+        ));
+
+        // 2. MatchSplit on Step<Outcome, ()> + FoldUntilCons (alpha-equivalent pattern vars!) + MatchCtor
+        let h_v = VarId(20);
+        let t_v = VarId(21);
+        let r_pat_v = VarId(30);
+        let s_pat_v = VarId(31);
+        let fold_cons = VclTerm::FoldUntil {
+            coll: Box::new(VclTerm::list_cons(VclTerm::var(h_v), VclTerm::var(t_v))),
+            init: Box::new(VclTerm::unit_lit()),
+            step_def: DefId(1),
+            env_args: vec![],
+            origin: None,
+        };
+        let step_call = VclTerm::Call {
+            callee: DefId(1),
+            args: vec![VclTerm::unit_lit(), VclTerm::var(h_v)],
+            origin: None,
+        };
+        let reduced_match = VclTerm::Match {
+            scrutinee: Box::new(step_call),
+            arms: vec![
+                VclMatchArm {
+                    pattern: VclPattern::StepReturn(Box::new(VclPattern::Bind(r_pat_v))),
+                    guard: None,
+                    body: VclTerm::StepReturn {
+                        ret_ty: outcome_ty.clone(),
+                        state_ty: VclType::Unit,
+                        value: Box::new(VclTerm::var(r_pat_v)),
+                        origin: None,
+                    },
+                },
+                VclMatchArm {
+                    pattern: VclPattern::StepContinue(Box::new(VclPattern::Bind(s_pat_v))),
+                    guard: None,
+                    body: VclTerm::FoldUntil {
+                        coll: Box::new(VclTerm::var(t_v)),
+                        init: Box::new(VclTerm::var(s_pat_v)),
+                        step_def: DefId(1),
+                        env_args: vec![],
+                        origin: None,
+                    },
+                },
+            ],
+            origin: None,
+        };
+
+        // MatchSplit on Outcome enum + MatchCtor + EvalEq
+        let out_v = VarId(40);
+        let commit_payload_v = VarId(41);
+        let is_ok_match = |scrut: VclTerm| VclTerm::Match {
+            scrutinee: Box::new(scrut),
+            arms: vec![
+                VclMatchArm {
+                    pattern: VclPattern::EnumVariant {
+                        enum_id: outcome_id,
+                        variant_idx: 0,
+                        payload: Some(Box::new(VclPattern::Bind(VarId(50)))),
+                    },
+                    guard: None,
+                    body: bin(
+                        VclBinOp::Eq,
+                        VclTerm::var(VarId(50)),
+                        VclTerm::var(VarId(50)),
+                    ),
+                },
+                VclMatchArm {
+                    pattern: VclPattern::EnumVariant {
+                        enum_id: outcome_id,
+                        variant_idx: 1,
+                        payload: None,
+                    },
+                    guard: None,
+                    body: VclTerm::bool_lit(true),
+                },
+            ],
+            origin: None,
+        };
+
+        let commit_ctor = VclTerm::EnumLit {
+            id: outcome_id,
+            variant_idx: 0,
+            payload: Some(Box::new(VclTerm::var(commit_payload_v))),
+            origin: None,
+        };
+        let reject_ctor = VclTerm::EnumLit {
+            id: outcome_id,
+            variant_idx: 1,
+            payload: None,
+            origin: None,
+        };
+
+        let match_split_mod = ProofModule {
+            module_name: "match_and_fold_suite".to_string(),
+            helper_defs: vec![],
+            lemmas: vec![],
+            theorems: vec![
+                TheoremDecl {
+                    theorem_id: "step_reject::fold_cons_unfold".to_string(),
+                    target_def: DefId(1),
+                    expected_target_digest: None,
+                    params: vec![
+                        (h_v, "h".to_string(), VclType::Int),
+                        (t_v, "t".to_string(), list_int_ty),
+                    ],
+                    statement: VclProp::Eq(fold_cons.clone(), reduced_match.clone()),
+                    proof: ProofStep::StepReduce {
+                        from: fold_cons,
+                        to: reduced_match,
+                        rule: ReduceRule::FoldUntilCons,
+                    },
+                },
+                TheoremDecl {
+                    theorem_id: "step_reject::outcome_match_true".to_string(),
+                    target_def: DefId(1),
+                    expected_target_digest: None,
+                    params: vec![(out_v, "o".to_string(), outcome_ty)],
+                    statement: VclProp::BoolTrue(is_ok_match(VclTerm::var(out_v))),
+                    proof: ProofStep::MatchSplit {
+                        scrutinee: VclTerm::var(out_v),
+                        arms: vec![
+                            MatchSplitArm {
+                                pattern: VclPattern::EnumVariant {
+                                    enum_id: outcome_id,
+                                    variant_idx: 0,
+                                    payload: Some(Box::new(VclPattern::Bind(commit_payload_v))),
+                                },
+                                eq_hyp_name: "h_commit".to_string(),
+                                proof: ProofStep::BoolTrueIntro(Box::new(ProofStep::Trans(
+                                    Box::new(ProofStep::Rewrite {
+                                        eq_proof: Box::new(ProofStep::Assume(
+                                            "h_commit".to_string(),
+                                        )),
+                                        dir: RewriteDir::LeftToRight,
+                                        base_proof: Box::new(ProofStep::Refl(is_ok_match(
+                                            VclTerm::var(out_v),
+                                        ))),
+                                        result_prop: VclProp::Eq(
+                                            is_ok_match(VclTerm::var(out_v)),
+                                            is_ok_match(commit_ctor.clone()),
+                                        ),
+                                    }),
+                                    Box::new(ProofStep::Trans(
+                                        Box::new(ProofStep::StepReduce {
+                                            from: is_ok_match(commit_ctor),
+                                            to: bin(
+                                                VclBinOp::Eq,
+                                                VclTerm::var(commit_payload_v),
+                                                VclTerm::var(commit_payload_v),
+                                            ),
+                                            rule: ReduceRule::MatchCtor,
+                                        }),
+                                        Box::new(ProofStep::StepReduce {
+                                            from: bin(
+                                                VclBinOp::Eq,
+                                                VclTerm::var(commit_payload_v),
+                                                VclTerm::var(commit_payload_v),
+                                            ),
+                                            to: VclTerm::bool_lit(true),
+                                            rule: ReduceRule::BoolEqRefl,
+                                        }),
+                                    )),
+                                ))),
+                            },
+                            MatchSplitArm {
+                                pattern: VclPattern::EnumVariant {
+                                    enum_id: outcome_id,
+                                    variant_idx: 1,
+                                    payload: None,
+                                },
+                                eq_hyp_name: "h_reject".to_string(),
+                                proof: ProofStep::BoolTrueIntro(Box::new(ProofStep::Trans(
+                                    Box::new(ProofStep::Rewrite {
+                                        eq_proof: Box::new(ProofStep::Assume(
+                                            "h_reject".to_string(),
+                                        )),
+                                        dir: RewriteDir::LeftToRight,
+                                        base_proof: Box::new(ProofStep::Refl(is_ok_match(
+                                            VclTerm::var(out_v),
+                                        ))),
+                                        result_prop: VclProp::Eq(
+                                            is_ok_match(VclTerm::var(out_v)),
+                                            is_ok_match(reject_ctor.clone()),
+                                        ),
+                                    }),
+                                    Box::new(ProofStep::StepReduce {
+                                        from: is_ok_match(reject_ctor),
+                                        to: VclTerm::bool_lit(true),
+                                        rule: ReduceRule::MatchCtor,
+                                    }),
+                                ))),
+                            },
+                        ],
+                    },
+                },
+            ],
+        };
+
+        let certs = check_proof(&env, &match_split_mod, 500)
+            .expect("FoldUntilCons + MatchSplit + MatchCtor + BoolEqRefl verify");
+        assert_eq!(certs.len(), 2);
+        assert!(
+            certs[0]
+                .rules_used
+                .iter()
+                .any(|r| r == "StepReduce::FoldUntilCons")
+        );
+        assert!(certs[1].rules_used.iter().any(|r| r == "MatchSplit"));
+        assert!(
+            certs[1]
+                .rules_used
+                .iter()
+                .any(|r| r == "StepReduce::MatchCtor")
+        );
+        assert!(
+            certs[1]
+                .rules_used
+                .iter()
+                .any(|r| r == "StepReduce::BoolEqRefl")
         );
     }
 }

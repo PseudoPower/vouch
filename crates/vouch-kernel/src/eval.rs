@@ -310,6 +310,20 @@ fn eval_term(
                 items: vs,
             })
         }
+        VclTerm::ListCons { head, tail, .. } => {
+            let hv = eval_term(env, head, locals, fuel, limit)?;
+            let VclValue::List { elem_ty, items } = eval_term(env, tail, locals, fuel, limit)?
+            else {
+                unreachable!("typechecked ListCons")
+            };
+            let mut out = Vec::with_capacity(items.len() + 1);
+            out.push(hv);
+            out.extend(items);
+            Ok(VclValue::List {
+                elem_ty,
+                items: out,
+            })
+        }
         VclTerm::MapLit {
             key_ty,
             val_ty,

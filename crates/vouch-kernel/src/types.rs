@@ -4,7 +4,7 @@ use std::fmt;
 use num_bigint::BigInt;
 use serde::{Deserialize, Serialize};
 
-pub const VCL_VERSION: &str = "vcl-k1-v0";
+pub const VCL_VERSION: &str = "vcl-k1-v1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct VarId(pub u32);
@@ -384,6 +384,11 @@ pub enum VclTerm {
         items: Vec<VclTerm>,
         origin: Option<SourceOrigin>,
     },
+    ListCons {
+        head: Box<VclTerm>,
+        tail: Box<VclTerm>,
+        origin: Option<SourceOrigin>,
+    },
     MapLit {
         key_ty: VclType,
         val_ty: VclType,
@@ -500,6 +505,14 @@ impl VclTerm {
         VclTerm::Var { id, origin: None }
     }
 
+    pub fn list_cons(head: VclTerm, tail: VclTerm) -> Self {
+        VclTerm::ListCons {
+            head: Box::new(head),
+            tail: Box::new(tail),
+            origin: None,
+        }
+    }
+
     pub fn and_short_circuit(lhs: VclTerm, rhs: VclTerm, origin: Option<SourceOrigin>) -> Self {
         VclTerm::If {
             cond: Box::new(lhs),
@@ -532,6 +545,7 @@ impl VclTerm {
             | VclTerm::SomeLit { origin, .. }
             | VclTerm::NoneLit { origin, .. }
             | VclTerm::ListLit { origin, .. }
+            | VclTerm::ListCons { origin, .. }
             | VclTerm::MapLit { origin, .. }
             | VclTerm::StructLit { origin, .. }
             | VclTerm::FieldProj { origin, .. }
@@ -706,6 +720,10 @@ pub enum KernelError {
         lhs_value: Box<VclValue>,
         rhs_value: Box<VclValue>,
     },
+    ProofRejected {
+        theorem: String,
+        reason: String,
+    },
 }
 
 impl fmt::Display for KernelError {
@@ -794,6 +812,9 @@ impl fmt::Display for KernelError {
                 "EvalEq failed for '{}': lhs = {}, rhs = {}",
                 goal_id, lhs_value, rhs_value
             ),
+            KernelError::ProofRejected { theorem, reason } => {
+                write!(f, "proof rejected for '{theorem}': {reason}")
+            }
         }
     }
 }

@@ -8,9 +8,11 @@ use clap::{Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 
 use vouch_explore::{
-    CheckFinding, CheckReport, OutputDomainSpec, ProbeFinding, ProbeReport, ScalarDomain,
-    SearchBudget, SirValue, check_candidate, diff_candidates, evaluate_candidate_via,
-    evaluate_function, probe_contract,
+    CheckFinding, CheckReport, ContractDiffReport, CorpusCase, CrossProbeReport, FalsifyReport,
+    OutputDomainSpec, ProbeFinding, ProbeReport, ScalarDomain, SearchBudget, ShrinkBudget,
+    SirValue, check_candidate_with_corpus, diff_candidates, diff_contracts, evaluate_candidate_via,
+    evaluate_function, falsify_candidate, load_corpus, probe_contract, probe_contract_cross_laws,
+    save_corpus,
 };
 use vouch_front::ast::ValType;
 use vouch_front::span::{DiagCode, Diagnostic, SourceLocation, SourceMap};
@@ -23,6 +25,7 @@ use vouch_lower::{
     make_closed_via_goal,
 };
 use vouch_sir::{SirFunction, SirModule, compile};
+use vouch_smt::{SolverBackend, SolverBudget};
 
 use crate::domain::{load_toml_domains, parse_inline_input_domain, parse_scalar_domain};
 
@@ -35,6 +38,12 @@ pub enum OutputFormat {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum CodegenTarget {
     Rust,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SolverChoice {
+    Cdcl,
+    Smtlib,
 }
 
 #[derive(Debug, Parser)]
@@ -70,6 +79,28 @@ pub enum Command {
         #[arg(long)]
         domain: Option<PathBuf>,
 
+        /// Solve cross-input laws jointly over the finite behavior table using SAT/SMT.
+        #[arg(long)]
+        solve_cross_laws: bool,
+
+        /// Backend solver for `--solve-cross-laws` (default: built-in pure-Rust CDCL).
+        #[arg(long, value_enum, default_value_t = SolverChoice::Cdcl)]
+        solver: SolverChoice,
+
+        /// External SMT-LIB2 solver command (e.g. `z3` or `cvc5`) when `--solver smtlib`.
+        #[arg(long)]
+        solver_cmd: Option<String>,
+
+        /// Write the generated SMT-LIB2 behavior-table query to a file.
+        #[arg(long)]
+        emit_smt2: Option<PathBuf>,
+
+        #[arg(long, default_value_t = 100_000)]
+        max_conflicts: u64,
+
+        #[arg(long, default_value_t = 1_000_000)]
+        max_decisions: u64,
+
         #[arg(long, default_value_t = 100_000)]
         max_inputs: u64,
 
@@ -100,6 +131,10 @@ pub enum Command {
         #[arg(long)]
         decisions: Option<PathBuf>,
 
+        /// Replay saved historical counterexamples from a `.vcases.json` corpus before regular checks.
+        #[arg(long)]
+        corpus: Option<PathBuf>,
+
         #[arg(long)]
         kernel: bool,
 
@@ -113,10 +148,45 @@ pub enum Command {
         fuel: u64,
     },
 
-    /// Compare two candidate implementations semantically over decisions and bounded inputs.
+    /// Search for a counterexample, deterministically shrink it, and optionally save to a corpus.
+    Falsify {
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+
+        #[arg(long)]
+        target: String,
+
+        #[arg(long, allow_hyphen_values = true)]
+        input: Option<String>,
+
+        #[arg(long)]
+        domain: Option<PathBuf>,
+
+        #[arg(long)]
+        decisions: Option<PathBuf>,
+
+        /// Optional `.vcases.json` corpus path (replayed first if present; updated with shrunk counterexample on hit).
+        #[arg(long)]
+        corpus: Option<PathBuf>,
+
+        #[arg(long, default_value_t = 100_000)]
+        max_inputs: u64,
+
+        #[arg(long, default_value_t = 20_000)]
+        fuel: u64,
+
+        #[arg(long, default_value_t = 500)]
+        max_shrink_steps: u64,
+    },
+
+    /// Compare two candidate implementations or two contracts semantically over bounded domains.
     Diff {
         #[arg(long)]
         semantic: bool,
+
+        /// Compare two abstract contracts (`P_old` vs `P_new`, `S_old \ S_new`, `S_new \ S_old`) instead of candidates.
+        #[arg(long)]
+        contracts: bool,
 
         old_file: PathBuf,
 
@@ -135,6 +205,9 @@ pub enum Command {
         #[arg(long, allow_hyphen_values = true)]
         input: Option<String>,
 
+        #[arg(long, allow_hyphen_values = true)]
+        output: Option<String>,
+
         #[arg(long)]
         domain: Option<PathBuf>,
 
@@ -144,17 +217,31 @@ pub enum Command {
         #[arg(long, default_value_t = 100_000)]
         max_inputs: u64,
 
+        #[arg(long, default_value_t = 100_000)]
+        max_outputs: u64,
+
+        #[arg(long, default_value_t = 10_000_000)]
+        max_pairs: u64,
+
         #[arg(long, default_value_t = 20_000)]
         fuel: u64,
     },
 
-    /// Inspect or re-audit VCL kernel terms and admission status for a `total fn` or `spec`.
+    /// Inspect or re-audit VCL kernel terms, closed DEC goals, and universal `.vpf` / `.vcert` proofs.
     Audit {
         #[arg(long)]
-        show: String,
+        show: Option<String>,
 
         #[arg(long)]
         decisions: Option<PathBuf>,
+
+        /// Re-check a `.vpf` proof script from source through `vouch-kernel`.
+        #[arg(long)]
+        proof: Option<PathBuf>,
+
+        /// Verify an existing `.vcert` certificate file against freshly re-verified kernel digests.
+        #[arg(long)]
+        cert: Option<PathBuf>,
 
         #[arg(long, default_value_t = 20_000)]
         fuel: u64,
@@ -164,6 +251,21 @@ pub enum Command {
 
         #[arg(required = true)]
         files: Vec<PathBuf>,
+    },
+
+    /// Check a `.vpf` proof script in `vouch-kernel` (`vcl-k1-v1`) and optionally emit a `.vcert` certificate.
+    Prove {
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+
+        #[arg(long)]
+        proof: PathBuf,
+
+        #[arg(long)]
+        cert_out: Option<PathBuf>,
+
+        #[arg(long, default_value_t = 20_000)]
+        fuel: u64,
     },
 
     /// Lower executable Vouch definitions through VIR and emit target-language source code.
@@ -241,6 +343,12 @@ fn execute_cli(cli: Cli) -> CliOutcome {
             input,
             output,
             domain,
+            solve_cross_laws,
+            solver,
+            solver_cmd,
+            emit_smt2,
+            max_conflicts,
+            max_decisions,
             max_inputs,
             max_outputs,
             max_pairs,
@@ -252,6 +360,14 @@ fn execute_cli(cli: Cli) -> CliOutcome {
             input.as_deref(),
             output.as_deref(),
             domain.as_deref(),
+            solve_cross_laws,
+            solver,
+            solver_cmd.as_deref(),
+            emit_smt2.as_deref(),
+            SolverBudget {
+                max_conflicts,
+                max_decisions,
+            },
             SearchBudget {
                 max_inputs,
                 max_outputs_per_input: max_outputs,
@@ -265,6 +381,7 @@ fn execute_cli(cli: Cli) -> CliOutcome {
             input,
             domain,
             decisions,
+            corpus,
             kernel,
             show_vcl,
             max_inputs,
@@ -273,6 +390,7 @@ fn execute_cli(cli: Cli) -> CliOutcome {
             format,
             &files,
             decisions.as_deref(),
+            corpus.as_deref(),
             &target,
             input.as_deref(),
             domain.as_deref(),
@@ -285,42 +403,115 @@ fn execute_cli(cli: Cli) -> CliOutcome {
                 fuel_per_eval: fuel,
             },
         ),
-        Command::Diff {
-            semantic: _,
-            old_file,
-            new_file,
+        Command::Falsify {
+            files,
             target,
-            new_target,
-            shared,
             input,
             domain,
             decisions,
+            corpus,
             max_inputs,
             fuel,
-        } => exec_diff(
+            max_shrink_steps,
+        } => exec_falsify(
             format,
-            &old_file,
-            &new_file,
-            &shared,
+            &files,
+            decisions.as_deref(),
+            corpus.as_deref(),
             &target,
-            new_target.as_deref().unwrap_or(&target),
             input.as_deref(),
             domain.as_deref(),
-            decisions.as_deref(),
             SearchBudget {
                 max_inputs,
                 max_outputs_per_input: 1,
                 max_total_pairs: max_inputs,
                 fuel_per_eval: fuel,
             },
+            ShrinkBudget {
+                max_steps: max_shrink_steps,
+                fuel_per_eval: fuel,
+            },
         ),
+        Command::Diff {
+            semantic: _,
+            contracts,
+            old_file,
+            new_file,
+            target,
+            new_target,
+            shared,
+            input,
+            output,
+            domain,
+            decisions,
+            max_inputs,
+            max_outputs,
+            max_pairs,
+            fuel,
+        } => {
+            if contracts {
+                exec_diff_contracts(
+                    format,
+                    &old_file,
+                    &new_file,
+                    &shared,
+                    &target,
+                    new_target.as_deref().unwrap_or(&target),
+                    input.as_deref(),
+                    output.as_deref(),
+                    domain.as_deref(),
+                    decisions.as_deref(),
+                    SearchBudget {
+                        max_inputs,
+                        max_outputs_per_input: max_outputs,
+                        max_total_pairs: max_pairs,
+                        fuel_per_eval: fuel,
+                    },
+                )
+            } else {
+                exec_diff(
+                    format,
+                    &old_file,
+                    &new_file,
+                    &shared,
+                    &target,
+                    new_target.as_deref().unwrap_or(&target),
+                    input.as_deref(),
+                    domain.as_deref(),
+                    decisions.as_deref(),
+                    SearchBudget {
+                        max_inputs,
+                        max_outputs_per_input: 1,
+                        max_total_pairs: max_inputs,
+                        fuel_per_eval: fuel,
+                    },
+                )
+            }
+        }
         Command::Audit {
             show,
             decisions,
+            proof,
+            cert,
             fuel,
-            no_cache: _,
+            no_cache,
             files,
-        } => exec_audit(format, &files, decisions.as_deref(), &show, fuel),
+        } => exec_audit(
+            format,
+            &files,
+            decisions.as_deref(),
+            show.as_deref(),
+            proof.as_deref(),
+            cert.as_deref(),
+            no_cache,
+            fuel,
+        ),
+        Command::Prove {
+            files,
+            proof,
+            cert_out,
+            fuel,
+        } => exec_prove(format, &files, &proof, cert_out.as_deref(), fuel),
         Command::Codegen {
             files,
             target,
@@ -419,6 +610,7 @@ fn render_diagnostics(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn exec_probe(
     format: OutputFormat,
     files: &[PathBuf],
@@ -426,6 +618,11 @@ fn exec_probe(
     inline_input: Option<&str>,
     inline_output: Option<&str>,
     domain_file: Option<&Path>,
+    solve_cross_laws: bool,
+    solver: SolverChoice,
+    solver_cmd: Option<&str>,
+    emit_smt2: Option<&Path>,
+    solver_budget: SolverBudget,
     budget: SearchBudget,
 ) -> CliOutcome {
     let sources = match load_source_files(files) {
@@ -519,6 +716,66 @@ fn exec_probe(
         );
         return render_diagnostics(format, Some(&sm), &[diag]);
     };
+
+    if solve_cross_laws {
+        let backend = match solver {
+            SolverChoice::Cdcl => SolverBackend::Cdcl,
+            SolverChoice::Smtlib => SolverBackend::SmtLib {
+                cmd: solver_cmd.map(ToString::to_string),
+            },
+        };
+        let want_smt2 = emit_smt2.is_some() || matches!(backend, SolverBackend::SmtLib { .. });
+        let report = probe_contract_cross_laws(
+            &module,
+            contract,
+            &input_domain,
+            &output_domain,
+            &backend,
+            want_smt2,
+            budget,
+            solver_budget,
+        );
+        if let (Some(smt_path), Some(script)) = (emit_smt2, &report.smt2) {
+            if let Some(parent) = smt_path.parent()
+                && !parent.as_os_str().is_empty()
+                && let Err(e) = fs::create_dir_all(parent)
+            {
+                let d = Diagnostic::new(
+                    DiagCode::E0001IoOrCli,
+                    format!("failed to create directory '{}': {e}", parent.display()),
+                    None,
+                );
+                return render_diagnostics(format, None, &[d]);
+            }
+            if let Err(e) = fs::write(smt_path, script) {
+                let d = Diagnostic::new(
+                    DiagCode::E0001IoOrCli,
+                    format!("failed to write '{}': {e}", smt_path.display()),
+                    None,
+                );
+                return render_diagnostics(format, None, &[d]);
+            }
+        }
+        let exit_code = report.finding.exit_code();
+        return match format {
+            OutputFormat::Json => {
+                let mut val = serde_json::to_value(&report).unwrap();
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("exit_code".to_string(), serde_json::json!(exit_code));
+                }
+                CliOutcome {
+                    exit_code,
+                    stdout: serde_json::to_string_pretty(&val).unwrap() + "\n",
+                    stderr: String::new(),
+                }
+            }
+            OutputFormat::Text => CliOutcome {
+                exit_code,
+                stdout: format_cross_probe_text(&report),
+                stderr: String::new(),
+            },
+        };
+    }
 
     let report = probe_contract(&module, contract, &input_domain, &output_domain, budget);
     let exit_code = report.finding.exit_code();
@@ -617,6 +874,71 @@ fn format_probe_text(report: &ProbeReport, loc: Option<&SourceLocation>) -> Stri
     out
 }
 
+fn format_cross_probe_text(report: &CrossProbeReport) -> String {
+    let mut out = String::new();
+    use std::fmt::Write;
+    let _ = writeln!(
+        &mut out,
+        "probe {} [cross-law solver={}] => {:?} (contract digest: {})",
+        report.target,
+        report.solver_backend,
+        report.finding,
+        &report.contract_digest[..12]
+    );
+    let _ = writeln!(
+        &mut out,
+        "  input domain: {} (exhausts type: {}, valid inputs: {})",
+        report.input_domain, report.input_exhausts_type, report.valid_inputs
+    );
+    let _ = writeln!(
+        &mut out,
+        "  output domain: {} (exhausts type: {}, outputs per input: {})",
+        report.output_domain, report.output_exhausts_type, report.outputs_per_input
+    );
+    if !report.grounded_laws.is_empty() {
+        let _ = writeln!(
+            &mut out,
+            "  grounded cross-input laws ({} instances): {}",
+            report.grounded_instances,
+            report.grounded_laws.join(", ")
+        );
+    }
+    if !report.partially_grounded_laws.is_empty() {
+        let _ = writeln!(
+            &mut out,
+            "  partially grounded laws (some calls fall outside input domain): {}",
+            report.partially_grounded_laws.join(", ")
+        );
+    }
+    if let Some(diff) = &report.diff_input {
+        let rendered = diff
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = writeln!(&mut out, "  distinguishing input: ({rendered})");
+    }
+    if !report.witnesses.is_empty() {
+        let rendered = report
+            .witnesses
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = writeln!(&mut out, "  global table witnesses: [{rendered}]");
+    }
+    if let Some(msg) = &report.backend_message {
+        let _ = writeln!(&mut out, "  backend note: {msg}");
+    }
+    if report.finding == vouch_explore::CrossProbeFinding::BoundedGlobalUnique {
+        let _ = writeln!(
+            &mut out,
+            "  scope: bounded global uniqueness within explicit domain only (not universal Proved)"
+        );
+    }
+    out
+}
+
 fn resolve_target_function<'a>(module: &'a SirModule, name: &str) -> Option<&'a SirFunction> {
     if let Some(f) = module.find_function(name) {
         return Some(f);
@@ -634,6 +956,7 @@ fn exec_check(
     format: OutputFormat,
     files: &[PathBuf],
     decisions_path: Option<&Path>,
+    corpus_path: Option<&Path>,
     target: &str,
     inline_input: Option<&str>,
     domain_file: Option<&Path>,
@@ -700,6 +1023,22 @@ fn exec_check(
         loaded.input
     };
 
+    let corpus_cases: Vec<CorpusCase> = if let Some(cp) = corpus_path {
+        match load_corpus(cp, &module) {
+            Ok(cs) => cs,
+            Err(e) => {
+                let d = Diagnostic::new(
+                    DiagCode::E0001IoOrCli,
+                    format!("failed to load corpus '{}': {e}", cp.display()),
+                    None,
+                );
+                return render_diagnostics(format, Some(&sm), &[d]);
+            }
+        }
+    } else {
+        Vec::new()
+    };
+
     let mut kernel_certs: Vec<VclCertificate> = Vec::new();
     let mut dec_verifications: Vec<DecisionDualVerification> = Vec::new();
     let mut rendered_vcl: Vec<String> = Vec::new();
@@ -717,12 +1056,13 @@ fn exec_check(
             }
         };
 
-        let report = check_candidate(
+        let report = check_candidate_with_corpus(
             &module,
             target_fn,
             input_domain.as_ref(),
             loaded.sampling.as_ref(),
             &[],
+            &corpus_cases,
             budget,
         );
 
@@ -1237,12 +1577,13 @@ fn exec_check(
         );
     }
 
-    let report = check_candidate(
+    let report = check_candidate_with_corpus(
         &module,
         target_fn,
         input_domain.as_ref(),
         loaded.sampling.as_ref(),
         &[],
+        &corpus_cases,
         budget,
     );
     let code = report.finding.exit_code();
@@ -1255,6 +1596,427 @@ fn exec_check(
         &dec_verifications,
         &rendered_vcl,
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exec_falsify(
+    format: OutputFormat,
+    files: &[PathBuf],
+    decisions_path: Option<&Path>,
+    corpus_path: Option<&Path>,
+    target: &str,
+    inline_input: Option<&str>,
+    domain_file: Option<&Path>,
+    budget: SearchBudget,
+    shrink_budget: ShrinkBudget,
+) -> CliOutcome {
+    let mut all_paths: Vec<PathBuf> = files.to_vec();
+    if let Some(dp) = decisions_path {
+        all_paths.push(dp.to_path_buf());
+    }
+    let sources = match load_source_files(&all_paths) {
+        Ok(s) => s,
+        Err(d) => return render_diagnostics(format, None, &[d]),
+    };
+    let (sm, sir_res) = compile(&sources);
+    let module = match sir_res {
+        Ok(m) => m,
+        Err(diags) => return render_diagnostics(format, Some(&sm), &diags),
+    };
+
+    let Some(target_fn) = resolve_target_function(&module, target) else {
+        let diag = Diagnostic::new(
+            DiagCode::E0202UnknownSymbol,
+            format!("unknown candidate function '{target}'"),
+            None,
+        );
+        return render_diagnostics(format, Some(&sm), &[diag]);
+    };
+
+    let loaded = if let Some(df) = domain_file {
+        let raw = match fs::read_to_string(df) {
+            Ok(s) => s,
+            Err(e) => {
+                let d = Diagnostic::new(
+                    DiagCode::E0001IoOrCli,
+                    format!("failed to read domain file '{}': {e}", df.display()),
+                    None,
+                );
+                return render_diagnostics(format, Some(&sm), &[d]);
+            }
+        };
+        match load_toml_domains(&module, &raw, &target_fn.params, None) {
+            Ok(l) => l,
+            Err(d) => return render_diagnostics(format, Some(&sm), &[d]),
+        }
+    } else {
+        domain::LoadedDomains {
+            input: None,
+            output: None,
+            sampling: None,
+        }
+    };
+
+    let input_domain = if let Some(raw_in) = inline_input {
+        match parse_inline_input_domain(raw_in, &target_fn.params) {
+            Ok(d) => Some(d),
+            Err(diag) => return render_diagnostics(format, Some(&sm), &[diag]),
+        }
+    } else {
+        loaded.input
+    };
+
+    let existing_corpus: Vec<CorpusCase> = if let Some(cp) = corpus_path
+        && cp.exists()
+    {
+        match load_corpus(cp, &module) {
+            Ok(cs) => cs,
+            Err(e) => {
+                let d = Diagnostic::new(
+                    DiagCode::E0001IoOrCli,
+                    format!("failed to load corpus '{}': {e}", cp.display()),
+                    None,
+                );
+                return render_diagnostics(format, Some(&sm), &[d]);
+            }
+        }
+    } else {
+        Vec::new()
+    };
+
+    let report = falsify_candidate(
+        &module,
+        target_fn,
+        input_domain.as_ref(),
+        loaded.sampling.as_ref(),
+        &existing_corpus,
+        budget,
+        shrink_budget,
+    );
+
+    let mut corpus_saved: Option<String> = None;
+    if let (Some(cp), Some(shrink)) = (corpus_path, &report.shrink) {
+        let mut updated = existing_corpus;
+        let new_case = CorpusCase::from_shrink_report(
+            target_fn.name.clone(),
+            report.contract.clone(),
+            report.contract_digest.clone(),
+            shrink,
+        );
+        if !updated.iter().any(|c| {
+            c.target == new_case.target
+                && c.failure_kind == new_case.failure_kind
+                && c.condition == new_case.condition
+                && c.input == new_case.input
+        }) {
+            updated.push(new_case);
+        }
+        if let Err(e) = save_corpus(cp, &updated) {
+            let d = Diagnostic::new(
+                DiagCode::E0001IoOrCli,
+                format!("failed to save corpus '{}': {e}", cp.display()),
+                None,
+            );
+            return render_diagnostics(format, Some(&sm), &[d]);
+        }
+        corpus_saved = Some(cp.display().to_string());
+    }
+
+    let exit_code = report.exit_code();
+    render_falsify_output(format, &report, corpus_saved.as_deref(), exit_code)
+}
+
+fn render_falsify_output(
+    format: OutputFormat,
+    report: &FalsifyReport,
+    corpus_saved: Option<&str>,
+    exit_code: i32,
+) -> CliOutcome {
+    match format {
+        OutputFormat::Json => {
+            let mut val = serde_json::to_value(report).unwrap();
+            if let Some(obj) = val.as_object_mut() {
+                if let Some(cp) = corpus_saved {
+                    obj.insert("corpus_saved".to_string(), serde_json::json!(cp));
+                }
+                obj.insert("exit_code".to_string(), serde_json::json!(exit_code));
+            }
+            CliOutcome {
+                exit_code,
+                stdout: serde_json::to_string_pretty(&val).unwrap() + "\n",
+                stderr: String::new(),
+            }
+        }
+        OutputFormat::Text => {
+            let mut out = String::new();
+            use std::fmt::Write;
+            let _ = writeln!(
+                &mut out,
+                "falsify {} => {:?}",
+                report.target, report.finding
+            );
+            if let Some(sh) = &report.shrink {
+                let orig = sh
+                    .original_input
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let shrunk = sh
+                    .shrunk_input
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let _ = writeln!(&mut out, "  failure kind: {}", sh.final_failure.kind);
+                let _ = writeln!(
+                    &mut out,
+                    "  failed condition: {}",
+                    sh.final_failure.condition
+                );
+                let _ = writeln!(&mut out, "  original input: ({orig})");
+                let _ = writeln!(&mut out, "  shrunk input: ({shrunk})");
+                let _ = writeln!(
+                    &mut out,
+                    "  shrink: steps={}, candidates_tested={}, order={}, minimality={:?}",
+                    sh.shrink_steps, sh.candidates_tested, sh.shrink_order, sh.minimality
+                );
+            }
+            if let Some(cp) = corpus_saved {
+                let _ = writeln!(&mut out, "  corpus saved: {cp}");
+            }
+            CliOutcome {
+                exit_code,
+                stdout: out,
+                stderr: String::new(),
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exec_diff_contracts(
+    format: OutputFormat,
+    old_file: &Path,
+    new_file: &Path,
+    shared_files: &[PathBuf],
+    old_target: &str,
+    new_target: &str,
+    inline_input: Option<&str>,
+    inline_output: Option<&str>,
+    domain_file: Option<&Path>,
+    decisions_path: Option<&Path>,
+    budget: SearchBudget,
+) -> CliOutcome {
+    let mut old_paths: Vec<PathBuf> = shared_files.to_vec();
+    if !old_paths.iter().any(|p| p == old_file) {
+        old_paths.push(old_file.to_path_buf());
+    }
+    let mut new_paths: Vec<PathBuf> = shared_files.to_vec();
+    if !new_paths.iter().any(|p| p == new_file) {
+        new_paths.push(new_file.to_path_buf());
+    }
+    if let Some(dp) = decisions_path {
+        old_paths.push(dp.to_path_buf());
+    }
+
+    let old_sources = match load_source_files(&old_paths) {
+        Ok(s) => s,
+        Err(d) => return render_diagnostics(format, None, &[d]),
+    };
+    let new_sources = match load_source_files(&new_paths) {
+        Ok(s) => s,
+        Err(d) => return render_diagnostics(format, None, &[d]),
+    };
+
+    let (old_sm, old_res) = compile(&old_sources);
+    let old_mod = match old_res {
+        Ok(m) => m,
+        Err(diags) => return render_diagnostics(format, Some(&old_sm), &diags),
+    };
+    let (new_sm, new_res) = compile(&new_sources);
+    let new_mod = match new_res {
+        Ok(m) => m,
+        Err(diags) => return render_diagnostics(format, Some(&new_sm), &diags),
+    };
+
+    let Some(old_c) = old_mod.find_contract(old_target) else {
+        let d = Diagnostic::new(
+            DiagCode::E0202UnknownSymbol,
+            format!(
+                "unknown contract '{old_target}' in '{}'",
+                old_file.display()
+            ),
+            None,
+        );
+        return render_diagnostics(format, Some(&old_sm), &[d]);
+    };
+    let Some(new_c) = new_mod.find_contract(new_target) else {
+        let d = Diagnostic::new(
+            DiagCode::E0202UnknownSymbol,
+            format!(
+                "unknown contract '{new_target}' in '{}'",
+                new_file.display()
+            ),
+            None,
+        );
+        return render_diagnostics(format, Some(&new_sm), &[d]);
+    };
+
+    let params_ok = old_c.params.len() == new_c.params.len()
+        && old_c
+            .params
+            .iter()
+            .zip(&new_c.params)
+            .all(|(pa, pb)| types_structurally_compatible(&old_mod, &pa.ty, &new_mod, &pb.ty));
+    let ret_ok = types_structurally_compatible(&old_mod, &old_c.ret_ty, &new_mod, &new_c.ret_ty);
+    if !params_ok || !ret_ok {
+        let d = Diagnostic::new(
+            DiagCode::E0206SignatureMismatch,
+            format!(
+                "cannot diff contracts '{old_target}' and '{new_target}' with incompatible signatures"
+            ),
+            Some(new_c.span),
+        );
+        return render_diagnostics(format, Some(&new_sm), &[d]);
+    }
+
+    let loaded = if let Some(df) = domain_file {
+        let raw = match fs::read_to_string(df) {
+            Ok(s) => s,
+            Err(e) => {
+                let d = Diagnostic::new(
+                    DiagCode::E0001IoOrCli,
+                    format!("failed to read domain file '{}': {e}", df.display()),
+                    None,
+                );
+                return render_diagnostics(format, Some(&old_sm), &[d]);
+            }
+        };
+        match load_toml_domains(&old_mod, &raw, &old_c.params, Some(&old_c.ret_ty)) {
+            Ok(l) => l,
+            Err(d) => return render_diagnostics(format, Some(&old_sm), &[d]),
+        }
+    } else {
+        domain::LoadedDomains {
+            input: None,
+            output: None,
+            sampling: None,
+        }
+    };
+
+    let input_domain = if let Some(raw_in) = inline_input {
+        match parse_inline_input_domain(raw_in, &old_c.params) {
+            Ok(d) => d,
+            Err(diag) => return render_diagnostics(format, Some(&old_sm), &[diag]),
+        }
+    } else if let Some(d) = loaded.input {
+        d
+    } else {
+        let d = Diagnostic::new(
+            DiagCode::E0002InvalidDomain,
+            format!("missing `--input` or `--domain` to diff contract '{old_target}'"),
+            Some(old_c.span),
+        );
+        return render_diagnostics(format, Some(&old_sm), &[d]);
+    };
+
+    let output_domain = if let Some(raw_out) = inline_output {
+        match parse_scalar_domain(raw_out, &old_c.ret_ty) {
+            Ok(d) => OutputDomainSpec::Scalar(d),
+            Err(diag) => return render_diagnostics(format, Some(&old_sm), &[diag]),
+        }
+    } else if let Some(d) = loaded.output {
+        d
+    } else if old_c.ret_ty == ValType::Bool {
+        OutputDomainSpec::Scalar(ScalarDomain::bool_full())
+    } else {
+        let d = Diagnostic::new(
+            DiagCode::E0002InvalidDomain,
+            format!("missing `--output` or `--domain` to bound return type of '{old_target}'"),
+            Some(old_c.span),
+        );
+        return render_diagnostics(format, Some(&old_sm), &[d]);
+    };
+
+    let report = diff_contracts(
+        &old_mod,
+        old_c,
+        &new_mod,
+        new_c,
+        &input_domain,
+        &output_domain,
+        budget,
+    );
+    let exit_code = report.finding.exit_code();
+    render_contract_diff_output(format, &report, exit_code)
+}
+
+fn render_contract_diff_output(
+    format: OutputFormat,
+    report: &ContractDiffReport,
+    exit_code: i32,
+) -> CliOutcome {
+    match format {
+        OutputFormat::Json => {
+            let mut val = serde_json::to_value(report).unwrap();
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("exit_code".to_string(), serde_json::json!(exit_code));
+            }
+            CliOutcome {
+                exit_code,
+                stdout: serde_json::to_string_pretty(&val).unwrap() + "\n",
+                stderr: String::new(),
+            }
+        }
+        OutputFormat::Text => {
+            let mut out = String::new();
+            use std::fmt::Write;
+            let _ = writeln!(
+                &mut out,
+                "diff --contracts {} vs {} => {:?} (inputs={}, common_valid={}, pairs={})",
+                report.old_target,
+                report.new_target,
+                report.finding,
+                report.inputs_checked,
+                report.common_valid_inputs,
+                report.pairs_checked
+            );
+            if !report.precondition_strengthened.is_empty() {
+                let _ = writeln!(
+                    &mut out,
+                    "  precondition strengthened (breaks old callers): {} witness(es)",
+                    report.precondition_strengthened.len()
+                );
+            }
+            if !report.precondition_weakened.is_empty() {
+                let _ = writeln!(
+                    &mut out,
+                    "  precondition weakened: {} witness(es)",
+                    report.precondition_weakened.len()
+                );
+            }
+            if !report.removed_behaviors.is_empty() {
+                let _ = writeln!(
+                    &mut out,
+                    "  removed behaviors (S_old \\ S_new): {} witness(es)",
+                    report.removed_behaviors.len()
+                );
+            }
+            if !report.added_behaviors.is_empty() {
+                let _ = writeln!(
+                    &mut out,
+                    "  added behaviors (S_new \\ S_old): {} witness(es)",
+                    report.added_behaviors.len()
+                );
+            }
+            CliOutcome {
+                exit_code,
+                stdout: out,
+                stderr: String::new(),
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1912,13 +2674,26 @@ fn exec_diff(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn exec_audit(
     format: OutputFormat,
     files: &[PathBuf],
     decisions_path: Option<&Path>,
-    show_target: &str,
+    show_target: Option<&str>,
+    proof_path: Option<&Path>,
+    cert_path: Option<&Path>,
+    no_cache: bool,
     fuel: u64,
 ) -> CliOutcome {
+    if show_target.is_none() && proof_path.is_none() {
+        let d = Diagnostic::new(
+            DiagCode::E0001IoOrCli,
+            "`audit` requires `--show <target>` and/or `--proof <file.vpf>`",
+            None,
+        );
+        return render_diagnostics(format, None, &[d]);
+    }
+
     let mut all_paths = files.to_vec();
     if let Some(dp) = decisions_path {
         all_paths.push(dp.to_path_buf());
@@ -1933,10 +2708,84 @@ fn exec_audit(
         Err(diags) => return render_diagnostics(format, Some(&sm), &diags),
     };
 
-    let Some(target_fn) = resolve_target_function(&module, show_target) else {
+    // If `--proof` is provided, perform fresh kernel proof re-verification (never trusting cached certs!).
+    let mut universal_certs: Vec<vouch_kernel::UniversalCertificate> = Vec::new();
+    let mut proof_target_name: Option<String> = None;
+    let mut verified_cert_file: Option<String> = None;
+    if let Some(pp) = proof_path {
+        let vpf_src = match fs::read_to_string(pp) {
+            Ok(s) => s,
+            Err(e) => {
+                let d = Diagnostic::new(
+                    DiagCode::E0001IoOrCli,
+                    format!("failed to read proof file '{}': {e}", pp.display()),
+                    None,
+                );
+                return render_diagnostics(format, Some(&sm), &[d]);
+            }
+        };
+        let (compiled, lowered_p, admitted_p, fresh_certs) =
+            match vouch_proof::prove_vpf(&vpf_src, &module, &sm, fuel) {
+                Ok(res) => res,
+                Err(vouch_proof::ProveError::Kernel(KernelError::GoalBindingMismatch {
+                    reason,
+                })) => return render_divergence(format, &reason),
+                Err(e) => {
+                    let d = Diagnostic::new(DiagCode::E0301KernelAdmission, e.to_string(), None);
+                    return render_diagnostics(format, Some(&sm), &[d]);
+                }
+            };
+        proof_target_name = Some(compiled.target_name.clone());
+
+        if let Some(cp) = cert_path {
+            let loaded_certs = match vouch_proof::read_universal_certs(cp) {
+                Ok(c) => c,
+                Err(e) => return render_divergence(format, &e),
+            };
+            if loaded_certs.len() != fresh_certs.len() {
+                return render_divergence(
+                    format,
+                    &format!(
+                        "certificate count mismatch in '{}': file has {}, fresh proof produced {}",
+                        cp.display(),
+                        loaded_certs.len(),
+                        fresh_certs.len()
+                    ),
+                );
+            }
+            for (loaded_c, fresh_c) in loaded_certs.iter().zip(&fresh_certs) {
+                if loaded_c.theorem_id != fresh_c.theorem_id {
+                    return render_divergence(
+                        format,
+                        &format!(
+                            "certificate theorem_id '{}' does not match freshly proved '{}'",
+                            loaded_c.theorem_id, fresh_c.theorem_id
+                        ),
+                    );
+                }
+                if let Err(bind_err) = vouch_proof::verify_universal_cert_binding(
+                    loaded_c,
+                    &admitted_p,
+                    lowered_p.target_def,
+                    Some(&fresh_c.proof_digest),
+                ) {
+                    return render_divergence(format, &bind_err);
+                }
+            }
+            verified_cert_file = Some(cp.display().to_string());
+        }
+        universal_certs = fresh_certs;
+    }
+
+    let resolved_name = show_target
+        .map(ToString::to_string)
+        .or(proof_target_name)
+        .unwrap();
+
+    let Some(target_fn) = resolve_target_function(&module, &resolved_name) else {
         let d = Diagnostic::new(
             DiagCode::E0202UnknownSymbol,
-            format!("unknown function or spec '{show_target}' for `audit --show`"),
+            format!("unknown function or spec '{resolved_name}' for `audit`"),
             None,
         );
         return render_diagnostics(format, Some(&sm), &[d]);
@@ -1954,6 +2803,10 @@ fn exec_audit(
         }
     };
 
+    let proved_ids: std::collections::BTreeSet<&str> = universal_certs
+        .iter()
+        .map(|c| c.theorem_id.as_str())
+        .collect();
     let mut dec_goals = Vec::new();
     let mut unproved_obligations: Vec<serde_json::Value> = Vec::new();
     if let vouch_front::sema::FnRole::Candidate(cid) | vouch_front::sema::FnRole::SpecBody(cid) =
@@ -1973,6 +2826,10 @@ fn exec_audit(
             .chain(&contract.cross_input_laws)
         {
             if let Some(law) = module.law(lid) {
+                let thm_key = format!("{}::{}", target_fn.name, law.name);
+                if proved_ids.contains(thm_key.as_str()) {
+                    continue;
+                }
                 unproved_obligations.push(serde_json::json!({
                     "property": format!("law {}", law.name),
                     "status": "BoundedCheckOnlyInK0",
@@ -2053,6 +2910,7 @@ fn exec_audit(
             let payload = serde_json::json!({
                 "command": "audit",
                 "target": target_fn.name,
+                "no_cache": no_cache,
                 "vcl_version": vouch_kernel::VCL_VERSION,
                 "trusted_dependencies": [
                     format!("vouch-kernel ({})", vouch_kernel::VCL_VERSION),
@@ -2066,6 +2924,8 @@ fn exec_audit(
                 ],
                 "target_digest": adef.digest,
                 "env_digest": admitted.env_digest(),
+                "universal_certificates": universal_certs,
+                "verified_cert_file": verified_cert_file,
                 "closed_goals": closed_goal_results,
                 "unproved_universal_obligations": unproved_obligations,
                 "vcl_definitions": defs_rendered,
@@ -2082,10 +2942,11 @@ fn exec_audit(
             use std::fmt::Write;
             let _ = writeln!(
                 &mut out,
-                "audit {} [admitted in {}, digest={}]",
+                "audit {} [admitted in {}, digest={}, no_cache={}]",
                 target_fn.name,
                 vouch_kernel::VCL_VERSION,
-                &adef.digest[..12]
+                &adef.digest[..12],
+                no_cache
             );
             let _ = writeln!(
                 &mut out,
@@ -2097,6 +2958,19 @@ fn exec_audit(
                 "  execution dependencies (codegen): vouch-vir ({}), vouch-codegen-rust, vouch-rt, rustc",
                 vouch_vir::VIR_VERSION
             );
+            for uc in &universal_certs {
+                let _ = writeln!(
+                    &mut out,
+                    "  universal theorem {}: {} [rules: {}, proof_digest={}]",
+                    uc.theorem_id,
+                    uc.scope,
+                    uc.rules_used.join(", "),
+                    &uc.proof_digest[..12]
+                );
+            }
+            if let Some(cf) = &verified_cert_file {
+                let _ = writeln!(&mut out, "  verified certificate binding: {cf} (OK)");
+            }
             for cg in &closed_goal_results {
                 let _ = writeln!(
                     &mut out,
@@ -2115,6 +2989,115 @@ fn exec_audit(
             }
             for d in &defs_rendered {
                 let _ = writeln!(&mut out, "  {d}");
+            }
+            CliOutcome {
+                exit_code: 0,
+                stdout: out,
+                stderr: String::new(),
+            }
+        }
+    }
+}
+
+fn exec_prove(
+    format: OutputFormat,
+    files: &[PathBuf],
+    proof_path: &Path,
+    cert_out: Option<&Path>,
+    fuel: u64,
+) -> CliOutcome {
+    let sources = match load_source_files(files) {
+        Ok(s) => s,
+        Err(d) => return render_diagnostics(format, None, &[d]),
+    };
+    let (sm, sir_res) = compile(&sources);
+    let module = match sir_res {
+        Ok(m) => m,
+        Err(diags) => return render_diagnostics(format, Some(&sm), &diags),
+    };
+
+    let vpf_src = match fs::read_to_string(proof_path) {
+        Ok(s) => s,
+        Err(e) => {
+            let d = Diagnostic::new(
+                DiagCode::E0001IoOrCli,
+                format!("failed to read proof file '{}': {e}", proof_path.display()),
+                None,
+            );
+            return render_diagnostics(format, Some(&sm), &[d]);
+        }
+    };
+
+    let (compiled, lowered, admitted, certs) =
+        match vouch_proof::prove_vpf(&vpf_src, &module, &sm, fuel) {
+            Ok(res) => res,
+            Err(vouch_proof::ProveError::Kernel(KernelError::GoalBindingMismatch { reason })) => {
+                return render_divergence(format, &reason);
+            }
+            Err(e) => {
+                let d = Diagnostic::new(DiagCode::E0301KernelAdmission, e.to_string(), None);
+                return render_diagnostics(format, Some(&sm), &[d]);
+            }
+        };
+
+    for cert in &certs {
+        if let Err(bind_err) =
+            vouch_proof::verify_universal_cert_binding(cert, &admitted, lowered.target_def, None)
+        {
+            return render_divergence(format, &bind_err);
+        }
+    }
+
+    let mut cert_written: Option<String> = None;
+    if let Some(co) = cert_out {
+        if let Err(e) = vouch_proof::write_universal_certs(co, &certs) {
+            let d = Diagnostic::new(DiagCode::E0001IoOrCli, e, None);
+            return render_diagnostics(format, Some(&sm), &[d]);
+        }
+        cert_written = Some(co.display().to_string());
+    }
+
+    match format {
+        OutputFormat::Json => {
+            let payload = serde_json::json!({
+                "command": "prove",
+                "target": compiled.target_name,
+                "proof_file": proof_path.display().to_string(),
+                "vcl_version": vouch_kernel::VCL_VERSION,
+                "certificates": certs,
+                "cert_out": cert_written,
+                "exit_code": 0,
+            });
+            CliOutcome {
+                exit_code: 0,
+                stdout: serde_json::to_string_pretty(&payload).unwrap() + "\n",
+                stderr: String::new(),
+            }
+        }
+        OutputFormat::Text => {
+            let mut out = String::new();
+            use std::fmt::Write;
+            let _ = writeln!(
+                &mut out,
+                "prove {} [{}] => UniversalProved ({} theorem(s))",
+                compiled.target_name,
+                vouch_kernel::VCL_VERSION,
+                certs.len()
+            );
+            for cert in &certs {
+                let _ = writeln!(
+                    &mut out,
+                    "  theorem {}: {} [target_digest={}, proof_digest={}, rules: {}]",
+                    cert.theorem_id,
+                    cert.scope,
+                    &cert.target_digest[..12],
+                    &cert.proof_digest[..12],
+                    cert.rules_used.join(", ")
+                );
+                let _ = writeln!(&mut out, "    assumptions: {}", cert.assumptions.join("; "));
+            }
+            if let Some(co) = &cert_written {
+                let _ = writeln!(&mut out, "  certificate written: {co}");
             }
             CliOutcome {
                 exit_code: 0,

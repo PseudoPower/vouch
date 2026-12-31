@@ -423,8 +423,10 @@ dependencies = [
  "vouch-front",
  "vouch-kernel",
  "vouch-lower",
+ "vouch-proof",
  "vouch-rt",
  "vouch-sir",
+ "vouch-smt",
  "vouch-vir",
 ]
 
@@ -444,8 +446,10 @@ dependencies = [
  "num-bigint",
  "num-traits",
  "serde",
+ "serde_json",
  "vouch-front",
  "vouch-sir",
+ "vouch-smt",
 ]
 
 [[package]]
@@ -480,6 +484,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "vouch-proof"
+version = "0.1.0"
+dependencies = [
+ "num-bigint",
+ "num-traits",
+ "serde",
+ "serde_json",
+ "vouch-front",
+ "vouch-kernel",
+ "vouch-lower",
+ "vouch-sir",
+]
+
+[[package]]
 name = "vouch-rt"
 version = "0.1.0"
 dependencies = [
@@ -496,6 +514,14 @@ dependencies = [
  "serde",
  "sha2",
  "vouch-front",
+]
+
+[[package]]
+name = "vouch-smt"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -1,0 +1,716 @@
+#![forbid(unsafe_code)]
+
+mod ast;
+mod compiler;
+mod lexer;
+mod lia;
+mod parser;
+
+use std::fmt;
+use std::fs;
+use std::path::Path;
+
+use vouch_front::span::SourceMap;
+use vouch_kernel::{
+    AdmittedEnv, DefId, KernelError, ProofModule, UniversalCertificate, VCL_VERSION, admit_env,
+    check_proof,
+};
+use vouch_lower::{LowerError, LoweredEnv, lower_function_env};
+use vouch_sir::{SirFnId, SirModule};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VpfError {
+    pub message: String,
+    pub line: Option<usize>,
+    pub column: Option<usize>,
+}
+
+impl VpfError {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            line: None,
+            column: None,
+        }
+    }
+
+    pub fn at(message: impl Into<String>, line: usize, column: usize) -> Self {
+        Self {
+            message: message.into(),
+            line: Some(line),
+            column: Some(column),
+        }
+    }
+}
+
+impl fmt::Display for VpfError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match (self.line, self.column) {
+            (Some(l), Some(c)) => write!(f, "vpf error at {l}:{c}: {}", self.message),
+            (Some(l), None) => write!(f, "vpf error at line {l}: {}", self.message),
+            _ => write!(f, "vpf error: {}", self.message),
+        }
+    }
+}
+
+impl std::error::Error for VpfError {}
+
+#[derive(Debug, Clone)]
+pub enum ProveError {
+    Vpf(VpfError),
+    TargetNotFound { name: String },
+    Lower(LowerError),
+    Admit(KernelError),
+    Kernel(KernelError),
+}
+
+impl fmt::Display for ProveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ProveError::Vpf(e) => write!(f, "{e}"),
+            ProveError::TargetNotFound { name } => {
+                write!(f, "proof target function '{name}' not found in module")
+            }
+            ProveError::Lower(e) => write!(f, "lowering failed: {e}"),
+            ProveError::Admit(e) => write!(f, "kernel admission failed: {e}"),
+            ProveError::Kernel(e) => write!(f, "kernel proof verification failed: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for ProveError {}
+
+impl From<VpfError> for ProveError {
+    fn from(err: VpfError) -> Self {
+        ProveError::Vpf(err)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CompiledVpf {
+    pub target_name: String,
+    pub proof_module: ProofModule,
+}
+
+/// Quickly extract the target function name from a `.vpf` header (`proof_module <name> for <target>`).
+pub fn parse_vpf_target(vpf_src: &str) -> Result<String, VpfError> {
+    parser::parse_vpf_target(vpf_src)
+}
+
+/// Resolve a `.vpf` target name against `SirModule`, supporting both direct function names
+/// (e.g. `abs_ok`, `settle_model`, `sum$body`) and `spec` contract names (`sum` -> `sum$body`).
+pub fn resolve_target_fn(module: &SirModule, target_name: &str) -> Option<SirFnId> {
+    if let Some(f) = module.find_function(target_name) {
+        return Some(f.id);
+    }
+    if let Some(c) = module.find_contract(target_name)
+        && let Some(fid) = c.spec_body_fn
+    {
+        return Some(fid);
+    }
+    let body_name = format!("{target_name}$body");
+    module.find_function(&body_name).map(|f| f.id)
+}
+
+/// Parse and compile a `.vpf` proof script into a typed `vouch_kernel::ProofModule`
+/// strictly outside the kernel TCB. Every compiled proof MUST be independently verified
+/// by `vouch_kernel::check_proof`.
+pub fn compile_vpf(
+    vpf_src: &str,
+    module: &SirModule,
+    lowered: &LoweredEnv,
+    admitted: &AdmittedEnv,
+) -> Result<CompiledVpf, VpfError> {
+    let (target_name, proof_module) = compiler::compile_module(vpf_src, module, lowered, admitted)?;
+    Ok(CompiledVpf {
+        target_name,
+        proof_module,
+    })
+}
+
+/// Compile a `.vpf` proof script and serialize the resulting `ProofModule` as canonical JSON.
+pub fn compile_vpf_json(
+    vpf_src: &str,
+    module: &SirModule,
+    lowered: &LoweredEnv,
+    admitted: &AdmittedEnv,
+) -> Result<String, VpfError> {
+    let compiled = compile_vpf(vpf_src, module, lowered, admitted)?;
+    proof_module_to_json(&compiled.proof_module)
+}
+
+/// Serialize a `ProofModule` to deterministic pretty JSON.
+pub fn proof_module_to_json(proof_module: &ProofModule) -> Result<String, VpfError> {
+    serde_json::to_string_pretty(proof_module)
+        .map_err(|e| VpfError::new(format!("failed to serialize ProofModule JSON: {e}")))
+}
+
+/// Deserialize a `ProofModule` from JSON.
+pub fn proof_module_from_json(json: &str) -> Result<ProofModule, VpfError> {
+    serde_json::from_str(json)
+        .map_err(|e| VpfError::new(format!("failed to deserialize ProofModule JSON: {e}")))
+}
+
+/// End-to-end proof pipeline: extract target, lower to VCL, admit in `vouch-kernel`,
+/// compile `.vpf` into primitive `ProofStep` trees, and independently verify via `vouch_kernel::check_proof`.
+pub fn prove_vpf(
+    vpf_src: &str,
+    module: &SirModule,
+    sm: &SourceMap,
+    max_eval_steps: u64,
+) -> Result<
+    (
+        CompiledVpf,
+        LoweredEnv,
+        AdmittedEnv,
+        Vec<UniversalCertificate>,
+    ),
+    ProveError,
+> {
+    let target_name = parse_vpf_target(vpf_src)?;
+    let target_fn_id =
+        resolve_target_fn(module, &target_name).ok_or_else(|| ProveError::TargetNotFound {
+            name: target_name.clone(),
+        })?;
+    let lowered = lower_function_env(module, sm, target_fn_id).map_err(ProveError::Lower)?;
+    let admitted = admit_env(&lowered.env).map_err(ProveError::Admit)?;
+    let compiled = compile_vpf(vpf_src, module, &lowered, &admitted)?;
+    let certs = check_proof(&admitted, &compiled.proof_module, max_eval_steps)
+        .map_err(ProveError::Kernel)?;
+    Ok((compiled, lowered, admitted, certs))
+}
+
+/// Read universal certificates from a `.vcert` JSON file (supports array or single object).
+pub fn read_universal_certs(path: &Path) -> Result<Vec<UniversalCertificate>, String> {
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read certificate file '{}': {e}", path.display()))?;
+    if let Ok(list) = serde_json::from_str::<Vec<UniversalCertificate>>(&raw) {
+        return Ok(list);
+    }
+    if let Ok(single) = serde_json::from_str::<UniversalCertificate>(&raw) {
+        return Ok(vec![single]);
+    }
+    Err(format!(
+        "failed to parse UniversalCertificate JSON from '{}'",
+        path.display()
+    ))
+}
+
+/// Write universal certificates to a `.vcert` JSON file in deterministic pretty format.
+pub fn write_universal_certs(path: &Path, certs: &[UniversalCertificate]) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "failed to create parent directory '{}': {e}",
+                parent.display()
+            )
+        })?;
+    }
+    let json = serde_json::to_string_pretty(certs)
+        .map_err(|e| format!("failed to serialize universal certificates: {e}"))?;
+    fs::write(path, format!("{json}\n"))
+        .map_err(|e| format!("failed to write certificate file '{}': {e}", path.display()))
+}
+
+/// Verify that a `.vcert` `UniversalCertificate` matches the freshly admitted target definition,
+/// environment digest, VCL version, universal scope, and (optionally) proof digest.
+pub fn verify_universal_cert_binding(
+    cert: &UniversalCertificate,
+    admitted: &AdmittedEnv,
+    expected_target_def: DefId,
+    expected_proof_digest: Option<&str>,
+) -> Result<(), String> {
+    if cert.vcl_version != VCL_VERSION {
+        return Err(format!(
+            "certificate VCL version mismatch: cert has '{}', expected '{VCL_VERSION}'",
+            cert.vcl_version
+        ));
+    }
+    if cert.scope != "UniversalProved" {
+        return Err(format!(
+            "certificate scope mismatch: cert has '{}', expected 'UniversalProved'",
+            cert.scope
+        ));
+    }
+    if cert.target_def != expected_target_def {
+        return Err(format!(
+            "certificate target_def mismatch: cert has DefId({}), expected DefId({})",
+            cert.target_def.0, expected_target_def.0
+        ));
+    }
+    let adef = admitted.get(expected_target_def).ok_or_else(|| {
+        format!(
+            "expected target DefId({}) not found in admitted environment",
+            expected_target_def.0
+        )
+    })?;
+    if cert.target_digest != adef.digest {
+        return Err(format!(
+            "certificate target_digest mismatch for '{}': cert has '{}', freshly admitted has '{}'",
+            adef.def.name, cert.target_digest, adef.digest
+        ));
+    }
+    if cert.env_digest != admitted.env_digest() {
+        return Err(format!(
+            "certificate env_digest mismatch: cert has '{}', freshly admitted has '{}'",
+            cert.env_digest,
+            admitted.env_digest()
+        ));
+    }
+    if let Some(expected_pd) = expected_proof_digest
+        && cert.proof_digest != expected_pd
+    {
+        return Err(format!(
+            "certificate proof_digest mismatch: cert has '{}', freshly compiled has '{expected_pd}'",
+            cert.proof_digest
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use vouch_kernel::{ProofStep, ReduceRule, compute_proof_digest};
+    use vouch_sir::compile_single;
+
+    fn workspace_root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("crates dir")
+            .parent()
+            .expect("workspace root")
+            .to_path_buf()
+    }
+
+    fn load_example(rel_vch: &str, rel_vpf: &str) -> (String, String, SourceMap, SirModule) {
+        let root = workspace_root();
+        let vch_path = root.join(rel_vch);
+        let vpf_path = root.join(rel_vpf);
+        let vch_src = fs::read_to_string(&vch_path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", vch_path.display()));
+        let vpf_src = fs::read_to_string(&vpf_path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", vpf_path.display()));
+        let (sm, res) = compile_single(rel_vch, vch_src.clone());
+        let module = res.unwrap_or_else(|diags| panic!("compile {rel_vch} failed: {diags:?}"));
+        (vch_src, vpf_src, sm, module)
+    }
+
+    #[test]
+    fn t22_abs_nonneg_vpf_end_to_end() {
+        let (_vch, vpf_src, sm, module) = load_example(
+            "examples/abs/strict.vch",
+            "examples/abs/proofs/abs_nonneg.vpf",
+        );
+        assert_eq!(parse_vpf_target(&vpf_src).unwrap(), "abs_ok");
+
+        let (compiled, lowered, admitted, certs) =
+            prove_vpf(&vpf_src, &module, &sm, 10_000).expect("abs_nonneg.vpf must verify");
+        assert_eq!(compiled.target_name, "abs_ok");
+        assert_eq!(certs.len(), 1);
+        let cert = &certs[0];
+        assert_eq!(cert.vcl_version, "vcl-k1-v1");
+        assert_eq!(cert.scope, "UniversalProved");
+        assert_eq!(cert.theorem_id, "abs_ok::nonneg");
+        assert_eq!(cert.target_name, "abs_ok");
+        assert!(cert.rules_used.iter().any(|r| r == "DefUnfold"));
+        assert!(cert.rules_used.iter().any(|r| r == "CaseSplit"));
+        assert!(cert.rules_used.iter().any(|r| r == "LinearArith"));
+
+        let expected_pd = compute_proof_digest(&compiled.proof_module);
+        verify_universal_cert_binding(cert, &admitted, lowered.target_def, Some(&expected_pd))
+            .expect("cert binding must verify");
+    }
+
+    #[test]
+    fn t22_sum_concat_vpf_end_to_end() {
+        let (_vch, vpf_src, sm, module) = load_example(
+            "examples/sum/spec_sum.vch",
+            "examples/sum/proofs/sum_concat.vpf",
+        );
+        assert_eq!(parse_vpf_target(&vpf_src).unwrap(), "sum");
+
+        let (compiled, lowered, admitted, certs) =
+            prove_vpf(&vpf_src, &module, &sm, 10_000).expect("sum_concat.vpf must verify");
+        assert_eq!(compiled.target_name, "sum");
+        assert_eq!(certs.len(), 1);
+        let cert = &certs[0];
+        assert_eq!(cert.vcl_version, "vcl-k1-v1");
+        assert_eq!(cert.scope, "UniversalProved");
+        assert_eq!(cert.theorem_id, "sum::concat_additive");
+        assert_eq!(cert.target_name, "sum$body");
+        assert!(cert.rules_used.iter().any(|r| r == "ListInduct"));
+        assert!(cert.rules_used.iter().any(|r| r == "LinearArith"));
+        assert!(cert.rules_used.iter().any(|r| r == "DefUnfold"));
+
+        let expected_pd = compute_proof_digest(&compiled.proof_module);
+        verify_universal_cert_binding(cert, &admitted, lowered.target_def, Some(&expected_pd))
+            .expect("cert binding must verify");
+    }
+
+    #[test]
+    fn t23_settlement_conservation_vpf_end_to_end_and_json_roundtrip() {
+        let (_vch, vpf_src, sm, module) = load_example(
+            "examples/settlement/v1.vch",
+            "examples/settlement/proofs/conservation.vpf",
+        );
+        assert_eq!(parse_vpf_target(&vpf_src).unwrap(), "settle_model");
+
+        let (compiled, lowered, admitted, certs) = prove_vpf(&vpf_src, &module, &sm, 10_000)
+            .expect("settlement/proofs/conservation.vpf must verify end-to-end");
+        assert_eq!(compiled.target_name, "settle_model");
+        assert_eq!(certs.len(), 1);
+        let cert = &certs[0];
+        assert_eq!(cert.vcl_version, "vcl-k1-v1");
+        assert_eq!(cert.scope, "UniversalProved");
+        assert_eq!(cert.theorem_id, "settle_model::conservation");
+        assert_eq!(cert.target_name, "settle_model");
+        assert!(cert.rules_used.iter().any(|r| r == "DefUnfold"));
+        assert!(cert.rules_used.iter().any(|r| r == "MatchSplit"));
+        assert!(cert.rules_used.iter().any(|r| r == "CaseSplit"));
+        assert!(cert.rules_used.iter().any(|r| r == "ListInduct"));
+        assert!(cert.rules_used.iter().any(|r| r == "MapInduct"));
+        assert!(cert.rules_used.iter().any(|r| r == "Rewrite"));
+        assert!(cert.rules_used.iter().any(|r| r == "LinearArith"));
+        assert!(
+            cert.rules_used
+                .iter()
+                .any(|r| r == "StepReduce::MapSumInsertFresh")
+        );
+        assert!(
+            cert.rules_used
+                .iter()
+                .any(|r| r == "StepReduce::MapMapValuesInsert")
+        );
+        assert!(
+            cert.rules_used
+                .iter()
+                .any(|r| r == "StepReduce::MapContainsMapValues")
+        );
+
+        let expected_pd = compute_proof_digest(&compiled.proof_module);
+        verify_universal_cert_binding(cert, &admitted, lowered.target_def, Some(&expected_pd))
+            .expect("cert binding must verify");
+
+        // JSON serialization/deserialization round-trip of ProofModule + kernel re-check
+        let json = compile_vpf_json(&vpf_src, &module, &lowered, &admitted)
+            .expect("compile_vpf_json succeeds");
+        let roundtripped = proof_module_from_json(&json).expect("proof_module_from_json succeeds");
+        assert_eq!(roundtripped, compiled.proof_module);
+        let certs_rt = check_proof(&admitted, &roundtripped, 10_000)
+            .expect("round-tripped ProofModule re-verifies in vouch-kernel");
+        assert_eq!(certs_rt, certs);
+
+        // Certificate file write/read round-trip in temp file
+        let tmp_cert = std::env::temp_dir().join("vouch_proof_test_conservation.vcert");
+        write_universal_certs(&tmp_cert, &certs).expect("write_universal_certs succeeds");
+        let read_back = read_universal_certs(&tmp_cert).expect("read_universal_certs succeeds");
+        let _ = fs::remove_file(&tmp_cert);
+        assert_eq!(read_back, certs);
+    }
+
+    fn corrupt_m1_fresh_hyp(step: &mut ProofStep) -> bool {
+        match step {
+            ProofStep::StepReduce {
+                rule: ReduceRule::MapSumInsertFresh { fresh_hyp },
+                ..
+            } => {
+                *fresh_hyp = "missing_forged_fresh".to_string();
+                true
+            }
+            ProofStep::Sym(s)
+            | ProofStep::BoolTrueIntro(s)
+            | ProofStep::BoolTrueElim(s)
+            | ProofStep::BoolEqElim(s)
+            | ProofStep::BoolEqIntro(s)
+            | ProofStep::AndElimLeft(s)
+            | ProofStep::AndElimRight(s)
+            | ProofStep::ImplIntro { body: s, .. }
+            | ProofStep::ForallIntro { body: s, .. }
+            | ProofStep::ForallElim {
+                forall_proof: s, ..
+            } => corrupt_m1_fresh_hyp(s),
+            ProofStep::Trans(a, b)
+            | ProofStep::AndIntro(a, b)
+            | ProofStep::ModusPonens { imp: a, ant: b }
+            | ProofStep::Contradiction {
+                hyp_a: a, hyp_b: b, ..
+            }
+            | ProofStep::Cut {
+                proof: a, cont: b, ..
+            }
+            | ProofStep::CaseSplit {
+                then_proof: a,
+                else_proof: b,
+                ..
+            }
+            | ProofStep::Rewrite {
+                eq_proof: a,
+                base_proof: b,
+                ..
+            }
+            | ProofStep::ListInduct {
+                base: a, step: b, ..
+            }
+            | ProofStep::MapInduct {
+                base: a, step: b, ..
+            } => corrupt_m1_fresh_hyp(a) || corrupt_m1_fresh_hyp(b),
+            ProofStep::Cong { holes, .. } => holes.iter_mut().any(|(_, s)| corrupt_m1_fresh_hyp(s)),
+            ProofStep::MatchSplit { arms, .. } => {
+                arms.iter_mut().any(|a| corrupt_m1_fresh_hyp(&mut a.proof))
+            }
+            ProofStep::DefUnfold { precond_proofs, .. } => {
+                precond_proofs.iter_mut().any(corrupt_m1_fresh_hyp)
+            }
+            _ => false,
+        }
+    }
+
+    fn corrupt_list_induct_base(step: &mut ProofStep) -> bool {
+        match step {
+            ProofStep::ListInduct { base, .. } => {
+                **base = ProofStep::Refl(vouch_kernel::VclTerm::int_lit(0));
+                true
+            }
+            ProofStep::ForallElim { forall_proof, .. } => corrupt_list_induct_base(forall_proof),
+            ProofStep::ForallIntro { body, .. } | ProofStep::ImplIntro { body, .. } => {
+                corrupt_list_induct_base(body)
+            }
+            ProofStep::Cut { proof, cont, .. } => {
+                corrupt_list_induct_base(proof) || corrupt_list_induct_base(cont)
+            }
+            _ => false,
+        }
+    }
+
+    fn corrupt_map_induct_base(step: &mut ProofStep) -> bool {
+        match step {
+            ProofStep::MapInduct { base, .. } => {
+                **base = ProofStep::Refl(vouch_kernel::VclTerm::int_lit(0));
+                true
+            }
+            ProofStep::ForallElim { forall_proof, .. } => corrupt_map_induct_base(forall_proof),
+            ProofStep::ForallIntro { body, .. } | ProofStep::ImplIntro { body, .. } => {
+                corrupt_map_induct_base(body)
+            }
+            ProofStep::Cut { proof, cont, .. } => {
+                corrupt_map_induct_base(proof) || corrupt_map_induct_base(cont)
+            }
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn t24_destructive_rejections_and_cert_tamper_detection() {
+        // 1a. Dropping `base` case in `.vpf` list_induct -> VpfError
+        let (_vch_sum, vpf_sum, sm_sum, mod_sum) = load_example(
+            "examples/sum/spec_sum.vch",
+            "examples/sum/proofs/sum_concat.vpf",
+        );
+        let dropped_base_vpf = r#"
+            proof_module bad_sum for sum {
+                lemma fold_acc(xs: List<Int>):
+                    forall (acc: Int).
+                        list_fold(xs, acc, @lifted(fold, 0), [])
+                        == acc + list_fold(xs, 0, @lifted(fold, 0), [])
+                by {
+                    list_induct xs {
+                        step (h, t, ih) => {
+                            intro acc;
+                            lia;
+                        }
+                    }
+                }
+            }
+        "#;
+        assert!(matches!(
+            prove_vpf(dropped_base_vpf, &mod_sum, &sm_sum, 10_000),
+            Err(ProveError::Vpf(_))
+        ));
+
+        // 1b. Corrupting compiled `ListInduct.base` in `sum_concat` ProofModule -> KernelError::ProofRejected
+        let (compiled_sum, _low_sum, adm_sum, _) =
+            prove_vpf(&vpf_sum, &mod_sum, &sm_sum, 10_000).unwrap();
+        let mut corrupted_sum = compiled_sum.proof_module.clone();
+        assert!(corrupt_list_induct_base(&mut corrupted_sum.lemmas[0].proof));
+        assert!(matches!(
+            check_proof(&adm_sum, &corrupted_sum, 10_000),
+            Err(KernelError::ProofRejected { .. })
+        ));
+
+        // 2. Corrupting compiled `conservation.vpf` ProofModule to invoke M1 without `fresh` -> KernelError::ProofRejected
+        let (vch_settle, vpf_settle, sm_settle, mod_settle) = load_example(
+            "examples/settlement/v1.vch",
+            "examples/settlement/proofs/conservation.vpf",
+        );
+        let (compiled_settle, low_settle, adm_settle, certs_settle) =
+            prove_vpf(&vpf_settle, &mod_settle, &sm_settle, 10_000).unwrap();
+        let mut corrupted_m1 = compiled_settle.proof_module.clone();
+        assert!(
+            corrupted_m1
+                .lemmas
+                .iter_mut()
+                .any(|l| corrupt_m1_fresh_hyp(&mut l.proof))
+        );
+        assert!(matches!(
+            check_proof(&adm_settle, &corrupted_m1, 10_000),
+            Err(KernelError::ProofRejected { .. })
+        ));
+
+        // 3. Bad explicit `lia` weights (`lia [h_def * 1, h_lt * -1];`) -> rejected by `vouch-kernel`!
+        let (_vch_abs, _vpf_abs, sm_abs, mod_abs) = load_example(
+            "examples/abs/strict.vch",
+            "examples/abs/proofs/abs_nonneg.vpf",
+        );
+        let bad_lia_vpf = r#"
+            proof_module bad_lia for abs_ok {
+                theorem nonneg for abs_ok::nonneg (x: Int):
+                    abs_ok(x) >= 0
+                by {
+                    unfold abs_ok(x) as h_def;
+                    case_split (x < 0) as (h_lt, h_ge) {
+                        true => {
+                            rewrite h_lt in h_def;
+                            reduce_hyp h_def;
+                            lia [h_def * 1, h_lt * -1];
+                        }
+                        false => {
+                            rewrite h_ge in h_def;
+                            reduce_hyp h_def;
+                            lia;
+                        }
+                    }
+                }
+            }
+        "#;
+        assert!(matches!(
+            prove_vpf(bad_lia_vpf, &mod_abs, &sm_abs, 10_000),
+            Err(ProveError::Kernel(KernelError::ProofRejected { .. }))
+        ));
+
+        // 4a. Self-cyclic `use_lemma` -> rejected by `vouch-kernel`!
+        let cyclic_vpf = r#"
+            proof_module bad_cycle for abs_ok {
+                lemma loop_self(x: Int): abs_ok(x) >= 0 by {
+                    apply_lemma loop_self(x);
+                }
+                theorem nonneg for abs_ok::nonneg (x: Int): abs_ok(x) >= 0 by {
+                    apply_lemma loop_self(x);
+                }
+            }
+        "#;
+        assert!(matches!(
+            prove_vpf(cyclic_vpf, &mod_abs, &sm_abs, 10_000),
+            Err(ProveError::Kernel(KernelError::ProofRejected { .. }))
+        ));
+
+        // 4b. Forward `use_lemma` -> rejected by `vouch-kernel`!
+        let forward_vpf = r#"
+            proof_module bad_forward for abs_ok {
+                lemma first_lemma(x: Int): x == x by {
+                    apply_lemma second_lemma(x);
+                }
+                lemma second_lemma(x: Int): x == x by {
+                    refl;
+                }
+                theorem t for abs_ok::t (x: Int): x == x by {
+                    apply_lemma first_lemma(x);
+                }
+            }
+        "#;
+        assert!(matches!(
+            prove_vpf(forward_vpf, &mod_abs, &sm_abs, 10_000),
+            Err(ProveError::Kernel(KernelError::ProofRejected { .. }))
+        ));
+
+        // 5. Mutating `settle_model` source and checking old `.vcert` via `verify_universal_cert_binding` -> Err!
+        let mutated_vch = vch_settle.replace("t.amount <= 0", "t.amount < 0");
+        assert_ne!(mutated_vch, vch_settle);
+        let (sm_mut, res_mut) = compile_single("examples/settlement/v1_mutated.vch", mutated_vch);
+        let mod_mut = res_mut.expect("mutated v1.vch compiles");
+        let target_mut = resolve_target_fn(&mod_mut, "settle_model").unwrap();
+        let low_mut = lower_function_env(&mod_mut, &sm_mut, target_mut).unwrap();
+        let adm_mut = admit_env(&low_mut.env).unwrap();
+
+        let err =
+            verify_universal_cert_binding(&certs_settle[0], &adm_mut, low_mut.target_def, None)
+                .unwrap_err();
+        assert!(
+            err.contains("target_digest mismatch") || err.contains("env_digest mismatch"),
+            "unexpected binding error message: {err}"
+        );
+
+        // Also check proof_digest mismatch fails binding verification
+        let err_pd = verify_universal_cert_binding(
+            &certs_settle[0],
+            &adm_settle,
+            low_settle.target_def,
+            Some("deadbeef"),
+        )
+        .unwrap_err();
+        assert!(err_pd.contains("proof_digest mismatch"));
+
+        // 6. Corrupting `MapInduct.base` in compiled `conservation.vpf` -> KernelError::ProofRejected
+        let mut corrupted_map_base = compiled_settle.proof_module.clone();
+        assert!(corrupt_map_induct_base(
+            &mut corrupted_map_base.lemmas[0].proof
+        ));
+        assert!(matches!(
+            check_proof(&adm_settle, &corrupted_map_base, 10_000),
+            Err(KernelError::ProofRejected { .. })
+        ));
+
+        // 7. Dropping `base` in `map_induct` `.vpf` -> VpfError with line/column
+        let dropped_map_base_vpf = r#"
+            proof_module bad_map_base for settle_model {
+                type Ledger = Map<u64, Int>;
+                lemma bad(m: Ledger): list_sum(map_values(m)) == list_sum(map_values(m)) by {
+                    map_induct m {
+                        step (rest, k, v, fresh, ih) => { refl; }
+                    }
+                }
+            }
+        "#;
+        let Err(ProveError::Vpf(err_vpf)) =
+            prove_vpf(dropped_map_base_vpf, &mod_settle, &sm_settle, 10_000)
+        else {
+            panic!("expected VpfError for missing map_induct base case");
+        };
+        assert!(err_vpf.line.is_some() && err_vpf.column.is_some());
+    }
+
+    #[test]
+    fn t25_compilation_and_certificates_are_byte_deterministic() {
+        for (vch, vpf) in [
+            (
+                "examples/abs/strict.vch",
+                "examples/abs/proofs/abs_nonneg.vpf",
+            ),
+            (
+                "examples/sum/spec_sum.vch",
+                "examples/sum/proofs/sum_concat.vpf",
+            ),
+            (
+                "examples/settlement/v1.vch",
+                "examples/settlement/proofs/conservation.vpf",
+            ),
+        ] {
+            let (_src, vpf_src, sm, module) = load_example(vch, vpf);
+            let (c1, _, _, certs1) = prove_vpf(&vpf_src, &module, &sm, 10_000).unwrap();
+            let (c2, _, _, certs2) = prove_vpf(&vpf_src, &module, &sm, 10_000).unwrap();
+            assert_eq!(
+                proof_module_to_json(&c1.proof_module).unwrap(),
+                proof_module_to_json(&c2.proof_module).unwrap(),
+                "ProofModule JSON must be byte-deterministic for {vpf}"
+            );
+            assert_eq!(
+                serde_json::to_string_pretty(&certs1).unwrap(),
+                serde_json::to_string_pretty(&certs2).unwrap(),
+                "UniversalCertificate JSON must be byte-deterministic for {vpf}"
+            );
+        }
+    }
+}

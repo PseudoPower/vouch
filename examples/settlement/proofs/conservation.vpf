@@ -1,0 +1,457 @@
+// Universal total-balance conservation proof for `settle_model` in `examples/settlement/v1.vch`.
+// Proved from first principles with ZERO ad-hoc business axioms; checked independently by
+// `vouch-kernel` (vcl-k1-v1) using DefUnfold, MatchSplit, CaseSplit, ListInduct, MapInduct,
+// StepReduce (incl. M1-M3), Rewrite, and LinearArith.
+
+proof_module settlement_conservation for settle_model {
+    type Ledger = Map<u64, Int>;
+
+    // Conservative proof-local helper definitions (checked by `vouch-kernel::admit_env`).
+    helper def in_sum_fn(txs: List<Transfer>, id: u64, _bal: Int) -> Int :=
+        list_sum(list_map(list_filter(txs, @lifted(filter, 0), [id]), @lifted(map, 0), []));
+
+    helper def out_sum_fn(txs: List<Transfer>, id: u64, _bal: Int) -> Int :=
+        list_sum(list_map(list_filter(txs, @lifted(filter, 1), [id]), @lifted(map, 1), []));
+
+    helper def indicator_fn(target: u64, amt: Int, id: u64, _bal: Int) -> Int :=
+        if target == id then amt else 0;
+
+    // 1. Linearity of map value summation across `settle_model`'s delta transform.
+    lemma map_sum_linearity(m: Ledger, txs: List<Transfer>):
+        list_sum(map_values(map_map_values(m, @lifted(map_values, 0), [txs])))
+        == list_sum(map_values(m))
+           + list_sum(map_values(map_map_values(m, in_sum_fn, [txs])))
+           - list_sum(map_values(map_map_values(m, out_sum_fn, [txs])))
+    by {
+        map_induct m {
+            base => {
+                reduce;
+                lia;
+            }
+            step (rest, k, v, fresh, ih) => {
+                reduce using fresh;
+                unfold @lifted(map_values, 0)(txs, k, v);
+                unfold in_sum_fn(txs, k, v);
+                unfold out_sum_fn(txs, k, v);
+                lia;
+            }
+        }
+    }
+
+    // 2. Kronecker indicator sum over a ledger without `target` is 0.
+    lemma map_kronecker_absent(m: Ledger, target: u64, amt: Int):
+        map_contains(m, target) == false
+        ==> list_sum(map_values(map_map_values(m, indicator_fn, [target, amt]))) == 0
+    by {
+        map_induct m {
+            base => {
+                intro h_abs;
+                reduce;
+                refl;
+            }
+            step (rest, k, v, fresh, ih) => {
+                intro h_abs;
+                reduce_hyp h_abs;
+                case_split (target == k) as (h_eq, h_ne) {
+                    true => {
+                        rewrite h_eq in h_abs;
+                        reduce_hyp h_abs;
+                        contradiction h_abs;
+                    }
+                    false => {
+                        rewrite h_ne in h_abs;
+                        reduce_hyp h_abs;
+                        mp ih h_abs as h_rest;
+                        reduce using fresh;
+                        unfold indicator_fn(target, amt, k, v);
+                        rewrite h_ne;
+                        reduce;
+                        lia;
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Kronecker indicator sum over a ledger containing `target` is `amt`.
+    lemma map_kronecker_present(m: Ledger, target: u64, amt: Int):
+        map_contains(m, target) == true
+        ==> list_sum(map_values(map_map_values(m, indicator_fn, [target, amt]))) == amt
+    by {
+        map_induct m {
+            base => {
+                intro h_has;
+                reduce_hyp h_has;
+                contradiction h_has;
+            }
+            step (rest, k, v, fresh, ih) => {
+                intro h_has;
+                reduce_hyp h_has;
+                case_split (target == k) as (h_eq, h_ne) {
+                    true => {
+                        reduce using fresh;
+                        rewrite <- h_eq in fresh;
+                        use_lemma map_kronecker_absent(rest, target, amt) as h_abs_imp;
+                        mp h_abs_imp fresh as h_rest;
+                        unfold indicator_fn(target, amt, k, v);
+                        rewrite h_eq;
+                        reduce;
+                        lia;
+                    }
+                    false => {
+                        rewrite h_ne in h_has;
+                        reduce_hyp h_has;
+                        mp ih h_has as h_rest;
+                        reduce using fresh;
+                        unfold indicator_fn(target, amt, k, v);
+                        rewrite h_ne;
+                        reduce;
+                        lia;
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Empty transaction list contributes 0 total credits and 0 total debits.
+    lemma map_in_nil(m: Ledger):
+        list_sum(map_values(map_map_values(m, in_sum_fn, [[]]))) == 0
+    by {
+        map_induct m {
+            base => {
+                reduce;
+                refl;
+            }
+            step (rest, k, v, fresh, ih) => {
+                reduce using fresh;
+                unfold in_sum_fn([], k, v);
+                reduce;
+                lia;
+            }
+        }
+    }
+
+    lemma map_out_nil(m: Ledger):
+        list_sum(map_values(map_map_values(m, out_sum_fn, [[]]))) == 0
+    by {
+        map_induct m {
+            base => {
+                reduce;
+                refl;
+            }
+            step (rest, k, v, fresh, ih) => {
+                reduce using fresh;
+                unfold out_sum_fn([], k, v);
+                reduce;
+                lia;
+            }
+        }
+    }
+
+    // 5. Pointwise & ledger-wide cons decomposition of credits and debits.
+    lemma in_sum_cons_pt(h: Transfer, t: List<Transfer>, k: u64, v: Int):
+        in_sum_fn(cons(h, t), k, v)
+        == indicator_fn(h.to, h.amount, k, v) + in_sum_fn(t, k, v)
+    by {
+        unfold in_sum_fn(cons(h, t), k, v);
+        unfold indicator_fn(h.to, h.amount, k, v);
+        unfold in_sum_fn(t, k, v);
+        reduce;
+        unfold @lifted(filter, 0)(k, h);
+        case_split (h.to == k) as (h_eq, h_ne) {
+            true => {
+                rewrite h_eq;
+                reduce;
+                unfold @lifted(map, 0)(h);
+                lia;
+            }
+            false => {
+                rewrite h_ne;
+                reduce;
+                lia;
+            }
+        }
+    }
+
+    lemma out_sum_cons_pt(h: Transfer, t: List<Transfer>, k: u64, v: Int):
+        out_sum_fn(cons(h, t), k, v)
+        == indicator_fn(h.from, h.amount, k, v) + out_sum_fn(t, k, v)
+    by {
+        unfold out_sum_fn(cons(h, t), k, v);
+        unfold indicator_fn(h.from, h.amount, k, v);
+        unfold out_sum_fn(t, k, v);
+        reduce;
+        unfold @lifted(filter, 1)(k, h);
+        case_split (h.from == k) as (h_eq, h_ne) {
+            true => {
+                rewrite h_eq;
+                reduce;
+                unfold @lifted(map, 1)(h);
+                lia;
+            }
+            false => {
+                rewrite h_ne;
+                reduce;
+                lia;
+            }
+        }
+    }
+
+    lemma map_in_cons(m: Ledger, h: Transfer, t: List<Transfer>):
+        list_sum(map_values(map_map_values(m, in_sum_fn, [cons(h, t)])))
+        == list_sum(map_values(map_map_values(m, indicator_fn, [h.to, h.amount])))
+           + list_sum(map_values(map_map_values(m, in_sum_fn, [t])))
+    by {
+        map_induct m {
+            base => {
+                reduce;
+                lia;
+            }
+            step (rest, k, v, fresh, ih) => {
+                reduce using fresh;
+                use_lemma in_sum_cons_pt(h, t, k, v);
+                lia;
+            }
+        }
+    }
+
+    lemma map_out_cons(m: Ledger, h: Transfer, t: List<Transfer>):
+        list_sum(map_values(map_map_values(m, out_sum_fn, [cons(h, t)])))
+        == list_sum(map_values(map_map_values(m, indicator_fn, [h.from, h.amount])))
+           + list_sum(map_values(map_map_values(m, out_sum_fn, [t])))
+    by {
+        map_induct m {
+            base => {
+                reduce;
+                lia;
+            }
+            step (rest, k, v, fresh, ih) => {
+                reduce using fresh;
+                use_lemma out_sum_cons_pt(h, t, k, v);
+                lia;
+            }
+        }
+    }
+
+    // 6. Single-step specification of the validation loop body (`for t in txs`).
+    lemma for_step_only_rejects(before: Ledger, h: Transfer):
+        forall (r: Outcome).
+            @lifted(for_step, 0)(before, (), h) == Return(r) ==> r == Outcome::Reject
+    by {
+        intro r, h_ret;
+        unfold @lifted(for_step, 0)(before, (), h) in h_ret;
+        reduce_hyp h_ret;
+        case_split (if (if (if (h.amount <= 0) then true else (h.from == h.to))
+                        then true
+                        else (!map_contains(before, h.from)))
+                    then true
+                    else (!map_contains(before, h.to))) as (h_bad, h_ok) {
+            true => {
+                rewrite h_bad in h_ret;
+                reduce_hyp h_ret;
+                inject_ctor h_ret as h_eq;
+                assume h_eq;
+            }
+            false => {
+                rewrite h_ok in h_ret;
+                reduce_hyp h_ret;
+                contradiction h_ret;
+            }
+        }
+    }
+
+    lemma for_step_cont_from(before: Ledger, h: Transfer):
+        @lifted(for_step, 0)(before, (), h) == Continue(())
+        ==> map_contains(before, h.from) == true
+    by {
+        intro h_cont;
+        unfold @lifted(for_step, 0)(before, (), h) in h_cont;
+        reduce_hyp h_cont;
+        case_split map_contains(before, h.from) as (h_has, h_miss) {
+            true => {
+                assume h_has;
+            }
+            false => {
+                rewrite h_miss in h_cont;
+                reduce_hyp h_cont;
+                case_split (if (h.amount <= 0) then true else (h.from == h.to)) as (h_b1, h_b2) {
+                    true => {
+                        rewrite h_b1 in h_cont;
+                        reduce_hyp h_cont;
+                        contradiction h_cont;
+                    }
+                    false => {
+                        rewrite h_b2 in h_cont;
+                        reduce_hyp h_cont;
+                        contradiction h_cont;
+                    }
+                }
+            }
+        }
+    }
+
+    lemma for_step_cont_to(before: Ledger, h: Transfer):
+        @lifted(for_step, 0)(before, (), h) == Continue(())
+        ==> map_contains(before, h.to) == true
+    by {
+        intro h_cont;
+        unfold @lifted(for_step, 0)(before, (), h) in h_cont;
+        reduce_hyp h_cont;
+        case_split map_contains(before, h.to) as (h_has, h_miss) {
+            true => {
+                assume h_has;
+            }
+            false => {
+                rewrite h_miss in h_cont;
+                reduce_hyp h_cont;
+                case_split (if (if (h.amount <= 0) then true else (h.from == h.to))
+                            then true
+                            else (!map_contains(before, h.from))) as (h_b1, h_b2) {
+                    true => {
+                        rewrite h_b1 in h_cont;
+                        reduce_hyp h_cont;
+                        contradiction h_cont;
+                    }
+                    false => {
+                        rewrite h_b2 in h_cont;
+                        reduce_hyp h_cont;
+                        contradiction h_cont;
+                    }
+                }
+            }
+        }
+    }
+
+    // 7. Single valid transfer preserves total credits == total debits.
+    lemma cons_in_eq_out(before: Ledger, h: Transfer, t: List<Transfer>):
+        map_contains(before, h.from) == true
+        ==> map_contains(before, h.to) == true
+        ==> list_sum(map_values(map_map_values(before, in_sum_fn, [t])))
+            == list_sum(map_values(map_map_values(before, out_sum_fn, [t])))
+        ==> list_sum(map_values(map_map_values(before, in_sum_fn, [cons(h, t)])))
+            == list_sum(map_values(map_map_values(before, out_sum_fn, [cons(h, t)])))
+    by {
+        intro h_from, h_to, h_tail;
+        use_lemma map_in_cons(before, h, t);
+        use_lemma map_out_cons(before, h, t);
+        use_lemma map_kronecker_present(before, h.to, h.amount) as h_k_to;
+        mp h_k_to h_to;
+        use_lemma map_kronecker_present(before, h.from, h.amount) as h_k_from;
+        mp h_k_from h_from;
+        lia;
+    }
+
+    // 8. Inductive loop invariants for `fold_until`.
+    lemma fold_until_only_rejects(before: Ledger, txs: List<Transfer>):
+        forall (r: Outcome).
+            fold_until(txs, (), @lifted(for_step, 0), [before]) == Return(r)
+            ==> r == Outcome::Reject
+    by {
+        list_induct txs {
+            base => {
+                intro r, h_ret;
+                reduce_hyp h_ret;
+                contradiction h_ret;
+            }
+            step (h, t, ih) => {
+                match_split @lifted(for_step, 0)(before, (), h) {
+                    Return(r0) as h_step => {
+                        intro r, h_ret;
+                        reduce_hyp h_ret;
+                        rewrite h_step in h_ret;
+                        reduce_hyp h_ret;
+                        inject_ctor h_ret as h_eq;
+                        use_lemma for_step_only_rejects(before, h) as h_fs;
+                        specialize h_fs(r0, h_step) as h_rej;
+                        rewrite h_rej in h_eq;
+                        assume h_eq;
+                    }
+                    Continue(_) as h_step => {
+                        intro r, h_ret;
+                        reduce_hyp h_ret;
+                        rewrite h_step in h_ret;
+                        reduce_hyp h_ret;
+                        specialize ih(r, h_ret);
+                    }
+                }
+            }
+        }
+    }
+
+    lemma fold_until_in_eq_out(before: Ledger, txs: List<Transfer>):
+        fold_until(txs, (), @lifted(for_step, 0), [before]) == Continue(())
+        ==> list_sum(map_values(map_map_values(before, in_sum_fn, [txs])))
+            == list_sum(map_values(map_map_values(before, out_sum_fn, [txs])))
+    by {
+        list_induct txs {
+            base => {
+                intro h_cont;
+                use_lemma map_in_nil(before);
+                use_lemma map_out_nil(before);
+                lia;
+            }
+            step (h, t, ih) => {
+                match_split @lifted(for_step, 0)(before, (), h) {
+                    Return(r0) as h_step => {
+                        intro h_cont;
+                        reduce_hyp h_cont;
+                        rewrite h_step in h_cont;
+                        reduce_hyp h_cont;
+                        contradiction h_cont;
+                    }
+                    Continue(_) as h_step => {
+                        intro h_cont;
+                        reduce_hyp h_cont;
+                        rewrite h_step in h_cont;
+                        reduce_hyp h_cont;
+                        mp ih h_cont as h_tail;
+                        use_lemma for_step_cont_from(before, h) as h_ff;
+                        mp h_ff h_step as h_from;
+                        use_lemma for_step_cont_to(before, h) as h_ft;
+                        mp h_ft h_step as h_to;
+                        use_lemma cons_in_eq_out(before, h, t) as h_cons;
+                        specialize h_cons(h_from, h_to, h_tail);
+                    }
+                }
+            }
+        }
+    }
+
+    // 9. Main theorem: `settle_model` universally conserves total ledger balance.
+    theorem conservation for settle_model::conservation (before: Ledger, txs: List<Transfer>):
+        match settle_model(before, txs) {
+            Commit(after) => after.values().sum() == before.values().sum(),
+            Reject => true,
+        }
+    by {
+        unfold settle_model(before, txs);
+        match_split fold_until(txs, (), @lifted(for_step, 0), [before]) {
+            Return(r) as h_fold => {
+                rewrite h_fold;
+                reduce;
+                use_lemma fold_until_only_rejects(before, txs) as h_only_rej;
+                specialize h_only_rej(r, h_fold) as h_rej;
+                rewrite h_rej;
+                reduce;
+            }
+            Continue(_) as h_fold => {
+                rewrite h_fold;
+                reduce;
+                use_lemma fold_until_in_eq_out(before, txs) as h_io;
+                mp h_io h_fold as h_io_eq;
+                case_split nonnegative(map_map_values(before, @lifted(map_values, 0), [txs])) as (h_nn, h_not_nn) {
+                    true => {
+                        rewrite h_nn;
+                        reduce;
+                        use_lemma map_sum_linearity(before, txs);
+                        lia;
+                    }
+                    false => {
+                        rewrite h_not_nn;
+                        reduce;
+                    }
+                }
+            }
+        }
+    }
+}

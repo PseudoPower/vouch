@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use crate::proof::VclProp;
 use crate::types::*;
 
 /// Format an admitted VCL term directly from the kernel's first-order AST (for `audit --show`).
@@ -99,6 +100,11 @@ pub fn format_term(term: &VclTerm, env: &VclEnv, var_names: &BTreeMap<VarId, Str
                 .collect();
             format!("[{}]", s.join(", "))
         }
+        VclTerm::ListCons { head, tail, .. } => format!(
+            "cons({}, {})",
+            format_term(head, env, var_names),
+            format_term(tail, env, var_names)
+        ),
         VclTerm::MapLit { entries, .. } => {
             let s: Vec<String> = entries
                 .iter()
@@ -396,4 +402,36 @@ pub fn format_def(def: &VclDef, env: &VclEnv) -> String {
         req_str,
         format_term(&def.body, env, &var_names)
     )
+}
+
+/// Format a first-order VCL proposition for audit diagnostics.
+pub fn format_prop(prop: &VclProp, env: &VclEnv, var_names: &BTreeMap<VarId, String>) -> String {
+    match prop {
+        VclProp::Eq(lhs, rhs) => format!(
+            "({} == {})",
+            format_term(lhs, env, var_names),
+            format_term(rhs, env, var_names)
+        ),
+        VclProp::BoolTrue(t) => format_term(t, env, var_names),
+        VclProp::Not(p) => format!("(!{})", format_prop(p, env, var_names)),
+        VclProp::And(a, b) => format!(
+            "({} && {})",
+            format_prop(a, env, var_names),
+            format_prop(b, env, var_names)
+        ),
+        VclProp::Implies(a, b) => format!(
+            "({} ==> {})",
+            format_prop(a, env, var_names),
+            format_prop(b, env, var_names)
+        ),
+        VclProp::Forall { var, ty, body } => {
+            let name = var_names
+                .get(var)
+                .cloned()
+                .unwrap_or_else(|| format!("v${}", var.0));
+            let mut inner = var_names.clone();
+            inner.insert(*var, name.clone());
+            format!("(forall {name}: {ty}. {})", format_prop(body, env, &inner))
+        }
+    }
 }

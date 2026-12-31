@@ -23,6 +23,8 @@ vouch-sir.workspace = true
 vouch-explore.workspace = true
 vouch-lower.workspace = true
 vouch-kernel.workspace = true
+vouch-smt.workspace = true
+vouch-proof.workspace = true
 vouch-vir.workspace = true
 vouch-codegen-rust.workspace = true
 

@@ -1,0 +1,28 @@
+# Explicit finite domain covering empty_batch, split_two, and swap_neighbors pairs
+# for `vouch probe examples/settlement/v1.vch --target settle --domain examples/settlement/small_cross.toml --solve-cross-laws`.
+
+[[inputs]]
+before = [{ id = 1, balance = 2 }, { id = 2, balance = 0 }]
+txs = []
+
+[[inputs]]
+before = [{ id = 1, balance = 2 }, { id = 2, balance = 0 }]
+txs = [{ from = 1, to = 2, amount = 2 }]
+
+[[inputs]]
+before = [{ id = 1, balance = 2 }, { id = 2, balance = 0 }]
+txs = [{ from = 1, to = 2, amount = 1 }, { from = 1, to = 2, amount = 1 }]
+
+[[inputs]]
+before = [{ id = 1, balance = 2 }, { id = 2, balance = 0 }]
+txs = [{ from = 1, to = 2, amount = 1 }, { from = 2, to = 1, amount = 1 }]
+
+[[inputs]]
+before = [{ id = 1, balance = 2 }, { id = 2, balance = 0 }]
+txs = [{ from = 2, to = 1, amount = 1 }, { from = 1, to = 2, amount = 1 }]
+
+[outputs]
+variants = ["Reject", "Commit"]
+ledger_keys = [1, 2]
+balance_min = 0
+balance_max = 2

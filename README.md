@@ -4,19 +4,21 @@
 
 Vouch 面向需要明确行为保证的业务核心。人类审查允许的结果和关键场景，AI 可以生成候选模型、生产实现和证明。工具按性质说明检查了什么、依赖哪些假设、还缺哪些证据。
 
-**Design v5 · S0/K0 + S1.1/K1.0** · 当前仓库已包含完整的设计评审文档与可运行的 9-crate Rust 工作区（`vouch-front`、`vouch-sir`、`vouch-explore`、`vouch-lower`、`vouch-kernel`、`vouch-vir`、`vouch-codegen-rust`、`vouch-rt`、`vouch-cli`）。
+**Design v5 · S0/K0 + S1/K1** · 当前仓库已包含完整的设计评审文档与可运行的 11-crate Rust 工作区（`vouch-front`、`vouch-sir`、`vouch-smt`、`vouch-explore`、`vouch-lower`、`vouch-kernel`、`vouch-proof`、`vouch-vir`、`vouch-codegen-rust`、`vouch-rt`、`vouch-cli`）。
 
 ## 快速运行
 
 ```sh
 cargo test --workspace
 cargo run -p vouch-cli -- probe examples/abs/loose.vch --target abs --input 'x=-1' --output '0..=2'
-cargo run -p vouch-cli -- check examples/settlement/v1.vch --target settle_model --decisions examples/settlement/decisions --kernel
+cargo run -p vouch-cli -- probe examples/settlement/v1.vch --target settle --domain examples/settlement/small_cross.toml --solve-cross-laws
 cargo run -p vouch-cli -- check examples/settlement/v1.vch examples/settlement/fast.vch --target settle_batch_no_rollback --decisions examples/settlement/decisions
+cargo run -p vouch-cli -- falsify examples/settlement/v1.vch examples/settlement/fast.vch --target settle_batch_no_rollback --decisions examples/settlement/decisions --corpus target/corpus/settlement.vcases.json
 cargo run -p vouch-cli -- check examples/settlement/v1.vch examples/settlement/fast.vch --target settle_batch --decisions examples/settlement/decisions --kernel
 cargo run -p vouch-cli -- codegen examples/settlement/v1.vch examples/settlement/fast.vch --target rust -o target/gen/settlement_fast.rs
-cargo run -p vouch-cli -- diff --semantic examples/settlement/v1.vch examples/settlement/gross.vch --target settle_model --decisions examples/settlement/decisions
-cargo run -p vouch-cli -- audit --show settle_batch --decisions examples/settlement/decisions examples/settlement/v1.vch examples/settlement/fast.vch
+cargo run -p vouch-cli -- diff --semantic --contracts examples/abs/loose.vch examples/abs/strict.vch --target abs --input 'x=-2..=2' --output '-2..=2'
+cargo run -p vouch-cli -- prove examples/settlement/v1.vch --proof examples/settlement/proofs/conservation.vpf --cert-out target/certs/settlement_conservation.vcert
+cargo run -p vouch-cli -- audit --no-cache --proof examples/settlement/proofs/conservation.vpf --cert target/certs/settlement_conservation.vcert examples/settlement/v1.vch
 ```
 
 ## 一份契约，两种写法
@@ -40,7 +42,8 @@ spec sum(xs: List<Int>) -> Int {
 ## 文档
 
 - [MVP 架构设计 v5 · Contract-first](docs/mvp-architecture.md) — 对外语义、观察完整性与证据边界
-- [S1/K1 实施计划 · 状态适配、VIR 与安全 Rust 代码生成](docs/s1-k1-implementation-plan.md) — `inout`、`implements ... via`、`AdapterOk` 自动保持、`K1.0` 状态双算与 `VIR → Rust` 三路对拍
+- [S1.2/K1.1 实施计划 · 反例缩减、有限行为表求解与 `.vpf` 证明小核](docs/s1-k1-part2-implementation-plan.md) — `vouch falsify`、纯 Rust CDCL 行为表、契约级精化 `diff`、`vcl-k1-v1` 归纳证明小核与清结算守恒全称证明
+- [S1.1/K1.0 实施计划 · 状态适配、VIR 与安全 Rust 代码生成](docs/s1-k1-implementation-plan.md) — `inout`、`implements ... via`、`AdapterOk` 自动保持、`K1.0` 状态双算与 `VIR → Rust` 三路对拍
 - [S0/K0 演示说明与 K0 小核规则](docs/s0-k0-walkthrough-and-k0-rules.md) — 从干净检出开始的复现命令、退出码、小核准入求值规则与未覆盖语义边界
 - [S0/K0 原型实施计划](docs/s0-k0-implementation-plan.md) — 从整数绝对值到三条清结算裁决，含任务依赖、命令与验收矩阵
 - [第五轮评审 · 验证条件也要经得起修改](docs/design-r5-review.md) — 回应 R4，附弱守卫和丢失提前返回的变异实验
@@ -49,4 +52,4 @@ spec sum(xs: List<Int>) -> Int {
 - [第二轮评审 · 接上 Spec-First 与可信小核的断点](docs/design-r2-review.md) — 抽象契约、逻辑准入与证据分层
 - [第一轮评审 · 让 Spec 成为第一等开发产物](docs/mvp-architecture-review.md) — 清结算场景、规约探索与语义差异
 
-当前已完成 S0/K0 与 S1.1/K1.0（含 `inout`、`implements ... via`、`AdapterOk` 自动账本保持、`K1.0` 闭合双算及 `SIR → VIR → 安全 Rust` 三路对拍）。SAT/SMT 跨输入行为表、`.vpf` 全称结构归纳留待 S1.2/K1.1，运行时 Witness 隔离与回退包装壳留待 S2/K2。
+当前已完成完整的 **S0/K0 + S1/K1** 里程碑（含 `inout`、`implements ... via`、`AdapterOk` 自动账本保持、`VIR → 安全 Rust` 三路对拍、有序反例缩减与语料库、内置纯 Rust CDCL 有限行为表求解、契约级精化 `diff`、以及零特设公理的 `vcl-k1-v1` `.vpf` 全称证明小核与 `settle_model::conservation` 证书）。运行时 Witness 隔离（CoW/Delta Overlay）、原子提交/回退包装壳与 Alethe 外部证明重建留待 S2/K2。
