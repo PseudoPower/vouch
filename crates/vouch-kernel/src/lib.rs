@@ -6428,4 +6428,408 @@ mod tests {
             }) if caller == "map_all" && callee == "inv_nonzero"
         ));
     }
+
+    #[test]
+    fn k1_2_2_stage_c_all_five_combinators_preconditions_and_empty_collection_proofs() {
+        let d = VarId(0);
+        let x = VarId(1);
+        let s = VarId(2);
+        let k = VarId(3);
+        let v = VarId(4);
+
+        let d_ne_zero = || bin(VclBinOp::Ne, VclTerm::var(d), VclTerm::u64_lit(0));
+        let elem_ne_zero = || bin(VclBinOp::Ne, VclTerm::var(x), VclTerm::u64_lit(0));
+
+        // 1. ListMap callback `cb_map(d, x) requires d != 0u64 { x / d }`
+        let cb_map = VclDef {
+            id: DefId(0),
+            name: "cb_map".to_string(),
+            version: None,
+            params: vec![
+                (d, "d".to_string(), VclType::U64),
+                (x, "x".to_string(), VclType::U64),
+            ],
+            ret_ty: VclType::U64,
+            requires: Some(d_ne_zero()),
+            body: bin(VclBinOp::Div, VclTerm::var(x), VclTerm::var(d)),
+            origin: None,
+        };
+        // 2. ListFilter callback `cb_filter(d, x) requires d != 0u64 { x % d == 0u64 }`
+        let cb_filter = VclDef {
+            id: DefId(1),
+            name: "cb_filter".to_string(),
+            version: None,
+            params: vec![
+                (d, "d".to_string(), VclType::U64),
+                (x, "x".to_string(), VclType::U64),
+            ],
+            ret_ty: VclType::Bool,
+            requires: Some(d_ne_zero()),
+            body: bin(
+                VclBinOp::Eq,
+                bin(VclBinOp::Mod, VclTerm::var(x), VclTerm::var(d)),
+                VclTerm::u64_lit(0),
+            ),
+            origin: None,
+        };
+        // 3. ListFold callback `cb_fold(d, acc, x) requires d != 0u64 { acc + (x / d) }` (Int acc)
+        let cb_fold = VclDef {
+            id: DefId(2),
+            name: "cb_fold".to_string(),
+            version: None,
+            params: vec![
+                (d, "d".to_string(), VclType::U64),
+                (s, "acc".to_string(), VclType::U64),
+                (x, "x".to_string(), VclType::U64),
+            ],
+            ret_ty: VclType::U64,
+            requires: Some(d_ne_zero()),
+            body: bin(VclBinOp::Div, VclTerm::var(x), VclTerm::var(d)),
+            origin: None,
+        };
+        // 4. FoldUntil callback `cb_until(d, state, x) requires d != 0u64 { Continue(x / d) }`
+        let cb_until = VclDef {
+            id: DefId(3),
+            name: "cb_until".to_string(),
+            version: None,
+            params: vec![
+                (d, "d".to_string(), VclType::U64),
+                (s, "state".to_string(), VclType::U64),
+                (x, "x".to_string(), VclType::U64),
+            ],
+            ret_ty: VclType::Step {
+                ret_ty: Box::new(VclType::U64),
+                state_ty: Box::new(VclType::U64),
+            },
+            requires: Some(d_ne_zero()),
+            body: VclTerm::StepContinue {
+                ret_ty: VclType::U64,
+                state_ty: VclType::U64,
+                state: Box::new(bin(VclBinOp::Div, VclTerm::var(x), VclTerm::var(d))),
+                origin: None,
+            },
+            origin: None,
+        };
+        // 5. MapMapValues callback `cb_mv(d, k, v) requires d != 0u64 { v / d }`
+        let cb_mv = VclDef {
+            id: DefId(4),
+            name: "cb_mv".to_string(),
+            version: None,
+            params: vec![
+                (d, "d".to_string(), VclType::U64),
+                (k, "k".to_string(), VclType::U64),
+                (v, "v".to_string(), VclType::U64),
+            ],
+            ret_ty: VclType::U64,
+            requires: Some(d_ne_zero()),
+            body: bin(VclBinOp::Div, VclTerm::var(v), VclTerm::var(d)),
+            origin: None,
+        };
+        // Element-dependent callback: `cb_elem_req(d, x) requires x != 0u64` (MUST ALWAYS REJECT!)
+        let cb_elem_req = VclDef {
+            id: DefId(5),
+            name: "cb_elem_req".to_string(),
+            version: None,
+            params: vec![
+                (d, "d".to_string(), VclType::U64),
+                (x, "x".to_string(), VclType::U64),
+            ],
+            ret_ty: VclType::U64,
+            requires: Some(elem_ne_zero()),
+            body: bin(VclBinOp::Div, VclTerm::var(d), VclTerm::var(x)),
+            origin: None,
+        };
+
+        let sample_list = || VclTerm::ListLit {
+            elem_ty: VclType::U64,
+            items: vec![VclTerm::u64_lit(8)],
+            origin: None,
+        };
+        let sample_map = || VclTerm::MapLit {
+            key_ty: VclType::U64,
+            val_ty: VclType::U64,
+            entries: vec![(VclTerm::u64_lit(1), VclTerm::u64_lit(8))],
+            origin: None,
+        };
+
+        let make_combinator = |kind: usize, arg: VclTerm| -> (VclTerm, VclType) {
+            match kind {
+                0 => (
+                    VclTerm::ListMap {
+                        list: Box::new(sample_list()),
+                        map_def: DefId(0),
+                        env_args: vec![arg],
+                        origin: None,
+                    },
+                    VclType::List(Box::new(VclType::U64)),
+                ),
+                1 => (
+                    VclTerm::ListFilter {
+                        list: Box::new(sample_list()),
+                        pred_def: DefId(1),
+                        env_args: vec![arg],
+                        origin: None,
+                    },
+                    VclType::List(Box::new(VclType::U64)),
+                ),
+                2 => (
+                    VclTerm::ListFold {
+                        coll: Box::new(sample_list()),
+                        init: Box::new(VclTerm::u64_lit(0)),
+                        step_def: DefId(2),
+                        env_args: vec![arg],
+                        origin: None,
+                    },
+                    VclType::U64,
+                ),
+                3 => (
+                    VclTerm::FoldUntil {
+                        coll: Box::new(sample_list()),
+                        init: Box::new(VclTerm::u64_lit(0)),
+                        step_def: DefId(3),
+                        env_args: vec![arg],
+                        origin: None,
+                    },
+                    VclType::Step {
+                        ret_ty: Box::new(VclType::U64),
+                        state_ty: Box::new(VclType::U64),
+                    },
+                ),
+                _ => (
+                    VclTerm::MapMapValues {
+                        map: Box::new(sample_map()),
+                        map_def: DefId(4),
+                        env_args: vec![arg],
+                        origin: None,
+                    },
+                    VclType::Map(Box::new(VclType::U64), Box::new(VclType::U64)),
+                ),
+            }
+        };
+
+        let base_cbs = vec![cb_map, cb_filter, cb_fold, cb_until, cb_mv, cb_elem_req];
+
+        for kind in 0..5 {
+            // (a) Constant capture 2u64 -> admitted & evaluates cleanly
+            let (body_ok, ret_ty) = make_combinator(kind, VclTerm::u64_lit(2));
+            let mut defs = base_cbs.clone();
+            defs.push(VclDef {
+                id: DefId(10),
+                name: format!("ok_const_{kind}"),
+                version: None,
+                params: vec![],
+                ret_ty: ret_ty.clone(),
+                requires: None,
+                body: body_ok,
+                origin: None,
+            });
+            let env = admit_env(&VclEnv {
+                defs,
+                ..Default::default()
+            })
+            .unwrap_or_else(|e| panic!("combinator {kind} with const 2 must admit: {e}"));
+            let (val, _) = eval_closed(
+                &env,
+                &VclTerm::Call {
+                    callee: DefId(10),
+                    args: vec![],
+                    origin: None,
+                },
+                1000,
+            )
+            .unwrap();
+            match kind {
+                0 => assert_eq!(
+                    val,
+                    VclValue::List {
+                        elem_ty: VclType::U64,
+                        items: vec![VclValue::U64(4)]
+                    }
+                ),
+                1 => assert_eq!(
+                    val,
+                    VclValue::List {
+                        elem_ty: VclType::U64,
+                        items: vec![VclValue::U64(8)]
+                    }
+                ),
+                2 => assert_eq!(val, VclValue::U64(4)),
+                3 => assert_eq!(
+                    val,
+                    VclValue::Step {
+                        ret_ty: VclType::U64,
+                        state_ty: VclType::U64,
+                        is_return: false,
+                        payload: Box::new(VclValue::U64(4)),
+                    }
+                ),
+                _ => {
+                    let mut exp = std::collections::BTreeMap::new();
+                    exp.insert(VclValue::U64(1), VclValue::U64(4));
+                    assert_eq!(
+                        val,
+                        VclValue::Map {
+                            key_ty: VclType::U64,
+                            val_ty: VclType::U64,
+                            entries: exp,
+                        }
+                    );
+                }
+            }
+
+            // (b) Guarded variable capture `requires p != 0u64` -> admitted
+            let p_var = VarId(99);
+            let (body_guarded, _) = make_combinator(kind, VclTerm::var(p_var));
+            let mut defs_g = base_cbs.clone();
+            defs_g.push(VclDef {
+                id: DefId(10),
+                name: format!("ok_guarded_{kind}"),
+                version: None,
+                params: vec![(p_var, "p".to_string(), VclType::U64)],
+                ret_ty: ret_ty.clone(),
+                requires: Some(bin(VclBinOp::Ne, VclTerm::var(p_var), VclTerm::u64_lit(0))),
+                body: body_guarded,
+                origin: None,
+            });
+            admit_env(&VclEnv {
+                defs: defs_g,
+                ..Default::default()
+            })
+            .unwrap_or_else(|e| panic!("combinator {kind} with guarded capture must admit: {e}"));
+
+            // (c) Zero capture -> REJECTED with UnresolvedCalleePrecondition
+            let (body_zero, _) = make_combinator(kind, VclTerm::u64_lit(0));
+            let mut defs_z = base_cbs.clone();
+            defs_z.push(VclDef {
+                id: DefId(10),
+                name: format!("bad_zero_{kind}"),
+                version: None,
+                params: vec![],
+                ret_ty,
+                requires: None,
+                body: body_zero,
+                origin: None,
+            });
+            assert!(
+                matches!(
+                    admit_env(&VclEnv {
+                        defs: defs_z,
+                        ..Default::default()
+                    }),
+                    Err(KernelError::UnresolvedCalleePrecondition { .. })
+                ),
+                "combinator {kind} with zero capture must be rejected"
+            );
+        }
+
+        // (d) Dynamic element-dependent precondition MUST NOT inherit outer caller variable with SAME VarId(1)!
+        let mut defs_same_id = base_cbs.clone();
+        defs_same_id.push(VclDef {
+            id: DefId(10),
+            name: "bad_outer_var_clash".to_string(),
+            version: None,
+            params: vec![(x, "x".to_string(), VclType::U64)],
+            ret_ty: VclType::List(Box::new(VclType::U64)),
+            requires: Some(bin(VclBinOp::Ne, VclTerm::var(x), VclTerm::u64_lit(0))),
+            body: VclTerm::ListMap {
+                list: Box::new(sample_list()),
+                map_def: DefId(5), // requires dynamic elem `VarId(1) != 0u64`
+                env_args: vec![VclTerm::u64_lit(2)],
+                origin: None,
+            },
+            origin: None,
+        });
+        assert!(matches!(
+            admit_env(&VclEnv {
+                defs: defs_same_id,
+                ..Default::default()
+            }),
+            Err(KernelError::UnresolvedCalleePrecondition { .. })
+        ));
+
+        // (e) Proof-level empty-collection StepReduce & Refl:
+        //     - `ListMap([], cb_map, [1u64 / 0u64]) -> []` MUST be rejected (cannot drop undefined capture)!
+        //     - `ListMap([], cb_map, [0u64]) -> []` MUST be rejected (violates cb_map requires)!
+        //     - `ListMap([], cb_map, [2u64]) -> []` MUST succeed and agree with eval_closed!
+        let env_cbs = admit_env(&VclEnv {
+            defs: base_cbs,
+            ..Default::default()
+        })
+        .unwrap();
+        let empty_u64 = VclTerm::ListLit {
+            elem_ty: VclType::U64,
+            items: vec![],
+            origin: None,
+        };
+        let bad_capture_div0 = VclTerm::ListMap {
+            list: Box::new(empty_u64.clone()),
+            map_def: DefId(0),
+            env_args: vec![bin(VclBinOp::Div, VclTerm::u64_lit(1), VclTerm::u64_lit(0))],
+            origin: None,
+        };
+        let bad_capture_zero = VclTerm::ListMap {
+            list: Box::new(empty_u64.clone()),
+            map_def: DefId(0),
+            env_args: vec![VclTerm::u64_lit(0)],
+            origin: None,
+        };
+        let good_capture_two = VclTerm::ListMap {
+            list: Box::new(empty_u64.clone()),
+            map_def: DefId(0),
+            env_args: vec![VclTerm::u64_lit(2)],
+            origin: None,
+        };
+
+        for (label, from_term, expect_ok) in [
+            ("div0_capture", bad_capture_div0, false),
+            ("zero_capture", bad_capture_zero, false),
+            ("two_capture", good_capture_two, true),
+        ] {
+            let pm_reduce = ProofModule {
+                module_name: format!("m_red_{label}"),
+                helper_defs: vec![],
+                lemmas: vec![],
+                theorems: vec![TheoremDecl {
+                    theorem_id: format!("cb_map::red_{label}"),
+                    target_def: DefId(0),
+                    expected_target_digest: None,
+                    params: vec![],
+                    statement: VclProp::Eq(from_term.clone(), empty_u64.clone()),
+                    proof: ProofStep::StepReduce {
+                        from: from_term.clone(),
+                        to: empty_u64.clone(),
+                        rule: ReduceRule::ListMapNil,
+                    },
+                }],
+            };
+            let pm_refl = ProofModule {
+                module_name: format!("m_refl_{label}"),
+                helper_defs: vec![],
+                lemmas: vec![],
+                theorems: vec![TheoremDecl {
+                    theorem_id: format!("cb_map::refl_{label}"),
+                    target_def: DefId(0),
+                    expected_target_digest: None,
+                    params: vec![],
+                    statement: VclProp::Eq(from_term.clone(), from_term.clone()),
+                    proof: ProofStep::Refl(from_term.clone()),
+                }],
+            };
+            assert_eq!(
+                check_proof(&env_cbs, &pm_reduce, 1000).is_ok(),
+                expect_ok,
+                "StepReduce case '{label}'"
+            );
+            assert_eq!(
+                check_proof(&env_cbs, &pm_refl, 1000).is_ok(),
+                expect_ok,
+                "Refl case '{label}'"
+            );
+            if expect_ok {
+                let (lv, _) = eval_closed(&env_cbs, &from_term, 1000).unwrap();
+                let (rv, _) = eval_closed(&env_cbs, &empty_u64, 1000).unwrap();
+                assert_eq!(lv, rv);
+            }
+        }
+    }
 }

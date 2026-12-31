@@ -4,13 +4,14 @@
 
 Vouch 面向需要明确行为保证的业务核心。人类审查允许的结果和关键场景，AI 可以生成候选模型、生产实现和证明。工具按性质说明检查了什么、依赖哪些假设、还缺哪些证据。
 
-**Design v5 · S0/K0 + S1/K1 + K1.2 (`vcl-k1-v2`)** · 当前仓库已包含完整的设计评审文档与可运行的 11-crate Rust 工作区（`vouch-front`、`vouch-sir`、`vouch-smt`、`vouch-explore`、`vouch-lower`、`vouch-kernel`、`vouch-proof`、`vouch-vir`、`vouch-codegen-rust`、`vouch-rt`、`vouch-cli`）。
+**Design v5 · S0/K0 + S1/K1 + K1.2.2 (`vcl-k1-v2`)** · 当前仓库已包含完整的设计评审文档与可运行的 11-crate Rust 工作区（`vouch-front`、`vouch-sir`、`vouch-smt`、`vouch-explore`、`vouch-lower`、`vouch-kernel`、`vouch-proof`、`vouch-vir`、`vouch-codegen-rust`、`vouch-rt`、`vouch-cli`）。
 
-> **K1.2.1 可靠性复审**　[基线 `95dee61`](docs/k1.2.1-lowering-review.md) 中，值块里的无值条件语句可能被丢弃，初始化式中单个分支的 `return` 也可能失去提前退出语义。两种情况下，`falsify` 找到反例后，`prove` 与 `audit --no-cache` 仍可能将同一条 Law 记为已证明。建议暂停用受影响程序的证书验收源码 Law。修复与验收见 [K1.2.2 实施计划](docs/k1.2.2-implementation-plan.md)。
->
-> [T26–T34](crates/vouch-cli/tests/kernel_soundness_review.rs) 和 [K1.2.1 定义域回归](crates/vouch-cli/tests/k1_2_1_definedness_review.rs) 已通过。[T35–T39](crates/vouch-cli/tests/k121_review.rs) 中有四项已知失败暂时忽略。运行 `cargo test --locked -p vouch-cli --test k121_review -- --include-ignored` 可复现全部五项。
+> **评审基线与回归状态**　针对 K1.1（基线 `0737fc2`，[评审报告](docs/k1.1-kernel-review.md)）与 K1.2.1（基线 `95dee61`，[复审报告](docs/k1.2.1-lowering-review.md)）发现的问题，[K1.2.2 实施计划](docs/k1.2.2-implementation-plan.md) 已完成并验收：[T26–T34](crates/vouch-cli/tests/kernel_soundness_review.rs)、[K1.2.1 定义域回归](crates/vouch-cli/tests/k1_2_1_definedness_review.rs) 与 [T35–T39](crates/vouch-cli/tests/k121_review.rs) 全部默认运行并通过（`k121_review`：`5 passed, 0 failed, 0 ignored`）。
 
-**验证范围**　把 VCL 结论解释为源码 Contract/Law 仍依赖 `vouch-front`、`vouch-sir`、`vouch-lower` 与 `vouch-kernel`（`vcl-k1-v2`）的正确性。首批源码自动义务支持确定性、同签名、单点、无 `via`/`inout` 的 Law，已覆盖 `settle_model::conservation`。跨输入、`@nondet`、`via`、`inout` 与 `ensures` 仍保留待证并在 `audit` 中显式列明原因。
+**验证范围与已知受限边界**　把 VCL 结论解释为源码 Contract/Law 仍依赖 `vouch-front`、`vouch-sir`、`vouch-lower` 与 `vouch-kernel`（`vcl-k1-v2`）的正确性；回归套件验证已知反例，但不构成前端与降级器的形式化正确性证明。当前明确受限并采取**默认拒绝（fail-closed）**的边界包括：
+- **控制流**：`match` 守卫内部提前 `return`、跨越闭包或量词边界的 `return` 均会在降级阶段拒绝并返回带源码 `Span` 的错误；
+- **高阶回调前提**：五类组合子（`ListMap`、`ListFilter`、`ListFold`、`FoldUntil`、`MapMapValues`）支持在调用点利用捕获实参与路径事实消解回调 `requires`，依赖未知动态元素参数的前提一律保留未决并拒绝准入（`UnresolvedCalleePrecondition`）；
+- **自动义务范围**：首批源码自动义务支持确定性、同签名、单点、无 `via`/`inout` 的 Law，已覆盖 `settle_model::conservation`；跨输入、`@nondet`、`via`、`inout` 与 `ensures` 仍保留待证并在 `audit` 中显式列明原因。
 
 ### 从 `vcl-k1-v1` 迁移证书
 
@@ -73,4 +74,4 @@ spec sum(xs: List<Int>) -> Int {
 - [第二轮评审 · 接上 Spec-First 与可信小核的断点](docs/design-r2-review.md) — 抽象契约、逻辑准入与证据分层
 - [第一轮评审 · 让 Spec 成为第一等开发产物](docs/mvp-architecture-review.md) — 清结算场景、规约探索与语义差异
 
-当前已完成完整的 **S0/K0 + S1/K1 + K1.2 (`vcl-k1-v2`)** 里程碑（含 `inout`、`implements ... via`、`AdapterOk` 自动账本保持、`VIR → 安全 Rust` 三路对拍、有序反例缩减与语料库、内置纯 Rust CDCL 有限行为表求解、契约级精化 `diff`、以及零特设公理且绑定独立源码 `ProofObligation` 的 `vcl-k1-v2` `.vpf` 全称证明小核与 `settle_model::conservation` 证书）。运行时 Witness 隔离（CoW/Delta Overlay）、原子提交/回退包装壳、跨输入/`via`/`inout` 通用义务与 Alethe 外部证明重建留待 S2/K2。
+当前已完成完整的 **S0/K0 + S1/K1 + K1.2.2 (`vcl-k1-v2`)** 里程碑（含 `inout`、`implements ... via`、`AdapterOk` 自动账本保持、`VIR → 安全 Rust` 三路对拍、有序反例缩减与语料库、内置纯 Rust CDCL 有限行为表求解、契约级精化 `diff`、以及零特设公理且绑定独立源码 `ProofObligation` 的 `vcl-k1-v2` `.vpf` 全称证明小核与 `settle_model::conservation` 证书）。运行时 Witness 隔离（CoW/Delta Overlay）、原子提交/回退包装壳、跨输入/`via`/`inout` 通用义务与 Alethe 外部证明重建留待 S2/K2。

@@ -1004,4 +1004,75 @@ mod tests {
             "expected legacy migration error, got: {err}"
         );
     }
+
+    #[test]
+    fn k1_2_2_stage_d_lifted_wraparound_zero_occupied_validation_and_determinism() {
+        use vouch_kernel::DefId;
+        use vouch_sir::{SirFnId, compile_single};
+
+        let (sm, res) = compile_single(
+            "wrap_zero_occ.vch",
+            r#"
+            total fn keep_zero(x: Int) -> Int { x }
+            total fn g(xs: List<Int>) -> List<Int> { xs.map(|x| x + 1).map(|y| y + 2) }
+            "#,
+        );
+        let mut module = res.unwrap();
+        // Occupy DefId(0) with `keep_zero`, put `g` at `u32::MAX - 1000` so the two lifted
+        // map closures allocate `DefId(u32::MAX)` then wrap past 0 to `DefId(1)`.
+        module.functions[0].id = SirFnId(0);
+        module.functions[1].id = SirFnId(u32::MAX - 1000);
+        let low = lower_function_env(&module, &sm, SirFnId(u32::MAX - 1000)).unwrap();
+        assert_eq!(low.lifted_by_kind["map"], vec![DefId(u32::MAX), DefId(1)]);
+        let adm = admit_env(&low.env).unwrap();
+
+        let script = r#"proof_module p for g {
+            theorem first for g::first (): @lifted(map, 0)(0) == 1 by { eval_eq; }
+            theorem second for g::second (): @lifted(map, 1)(0) == 2 by { eval_eq; }
+        }"#;
+        let c1 = compile_vpf(script, &module, &low, &adm).unwrap();
+        let c2 = compile_vpf(script, &module, &low, &adm).unwrap();
+        let certs1 = check_proof(&adm, &c1.proof_module, 1000).unwrap();
+        let certs2 = check_proof(&adm, &c2.proof_module, 1000).unwrap();
+        assert_eq!(certs1.len(), 2);
+        assert_eq!(
+            proof_module_to_json(&c1.proof_module).unwrap(),
+            proof_module_to_json(&c2.proof_module).unwrap(),
+            "wraparound compilation must be byte-deterministic"
+        );
+        assert_eq!(
+            serde_json::to_string_pretty(&certs1).unwrap(),
+            serde_json::to_string_pretty(&certs2).unwrap(),
+            "wraparound certificates must be byte-deterministic"
+        );
+
+        // Out-of-bounds @lifted index must fail cleanly.
+        let oob_script = r#"proof_module p for g {
+            theorem bad for g::bad (): @lifted(map, 2)(0) == 3 by { eval_eq; }
+        }"#;
+        assert!(compile_vpf(oob_script, &module, &low, &adm).is_err());
+
+        // Duplicate entry in `lifted_by_kind` must fail cleanly.
+        let mut dup_low = lower_function_env(&module, &sm, SirFnId(u32::MAX - 1000)).unwrap();
+        dup_low
+            .lifted_by_kind
+            .get_mut("map")
+            .unwrap()
+            .push(DefId(u32::MAX));
+        assert!(compile_vpf(script, &module, &dup_low, &adm).is_err());
+
+        // Omitted lifted closure in `lifted_by_kind` must fail closed.
+        let mut missing_low = lower_function_env(&module, &sm, SirFnId(u32::MAX - 1000)).unwrap();
+        missing_low.lifted_by_kind.get_mut("map").unwrap().pop();
+        assert!(compile_vpf(script, &module, &missing_low, &adm).is_err());
+
+        // Reference to a lifted closure missing from `admitted` must fail cleanly.
+        let mut extra_low = lower_function_env(&module, &sm, SirFnId(u32::MAX - 1000)).unwrap();
+        extra_low
+            .lifted_by_kind
+            .get_mut("map")
+            .unwrap()
+            .push(DefId(999_999));
+        assert!(compile_vpf(script, &module, &extra_low, &adm).is_err());
+    }
 }

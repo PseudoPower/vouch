@@ -1880,13 +1880,6 @@ pub(crate) fn typecheck_term(
                 .defs
                 .get(step_def)
                 .ok_or(KernelError::UnknownDefinition { id: *step_def })?;
-            if sdef.requires.is_some() {
-                return Err(KernelError::UnresolvedCalleePrecondition {
-                    caller: context.to_string(),
-                    callee: sdef.name.clone(),
-                    origin: origin.clone(),
-                });
-            }
             check_combinator_params(
                 sdef,
                 &env_tys,
@@ -1922,13 +1915,6 @@ pub(crate) fn typecheck_term(
                 .defs
                 .get(step_def)
                 .ok_or(KernelError::UnknownDefinition { id: *step_def })?;
-            if sdef.requires.is_some() {
-                return Err(KernelError::UnresolvedCalleePrecondition {
-                    caller: context.to_string(),
-                    callee: sdef.name.clone(),
-                    origin: origin.clone(),
-                });
-            }
             check_combinator_params(sdef, &env_tys, &[acc_ty.clone(), elem_ty], context, origin)?;
             if sdef.ret_ty != acc_ty {
                 return Err(KernelError::TypeMismatch {
@@ -1960,13 +1946,6 @@ pub(crate) fn typecheck_term(
                 .defs
                 .get(map_def)
                 .ok_or(KernelError::UnknownDefinition { id: *map_def })?;
-            if mdef.requires.is_some() {
-                return Err(KernelError::UnresolvedCalleePrecondition {
-                    caller: context.to_string(),
-                    callee: mdef.name.clone(),
-                    origin: origin.clone(),
-                });
-            }
             check_combinator_params(mdef, &env_tys, &[*elem_ty], context, origin)?;
             Ok(VclType::List(Box::new(mdef.ret_ty.clone())))
         }
@@ -1990,13 +1969,6 @@ pub(crate) fn typecheck_term(
                 .defs
                 .get(pred_def)
                 .ok_or(KernelError::UnknownDefinition { id: *pred_def })?;
-            if pdef.requires.is_some() {
-                return Err(KernelError::UnresolvedCalleePrecondition {
-                    caller: context.to_string(),
-                    callee: pdef.name.clone(),
-                    origin: origin.clone(),
-                });
-            }
             check_combinator_params(pdef, &env_tys, &[(**elem_ty).clone()], context, origin)?;
             if pdef.ret_ty != VclType::Bool {
                 return Err(KernelError::TypeMismatch {
@@ -2028,13 +2000,6 @@ pub(crate) fn typecheck_term(
                 .defs
                 .get(map_def)
                 .ok_or(KernelError::UnknownDefinition { id: *map_def })?;
-            if mdef.requires.is_some() {
-                return Err(KernelError::UnresolvedCalleePrecondition {
-                    caller: context.to_string(),
-                    callee: mdef.name.clone(),
-                    origin: origin.clone(),
-                });
-            }
             check_combinator_params(mdef, &env_tys, &[*kty.clone(), *vty], context, origin)?;
             Ok(VclType::Map(kty, Box::new(mdef.ret_ty.clone())))
         }
@@ -2858,9 +2823,6 @@ pub(crate) fn check_domain(
     }
 }
 
-/// Fail-closed check for higher-order callbacks (`FoldUntil`, `ListFold`, `ListMap`,
-/// `ListFilter`, `MapMapValues`): `env_args` are mapped from caller context, while
-/// dynamic iteration parameters (state/key/element) remain opaque (`None`).
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn check_domain_let(
@@ -2914,6 +2876,32 @@ fn check_domain_if(
     }
 }
 
+fn always_returns_step(term: &VclTerm) -> bool {
+    match term {
+        VclTerm::StepReturn { .. } => true,
+        VclTerm::Let { body, .. } => always_returns_step(body),
+        VclTerm::If {
+            then_branch,
+            else_branch,
+            ..
+        } => always_returns_step(then_branch) && always_returns_step(else_branch),
+        _ => false,
+    }
+}
+
+fn always_continues_step(term: &VclTerm) -> bool {
+    match term {
+        VclTerm::StepContinue { .. } => true,
+        VclTerm::Let { body, .. } => always_continues_step(body),
+        VclTerm::If {
+            then_branch,
+            else_branch,
+            ..
+        } => always_continues_step(then_branch) && always_continues_step(else_branch),
+        _ => false,
+    }
+}
+
 #[inline(never)]
 fn check_domain_match(
     def_name: &str,
@@ -2941,6 +2929,45 @@ fn check_domain_match(
         arm_scope.extend(arm_bindings);
         let mut arm_facts = facts.without_vars(&bound);
         let mut arm_reachable = true;
+
+        // Refine path facts when matching on `if cond then StepReturn(..) else StepContinue(..)`
+        // (and its symmetric forms) emitted for partial early returns.
+        if let VclTerm::If {
+            cond,
+            then_branch,
+            else_branch,
+            ..
+        } = scrutinee
+            && CanonTerm::from_term(cond, &arm_facts.alias_env)
+                .is_none_or(|c| !c.mentions_any(&bound))
+        {
+            match &arm.pattern {
+                VclPattern::StepContinue(_) => {
+                    let tr = always_returns_step(then_branch);
+                    let er = always_returns_step(else_branch);
+                    if tr && er {
+                        arm_reachable = false;
+                    } else if tr {
+                        arm_facts = arm_facts.with_false_cond(cond);
+                    } else if er {
+                        arm_facts = arm_facts.with_true_cond(cond);
+                    }
+                }
+                VclPattern::StepReturn(_) => {
+                    let tc = always_continues_step(then_branch);
+                    let ec = always_continues_step(else_branch);
+                    if tc && ec {
+                        arm_reachable = false;
+                    } else if tc {
+                        arm_facts = arm_facts.with_false_cond(cond);
+                    } else if ec {
+                        arm_facts = arm_facts.with_true_cond(cond);
+                    }
+                }
+                _ => {}
+            }
+        }
+
         if let Some(g) = &arm.guard {
             check_domain(def_name, g, &arm_scope, &arm_facts, reg)?;
             if arm_facts.is_provably_false(g) {
@@ -2956,6 +2983,9 @@ fn check_domain_match(
     Ok(())
 }
 
+/// Fail-closed check for higher-order callbacks (`FoldUntil`, `ListFold`, `ListMap`,
+/// `ListFilter`, `MapMapValues`): `env_args` are mapped from caller context, while
+/// dynamic iteration parameters (state/key/element) remain opaque (`None`).
 #[inline(never)]
 fn check_higher_order_callee_req(
     caller_name: &str,

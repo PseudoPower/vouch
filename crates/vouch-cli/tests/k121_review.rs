@@ -156,7 +156,6 @@ fn check_source_change(name: &str, before: &str, after: &str, expected_failure: 
 }
 
 #[test]
-#[ignore = "K1.2.2 T35 preserve strict evaluation of a discarded if condition"]
 fn t35_unit_statement_must_preserve_evaluation_of_condition() {
     check_source_change(
         "unit",
@@ -167,7 +166,6 @@ fn t35_unit_statement_must_preserve_evaluation_of_condition() {
 }
 
 #[test]
-#[ignore = "K1.2.2 T36 propagate a return on one path of a value expression"]
 fn t36_early_return_inside_initializer_must_reach_function_exit() {
     check_source_change(
         "return",
@@ -243,7 +241,6 @@ fn t37_reject_zero_capture() {
 }
 
 #[test]
-#[ignore = "K1.2.2 T38 allow a callback precondition proved by its capture"]
 fn t38_admit_nonzero_capture() {
     let env = check_map(2).expect("the captured divisor 2 satisfies d != 0");
     let result = eval_closed(
@@ -266,7 +263,6 @@ fn t38_admit_nonzero_capture() {
 }
 
 #[test]
-#[ignore = "K1.2.2 T39 keep @lifted indices stable across DefId wraparound"]
 fn t39_lifted_order_when_ids_wrap() {
     let (sm, m) = compile_single(
         "f.vch",

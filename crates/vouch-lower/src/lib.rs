@@ -6,8 +6,8 @@ use vouch_front::ast::{
     StructId as FrontStructId, UnaryOp, ValType,
 };
 use vouch_front::sema::{
-    CallTarget, FnId, FnRole, LocalId, TypedContainerOp, TypedExprKind, TypedMatchArm, TypedParam,
-    TypedPattern, TypedStmt,
+    CallTarget, FnId, FnRole, LocalId, TypedCallArg, TypedContainerOp, TypedExprKind,
+    TypedMatchArm, TypedParam, TypedPattern, TypedStmt,
 };
 use vouch_front::span::{SourceMap, Span};
 use vouch_kernel::{
@@ -41,6 +41,7 @@ pub enum LowerError {
     PlainFunctionNotAdmissible { fn_name: String, span: Span },
     AbstractContractInTerm { callee: String, span: Span },
     UnsupportedImperativeControlFlow { reason: String, span: Span },
+    IdSpaceExhausted { kind: &'static str, span: Span },
 }
 
 impl fmt::Display for LowerError {
@@ -59,6 +60,9 @@ impl fmt::Display for LowerError {
             LowerError::UnsupportedImperativeControlFlow { reason, .. } => {
                 write!(f, "unsupported control flow in VCL lowerer: {reason}")
             }
+            LowerError::IdSpaceExhausted { kind, .. } => {
+                write!(f, "VCL lowerer exhausted available {kind} space")
+            }
         }
     }
 }
@@ -68,7 +72,8 @@ impl LowerError {
         match self {
             LowerError::PlainFunctionNotAdmissible { span, .. }
             | LowerError::AbstractContractInTerm { span, .. }
-            | LowerError::UnsupportedImperativeControlFlow { span, .. } => *span,
+            | LowerError::UnsupportedImperativeControlFlow { span, .. }
+            | LowerError::IdSpaceExhausted { span, .. } => *span,
         }
     }
 }
@@ -76,6 +81,10 @@ impl LowerError {
 pub struct LoweredEnv {
     pub env: VclEnv,
     pub target_def: DefId,
+    /// Ordered lifted closure `DefId`s per closure kind (`"map"`, `"filter"`, `"fold"`,
+    /// `"map_values"`, `"for_step"`, `"quant"`), recorded in exact lowering order
+    /// (target + dependencies strictly before any Law-only helpers), independent of numeric IDs.
+    pub lifted_by_kind: BTreeMap<String, Vec<DefId>>,
     pub via_adapter_ok_def: Option<DefId>,
     pub via_obs_def: Option<DefId>,
     pub via_dec_eval_def: Option<DefId>,
@@ -161,6 +170,16 @@ pub fn lower_function_env_with_fault(
     target_fn_id: FnId,
     fault: LowerFault,
 ) -> Result<LoweredEnv, LowerError> {
+    lower_function_env_inner(module, sm, target_fn_id, fault, IdLimits::default())
+}
+
+fn lower_function_env_inner(
+    module: &SirModule,
+    sm: &SourceMap,
+    target_fn_id: FnId,
+    fault: LowerFault,
+    limits: IdLimits,
+) -> Result<LoweredEnv, LowerError> {
     let mut reachable = BTreeSet::new();
     let mut queue = vec![target_fn_id];
     while let Some(fid) = queue.pop() {
@@ -221,25 +240,39 @@ pub fn lower_function_env_with_fault(
         })
         .collect();
 
-    let mut used_defs: BTreeSet<DefId> = module.functions.iter().map(|f| DefId(f.id.0)).collect();
-    let mut used_vars: BTreeSet<VarId> = module
+    let used_defs: BTreeSet<u32> = module.functions.iter().map(|f| f.id.0).collect();
+    let used_vars: BTreeSet<u32> = module
         .functions
         .iter()
-        .flat_map(|f| f.params.iter().map(|p| VarId(p.id.0)))
+        .flat_map(|f| f.params.iter().map(|p| p.id.0))
         .collect();
+    let used_locals = collect_all_module_local_ids(module);
     let mut ctx = LowerBuilder {
         module,
         sm,
         fault,
         contract_call_subst: None,
-        used_defs: std::mem::take(&mut used_defs),
-        next_def_id: max_fn_id.checked_add(1000).unwrap_or(1000),
-        used_vars: std::mem::take(&mut used_vars),
-        next_var_id: max_param_local
-            .max(100_000)
-            .checked_add(1)
-            .unwrap_or(100_001),
-        next_synth_local_id: 0x8000_0000,
+        def_alloc: IdAllocator::new(
+            "DefId",
+            used_defs,
+            max_fn_id.checked_add(1000).unwrap_or(1000),
+            limits.max_def_id,
+        ),
+        var_alloc: IdAllocator::new(
+            "VarId",
+            used_vars,
+            max_param_local
+                .max(100_000)
+                .checked_add(1)
+                .unwrap_or(100_001),
+            limits.max_var_id,
+        ),
+        synth_local_alloc: IdAllocator::new(
+            "LocalId",
+            used_locals,
+            0x8000_0000,
+            limits.max_local_id,
+        ),
         lifted_defs: Vec::new(),
     };
 
@@ -269,6 +302,7 @@ pub fn lower_function_env_with_fault(
         (None, None, None)
     };
 
+    let lifted_by_kind = collect_lifted_by_kind(&ctx.lifted_defs);
     let mut all_defs = ctx.lifted_defs;
     all_defs.extend(user_defs);
     all_defs.extend(via_defs);
@@ -280,6 +314,7 @@ pub fn lower_function_env_with_fault(
             defs: all_defs,
         },
         target_def: DefId(target_fn_id.0),
+        lifted_by_kind,
         via_adapter_ok_def,
         via_obs_def,
         via_dec_eval_def,
@@ -293,6 +328,15 @@ pub fn lower_function_env_with_obligations(
     module: &SirModule,
     sm: &SourceMap,
     target_fn_id: FnId,
+) -> Result<LoweredTargetWithObligations, LowerError> {
+    lower_function_env_with_obligations_inner(module, sm, target_fn_id, IdLimits::default())
+}
+
+fn lower_function_env_with_obligations_inner(
+    module: &SirModule,
+    sm: &SourceMap,
+    target_fn_id: FnId,
+    limits: IdLimits,
 ) -> Result<LoweredTargetWithObligations, LowerError> {
     let mut target_reachable = BTreeSet::new();
     let mut queue = vec![target_fn_id];
@@ -354,25 +398,39 @@ pub fn lower_function_env_with_obligations(
         })
         .collect();
 
-    let used_defs: BTreeSet<DefId> = module.functions.iter().map(|f| DefId(f.id.0)).collect();
-    let used_vars: BTreeSet<VarId> = module
+    let used_defs: BTreeSet<u32> = module.functions.iter().map(|f| f.id.0).collect();
+    let used_vars: BTreeSet<u32> = module
         .functions
         .iter()
-        .flat_map(|f| f.params.iter().map(|p| VarId(p.id.0)))
+        .flat_map(|f| f.params.iter().map(|p| p.id.0))
         .collect();
+    let used_locals = collect_all_module_local_ids(module);
     let mut ctx = LowerBuilder {
         module,
         sm,
         fault: LowerFault::None,
         contract_call_subst: None,
-        used_defs,
-        next_def_id: max_fn_id.checked_add(1000).unwrap_or(1000),
-        used_vars,
-        next_var_id: max_param_local
-            .max(100_000)
-            .checked_add(1)
-            .unwrap_or(100_001),
-        next_synth_local_id: 0x8000_0000,
+        def_alloc: IdAllocator::new(
+            "DefId",
+            used_defs,
+            max_fn_id.checked_add(1000).unwrap_or(1000),
+            limits.max_def_id,
+        ),
+        var_alloc: IdAllocator::new(
+            "VarId",
+            used_vars,
+            max_param_local
+                .max(100_000)
+                .checked_add(1)
+                .unwrap_or(100_001),
+            limits.max_var_id,
+        ),
+        synth_local_alloc: IdAllocator::new(
+            "LocalId",
+            used_locals,
+            0x8000_0000,
+            limits.max_local_id,
+        ),
         lifted_defs: Vec::new(),
     };
 
@@ -550,6 +608,9 @@ pub fn lower_function_env_with_obligations(
 
             match lower_result {
                 Ok(ob) => obligations.push(ob),
+                Err(err @ LowerError::IdSpaceExhausted { .. }) => {
+                    return Err(err);
+                }
                 Err(err) => {
                     ctx.lifted_defs.truncate(lifted_checkpoint);
                     extra_user_defs.truncate(extra_defs_checkpoint);
@@ -564,6 +625,7 @@ pub fn lower_function_env_with_obligations(
         }
     }
 
+    let lifted_by_kind = collect_lifted_by_kind(&ctx.lifted_defs);
     let mut all_defs = ctx.lifted_defs;
     all_defs.extend(user_defs);
     all_defs.extend(extra_user_defs);
@@ -577,6 +639,7 @@ pub fn lower_function_env_with_obligations(
                 defs: all_defs,
             },
             target_def: DefId(target_fn_id.0),
+            lifted_by_kind,
             via_adapter_ok_def,
             via_obs_def,
             via_dec_eval_def,
@@ -613,7 +676,16 @@ pub fn lower_decision_goal(
         None
     };
 
-    lower_decision_goal_inner(module, sm, target_fn, decision, env, via_dec_eval_def)
+    lower_decision_goal_inner(
+        module,
+        sm,
+        target_fn,
+        decision,
+        env,
+        None,
+        via_dec_eval_def,
+        IdLimits::default(),
+    )
 }
 
 /// Companion helper to [`lower_decision_goal`] that reads `via_dec_eval_def` directly from [`LoweredEnv`].
@@ -639,30 +711,45 @@ pub fn lower_decision_goal_for_env(
         target_fn,
         decision,
         &mut lowered.env,
+        Some(&mut lowered.lifted_by_kind),
         lowered.via_dec_eval_def,
+        IdLimits::default(),
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lower_decision_goal_inner(
     module: &SirModule,
     sm: &SourceMap,
     target_fn: &SirFunction,
     decision: &DecisionCase,
     env: &mut VclEnv,
+    lifted_by_kind: Option<&mut BTreeMap<String, Vec<DefId>>>,
     via_dec_eval_def: Option<DefId>,
+    limits: IdLimits,
 ) -> Result<VclGoal, LowerError> {
     let max_def = env.defs.iter().map(|d| d.id.0).max().unwrap_or(1000);
-    let used_defs: BTreeSet<DefId> = env.defs.iter().map(|d| d.id).collect();
+    let used_defs: BTreeSet<u32> = env.defs.iter().map(|d| d.id.0).collect();
+    let used_vars = collect_all_vcl_vars(&env.defs);
+    let used_locals = collect_all_module_local_ids(module);
     let mut ctx = LowerBuilder {
         module,
         sm,
         fault: LowerFault::None,
         contract_call_subst: None,
-        used_defs,
-        next_def_id: max_def.checked_add(100).unwrap_or(1000),
-        used_vars: BTreeSet::new(),
-        next_var_id: 500_000,
-        next_synth_local_id: 0x8000_0000,
+        def_alloc: IdAllocator::new(
+            "DefId",
+            used_defs,
+            max_def.checked_add(100).unwrap_or(1000),
+            limits.max_def_id,
+        ),
+        var_alloc: IdAllocator::new("VarId", used_vars, 500_000, limits.max_var_id),
+        synth_local_alloc: IdAllocator::new(
+            "LocalId",
+            used_locals,
+            0x8000_0000,
+            limits.max_local_id,
+        ),
         lifted_defs: Vec::new(),
     };
     let empty_map = BTreeMap::new();
@@ -677,6 +764,13 @@ fn lower_decision_goal_inner(
     let (exp_lets, exp_term) =
         ctx.lower_expr_effects(&decision.expect, &mut m, &empty_muts, None)?;
     let expect_vcl = wrap_lets(exp_lets, exp_term);
+    if let Some(map) = lifted_by_kind {
+        for d in &ctx.lifted_defs {
+            if let Some(kind) = lifted_kind_of_def(d) {
+                map.entry(kind.to_string()).or_default().push(d.id);
+            }
+        }
+    }
     env.defs.extend(ctx.lifted_defs);
 
     if let Some(dec_eval_def) = via_dec_eval_def {
@@ -832,10 +926,84 @@ struct LoweredViaDefs {
     dec_eval: VclDef,
 }
 
-struct LoweredFor {
-    iter_lets: Vec<PendingLet>,
-    fold_term: VclTerm,
-    state_vars: Vec<LocalId>,
+#[derive(Clone, Copy, Debug)]
+struct IdLimits {
+    max_def_id: u32,
+    max_var_id: u32,
+    max_local_id: u32,
+}
+
+impl Default for IdLimits {
+    fn default() -> Self {
+        Self {
+            max_def_id: u32::MAX,
+            max_var_id: u32::MAX,
+            max_local_id: u32::MAX,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct IdAllocator {
+    kind: &'static str,
+    used: BTreeSet<u32>,
+    cursor: u32,
+    max_id: u32,
+}
+
+impl IdAllocator {
+    fn new(kind: &'static str, used: BTreeSet<u32>, start: u32, max_id: u32) -> Self {
+        let cursor = if start <= max_id {
+            start
+        } else {
+            // `max_id < u32::MAX` here, so `max_id + 1` cannot overflow.
+            start % (max_id + 1)
+        };
+        Self {
+            kind,
+            used,
+            cursor,
+            max_id,
+        }
+    }
+
+    fn alloc(&mut self, span: Span) -> Result<u32, LowerError> {
+        let capacity = u64::from(self.max_id) + 1;
+        let used_in_range = if self.max_id == u32::MAX {
+            self.used.len() as u64
+        } else {
+            self.used.range(..=self.max_id).count() as u64
+        };
+        if used_in_range >= capacity {
+            return Err(LowerError::IdSpaceExhausted {
+                kind: self.kind,
+                span,
+            });
+        }
+        let start = self.cursor;
+        let mut cand = start;
+        loop {
+            if self.used.insert(cand) {
+                self.cursor = if cand == self.max_id { 0 } else { cand + 1 };
+                return Ok(cand);
+            }
+            cand = if cand == self.max_id { 0 } else { cand + 1 };
+            if cand == start {
+                return Err(LowerError::IdSpaceExhausted {
+                    kind: self.kind,
+                    span,
+                });
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+enum StepTarget<'a> {
+    /// Continuation directly returns `ret_ctx.vcl_ret_ty` (`FnTail` position).
+    FnTail,
+    /// Continuation returns `Step<ret_ctx.vcl_ret_ty, state_ty>` (nested Step context).
+    Step(&'a VclType),
 }
 
 struct LowerBuilder<'a> {
@@ -843,47 +1011,50 @@ struct LowerBuilder<'a> {
     sm: &'a SourceMap,
     fault: LowerFault,
     contract_call_subst: Option<(vouch_sir::SirContractId, DefId)>,
-    used_defs: BTreeSet<DefId>,
-    next_def_id: u32,
-    used_vars: BTreeSet<VarId>,
-    next_var_id: u32,
-    next_synth_local_id: u32,
+    def_alloc: IdAllocator,
+    var_alloc: IdAllocator,
+    synth_local_alloc: IdAllocator,
     lifted_defs: Vec<VclDef>,
 }
 
 impl<'a> LowerBuilder<'a> {
-    fn alloc_def(&mut self) -> DefId {
-        let start = self.next_def_id;
-        let mut cand = start;
-        loop {
-            let id = DefId(cand);
-            if self.used_defs.insert(id) {
-                self.next_def_id = cand.wrapping_add(1);
-                return id;
-            }
-            cand = cand.wrapping_add(1);
-            assert!(cand != start, "VCL lowerer exhausted DefId space");
-        }
+    fn alloc_def(&mut self, span: Span) -> Result<DefId, LowerError> {
+        self.def_alloc.alloc(span).map(DefId)
     }
 
-    fn alloc_var(&mut self) -> VarId {
-        let start = self.next_var_id;
-        let mut cand = start;
-        loop {
-            let id = VarId(cand);
-            if self.used_vars.insert(id) {
-                self.next_var_id = cand.wrapping_add(1);
-                return id;
-            }
-            cand = cand.wrapping_add(1);
-            assert!(cand != start, "VCL lowerer exhausted VarId space");
-        }
+    fn alloc_var(&mut self, span: Span) -> Result<VarId, LowerError> {
+        self.var_alloc.alloc(span).map(VarId)
     }
 
-    fn alloc_synth_local(&mut self) -> LocalId {
-        let id = LocalId(self.next_synth_local_id);
-        self.next_synth_local_id = self.next_synth_local_id.wrapping_add(1);
-        id
+    fn alloc_synth_local(&mut self, span: Span) -> Result<LocalId, LowerError> {
+        self.synth_local_alloc.alloc(span).map(LocalId)
+    }
+
+    /// Discard a non-Unit expression result while preserving strict evaluation of `term`.
+    fn discard_to_unit_if_needed(
+        &mut self,
+        expr: &SirExpr,
+        term: VclTerm,
+        span: Span,
+    ) -> Result<VclTerm, LowerError> {
+        if let Some(ty) = &expr.ty {
+            let vty = lower_val_type(ty);
+            if vty != VclType::Unit {
+                let dummy = self.alloc_var(span)?;
+                let origin = span_to_origin(self.sm, span);
+                return Ok(VclTerm::Let {
+                    var: dummy,
+                    ty: vty,
+                    val: Box::new(term),
+                    body: Box::new(VclTerm::Lit {
+                        value: VclValue::Unit,
+                        origin: origin.clone(),
+                    }),
+                    origin,
+                });
+            }
+        }
+        Ok(term)
     }
 
     fn lower_single_fn(&mut self, func: &SirFunction) -> Result<VclDef, LowerError> {
@@ -907,7 +1078,7 @@ impl<'a> LowerBuilder<'a> {
             if p.mode == ParamMode::InOut {
                 mut_locals.insert(p.id);
                 if self.fault == LowerFault::DropInOutFinalBinding {
-                    let entry_lid = self.alloc_synth_local();
+                    let entry_lid = self.alloc_synth_local(p.span)?;
                     var_map.insert(entry_lid, (vid, vty));
                     inout_pack_locals.push(entry_lid);
                 } else {
@@ -973,7 +1144,7 @@ impl<'a> LowerBuilder<'a> {
         let mut law_var_map: BTreeMap<LocalId, (VarId, VclType)> = BTreeMap::new();
         let mut law_param_vids: Vec<(VarId, VclType)> = Vec::with_capacity(law.params.len());
         for p in &law.params {
-            let vid = self.alloc_var();
+            let vid = self.alloc_var(p.span)?;
             let vty = lower_val_type(&p.ty);
             law_var_map.insert(p.id, (vid, vty.clone()));
             law_param_vids.push((vid, vty));
@@ -1000,7 +1171,7 @@ impl<'a> LowerBuilder<'a> {
                     let mut empty_map = BTreeMap::new();
                     let (mut lets, cterm) =
                         self.lower_expr_effects(const_expr, &mut empty_map, &empty_muts, None)?;
-                    let c_vid = self.alloc_var();
+                    let c_vid = self.alloc_var(const_expr.span)?;
                     let c_ty = lower_val_type(&c_param.ty);
                     lets.push(PendingLet {
                         var: c_vid,
@@ -1105,13 +1276,13 @@ impl<'a> LowerBuilder<'a> {
                 &raw_ret_ty,
                 has_inout,
                 &via_origin,
-            );
+            )?;
             let empty_muts = BTreeSet::new();
             let mut varms = Vec::with_capacity(via.arms.len());
             for arm in &via.arms {
                 let arm_origin = span_to_origin(self.sm, arm.span);
                 let mut arm_map = base_var_map.clone();
-                let vpat = self.lower_pattern(&arm.pattern, &mut arm_map);
+                let vpat = self.lower_pattern(&arm.pattern, &mut arm_map)?;
                 let mut conds = Vec::new();
 
                 if self.fault != LowerFault::DropViaFramePreserve {
@@ -1160,7 +1331,7 @@ impl<'a> LowerBuilder<'a> {
                 origin: via_origin.clone(),
             };
             VclDef {
-                id: self.alloc_def(),
+                id: self.alloc_def(via.span)?,
                 name: format!("{}$adapter_ok", func.name),
                 version: func.version.clone(),
                 params,
@@ -1180,12 +1351,12 @@ impl<'a> LowerBuilder<'a> {
                 &raw_ret_ty,
                 has_inout,
                 &via_origin,
-            );
+            )?;
             let empty_muts = BTreeSet::new();
             let mut varms = Vec::with_capacity(via.arms.len());
             for arm in &via.arms {
                 let mut arm_map = base_var_map.clone();
-                let vpat = self.lower_pattern(&arm.pattern, &mut arm_map);
+                let vpat = self.lower_pattern(&arm.pattern, &mut arm_map)?;
                 let (b_lets, b_term) =
                     self.lower_expr_effects(&arm.body, &mut arm_map, &empty_muts, None)?;
                 varms.push(VclMatchArm {
@@ -1200,7 +1371,7 @@ impl<'a> LowerBuilder<'a> {
                 origin: via_origin.clone(),
             };
             VclDef {
-                id: self.alloc_def(),
+                id: self.alloc_def(via.span)?,
                 name: format!("{}$obs", func.name),
                 version: func.version.clone(),
                 params,
@@ -1216,8 +1387,8 @@ impl<'a> LowerBuilder<'a> {
             let mut c_params = Vec::with_capacity(via.contract_param_map.len());
             let mut c_param_vids = Vec::with_capacity(via.contract_param_map.len());
             for (c_idx, &p_idx) in via.contract_param_map.iter().enumerate() {
-                let vid = self.alloc_var();
                 let p = &func.params[p_idx];
+                let vid = self.alloc_var(p.span)?;
                 let cname = contract
                     .params
                     .get(c_idx)
@@ -1247,7 +1418,7 @@ impl<'a> LowerBuilder<'a> {
                 })
                 .collect();
 
-            let z_vid = self.alloc_var();
+            let z_vid = self.alloc_var(via.span)?;
             let mut adapter_args = cand_args.clone();
             adapter_args.push(VclTerm::Var {
                 id: z_vid,
@@ -1287,7 +1458,7 @@ impl<'a> LowerBuilder<'a> {
             };
 
             VclDef {
-                id: self.alloc_def(),
+                id: self.alloc_def(via.span)?,
                 name: format!("{}$dec_eval", func.name),
                 version: func.version.clone(),
                 params: c_params,
@@ -1314,16 +1485,19 @@ impl<'a> LowerBuilder<'a> {
         raw_ret_ty: &VclType,
         has_inout: bool,
         origin: &Option<SourceOrigin>,
-    ) -> (
-        Vec<(VarId, String, VclType)>,
-        BTreeMap<LocalId, (VarId, VclType)>,
-        Vec<PendingLet>,
-        VarId,
-    ) {
+    ) -> Result<
+        (
+            Vec<(VarId, String, VclType)>,
+            BTreeMap<LocalId, (VarId, VclType)>,
+            Vec<PendingLet>,
+            VarId,
+        ),
+        LowerError,
+    > {
         let mut params = Vec::with_capacity(func.params.len() + 1);
         let mut entry_vids: BTreeMap<LocalId, (VarId, VclType)> = BTreeMap::new();
         for p in &func.params {
-            let pvid = self.alloc_var();
+            let pvid = self.alloc_var(p.span)?;
             let pty = lower_val_type(&p.ty);
             let pname = if p.mode == ParamMode::InOut {
                 format!("{}_old", p.name)
@@ -1333,14 +1507,14 @@ impl<'a> LowerBuilder<'a> {
             params.push((pvid, pname, pty.clone()));
             entry_vids.insert(p.id, (pvid, pty));
         }
-        let z_vid = self.alloc_var();
+        let z_vid = self.alloc_var(via.span)?;
         params.push((z_vid, "z".to_string(), z_ty.clone()));
 
         let mut base_var_map = BTreeMap::new();
         let mut z_lets = Vec::new();
 
         let ret_var = if has_inout {
-            let rv = self.alloc_var();
+            let rv = self.alloc_var(via.span)?;
             z_lets.push(PendingLet {
                 var: rv,
                 ty: raw_ret_ty.clone(),
@@ -1364,7 +1538,7 @@ impl<'a> LowerBuilder<'a> {
         for p in &func.params {
             let (entry_vid, vty) = entry_vids[&p.id].clone();
             if p.mode == ParamMode::InOut {
-                let post_vid = self.alloc_var();
+                let post_vid = self.alloc_var(p.span)?;
                 z_lets.push(PendingLet {
                     var: post_vid,
                     ty: vty.clone(),
@@ -1390,47 +1564,55 @@ impl<'a> LowerBuilder<'a> {
             base_var_map.insert(old_id, (entry_vid, vty));
         }
 
-        (params, base_var_map, z_lets, ret_var)
+        Ok((params, base_var_map, z_lets, ret_var))
     }
 
     fn lower_pattern(
         &mut self,
         pat: &TypedPattern,
         var_map: &mut BTreeMap<LocalId, (VarId, VclType)>,
-    ) -> VclPattern {
+    ) -> Result<VclPattern, LowerError> {
         match pat {
-            TypedPattern::Wildcard(_) => VclPattern::Wildcard,
-            TypedPattern::Bind { id, ty, .. } => {
-                let vid = self.alloc_var();
+            TypedPattern::Wildcard(_) => Ok(VclPattern::Wildcard),
+            TypedPattern::Bind { id, ty, span, .. } => {
+                let vid = self.alloc_var(*span)?;
                 var_map.insert(*id, (vid, lower_val_type(ty)));
-                VclPattern::Bind(vid)
+                Ok(VclPattern::Bind(vid))
             }
-            TypedPattern::BoolLit(b, _) => VclPattern::Lit(VclValue::Bool(*b)),
-            TypedPattern::IntLit(n, _) => VclPattern::Lit(VclValue::Int(n.clone())),
-            TypedPattern::U64Lit(u, _) => VclPattern::Lit(VclValue::U64(*u)),
+            TypedPattern::BoolLit(b, _) => Ok(VclPattern::Lit(VclValue::Bool(*b))),
+            TypedPattern::IntLit(n, _) => Ok(VclPattern::Lit(VclValue::Int(n.clone()))),
+            TypedPattern::U64Lit(u, _) => Ok(VclPattern::Lit(VclValue::U64(*u))),
             TypedPattern::Tuple(ps, _) => {
                 if ps.is_empty() {
-                    VclPattern::Lit(VclValue::Unit)
+                    Ok(VclPattern::Lit(VclValue::Unit))
                 } else {
-                    VclPattern::Tuple(ps.iter().map(|p| self.lower_pattern(p, var_map)).collect())
+                    let mut out = Vec::with_capacity(ps.len());
+                    for p in ps {
+                        out.push(self.lower_pattern(p, var_map)?);
+                    }
+                    Ok(VclPattern::Tuple(out))
                 }
             }
-            TypedPattern::OptionSome(p, _) => {
-                VclPattern::OptionSome(Box::new(self.lower_pattern(p, var_map)))
-            }
-            TypedPattern::OptionNone(_) => VclPattern::OptionNone,
+            TypedPattern::OptionSome(p, _) => Ok(VclPattern::OptionSome(Box::new(
+                self.lower_pattern(p, var_map)?,
+            ))),
+            TypedPattern::OptionNone(_) => Ok(VclPattern::OptionNone),
             TypedPattern::EnumVariant {
                 enum_id,
                 variant_idx,
                 payload,
                 ..
-            } => VclPattern::EnumVariant {
-                enum_id: EnumId(enum_id.0),
-                variant_idx: *variant_idx,
-                payload: payload
-                    .as_ref()
-                    .map(|p| Box::new(self.lower_pattern(p, var_map))),
-            },
+            } => {
+                let vpayload = match payload {
+                    Some(p) => Some(Box::new(self.lower_pattern(p, var_map)?)),
+                    None => None,
+                };
+                Ok(VclPattern::EnumVariant {
+                    enum_id: EnumId(enum_id.0),
+                    variant_idx: *variant_idx,
+                    payload: vpayload,
+                })
+            }
         }
     }
 
@@ -1444,6 +1626,12 @@ impl<'a> LowerBuilder<'a> {
         outer_var_map: &BTreeMap<LocalId, (VarId, VclType)>,
         origin_span: Span,
     ) -> Result<(DefId, Vec<VclTerm>), LowerError> {
+        if expr_may_return(body) {
+            return Err(LowerError::UnsupportedImperativeControlFlow {
+                reason: "`return` inside a closure body cannot cross closure boundary".to_string(),
+                span: body.span,
+            });
+        }
         let mut bound = BTreeSet::new();
         for p in closure_params {
             bound.insert(p.id);
@@ -1462,13 +1650,13 @@ impl<'a> LowerBuilder<'a> {
                 id: outer_vid,
                 origin: span_to_origin(self.sm, origin_span),
             });
-            let cap_vid = self.alloc_var();
+            let cap_vid = self.alloc_var(origin_span)?;
             inner_var_map.insert(lid, (cap_vid, vty.clone()));
             vcl_params.push((cap_vid, format!("cap${}", lid.0), vty));
         }
 
         for (idx, p) in closure_params.iter().enumerate() {
-            let pvid = self.alloc_var();
+            let pvid = self.alloc_var(p.span)?;
             let pty = lower_val_type(&p.ty);
             if self.fault == LowerFault::FreezeMapValuesKeyToOne
                 && label == "map_values"
@@ -1476,7 +1664,7 @@ impl<'a> LowerBuilder<'a> {
                 && pty == VclType::U64
             {
                 // Fault injection for T08: map `id` to a dummy constant `1u64` let-binding instead of `pvid`!
-                let frozen_vid = self.alloc_var();
+                let frozen_vid = self.alloc_var(p.span)?;
                 inner_var_map.insert(p.id, (frozen_vid, pty.clone()));
                 vcl_params.push((pvid, p.name.clone(), pty));
             } else {
@@ -1506,7 +1694,7 @@ impl<'a> LowerBuilder<'a> {
             };
         }
 
-        let def_id = self.alloc_def();
+        let def_id = self.alloc_def(origin_span)?;
         self.lifted_defs.push(VclDef {
             id: def_id,
             name: format!("lifted${label}${}", def_id.0),
@@ -1552,78 +1740,108 @@ impl<'a> LowerBuilder<'a> {
                         span: expr.span,
                     });
                 };
-                let mut cond_map = var_map.clone();
-                let (cond_lets, vcond) =
-                    self.lower_expr_effects(cond, &mut cond_map, mut_locals, Some(ret_ctx))?;
-                let vt = self.lower_expr_fn_tail(then_branch, &cond_map, mut_locals, ret_ctx)?;
-                let ve = self.lower_expr_fn_tail(eb, &cond_map, mut_locals, ret_ctx)?;
-                Ok(wrap_lets(
-                    cond_lets,
-                    VclTerm::If {
-                        cond: Box::new(vcond),
-                        then_branch: Box::new(vt),
-                        else_branch: Box::new(ve),
-                        origin,
+                self.eval_subexpr_and_then(
+                    cond,
+                    var_map,
+                    mut_locals,
+                    ret_ctx,
+                    StepTarget::FnTail,
+                    |this, vcond, cond_map| {
+                        let vt =
+                            this.lower_expr_fn_tail(then_branch, cond_map, mut_locals, ret_ctx)?;
+                        let ve = this.lower_expr_fn_tail(eb, cond_map, mut_locals, ret_ctx)?;
+                        Ok(VclTerm::If {
+                            cond: Box::new(vcond),
+                            then_branch: Box::new(vt),
+                            else_branch: Box::new(ve),
+                            origin,
+                        })
                     },
-                ))
+                )
             }
-            TypedExprKind::Match { scrutinee, arms } => {
-                let mut s_map = var_map.clone();
-                let (s_lets, vscrut) =
-                    self.lower_expr_effects(scrutinee, &mut s_map, mut_locals, Some(ret_ctx))?;
-                let mut varms = Vec::with_capacity(arms.len());
-                for arm in arms {
-                    let mut arm_map = s_map.clone();
-                    let vpat = self.lower_pattern(&arm.pattern, &mut arm_map);
-                    let vguard = match &arm.guard {
-                        Some(g) => {
-                            let mut g_map = arm_map.clone();
-                            let (g_lets, g_term) =
-                                self.lower_expr_effects(g, &mut g_map, mut_locals, Some(ret_ctx))?;
-                            Some(wrap_lets(g_lets, g_term))
-                        }
-                        None => None,
-                    };
-                    let vbody =
-                        self.lower_expr_fn_tail(&arm.body, &arm_map, mut_locals, ret_ctx)?;
-                    varms.push(VclMatchArm {
-                        pattern: vpat,
-                        guard: vguard,
-                        body: vbody,
-                    });
-                }
-                Ok(wrap_lets(
-                    s_lets,
-                    VclTerm::Match {
+            TypedExprKind::Match { scrutinee, arms } => self.eval_subexpr_and_then(
+                scrutinee,
+                var_map,
+                mut_locals,
+                ret_ctx,
+                StepTarget::FnTail,
+                |this, vscrut, s_map| {
+                    let mut varms = Vec::with_capacity(arms.len());
+                    for arm in arms {
+                        let mut arm_map = s_map.clone();
+                        let vpat = this.lower_pattern(&arm.pattern, &mut arm_map)?;
+                        let vguard = match &arm.guard {
+                            Some(g) => {
+                                if expr_may_return(g) {
+                                    return Err(LowerError::UnsupportedImperativeControlFlow {
+                                        reason: "early `return` inside `match` guard is not supported in VCL lowering".to_string(),
+                                        span: g.span,
+                                    });
+                                }
+                                let mut g_map = arm_map.clone();
+                                let (g_lets, g_term) = this.lower_expr_effects(
+                                    g,
+                                    &mut g_map,
+                                    mut_locals,
+                                    Some(ret_ctx),
+                                )?;
+                                Some(wrap_lets(g_lets, g_term))
+                            }
+                            None => None,
+                        };
+                        let vbody =
+                            this.lower_expr_fn_tail(&arm.body, &arm_map, mut_locals, ret_ctx)?;
+                        varms.push(VclMatchArm {
+                            pattern: vpat,
+                            guard: vguard,
+                            body: vbody,
+                        });
+                    }
+                    Ok(VclTerm::Match {
                         scrutinee: Box::new(vscrut),
                         arms: varms,
                         origin,
-                    },
-                ))
-            }
-            TypedExprKind::Return { value } => {
-                let mut local_map = var_map.clone();
-                let (lets, val_term) =
-                    self.lower_expr_effects(value, &mut local_map, mut_locals, Some(ret_ctx))?;
-                Ok(wrap_lets(
-                    lets,
-                    pack_return_value(val_term, &local_map, Some(ret_ctx), origin),
-                ))
-            }
-            _ => {
-                let mut local_map = var_map.clone();
-                let (lets, val_term) =
-                    self.lower_expr_effects(expr, &mut local_map, mut_locals, Some(ret_ctx))?;
-                Ok(wrap_lets(
-                    lets,
-                    pack_return_value(val_term, &local_map, Some(ret_ctx), origin),
-                ))
-            }
+                    })
+                },
+            ),
+            TypedExprKind::Return { value } => self.eval_subexpr_and_then(
+                value,
+                var_map,
+                mut_locals,
+                ret_ctx,
+                StepTarget::FnTail,
+                |_, val_term, local_map| {
+                    Ok(pack_return_value(
+                        val_term,
+                        local_map,
+                        Some(ret_ctx),
+                        origin,
+                    ))
+                },
+            ),
+            _ => self.eval_subexpr_and_then(
+                expr,
+                var_map,
+                mut_locals,
+                ret_ctx,
+                StepTarget::FnTail,
+                |_, val_term, local_map| {
+                    Ok(pack_return_value(
+                        val_term,
+                        local_map,
+                        Some(ret_ctx),
+                        origin,
+                    ))
+                },
+            ),
         }
     }
 
-    /// Lower an expression in value position, threading any `inout` call mutations into
+    /// Lower a return-free expression in value position, threading any `inout` call mutations into
     /// `var_map` and returning pending `Let` bindings that must wrap uses of the returned term.
+    ///
+    /// Fail-closed invariant: any expression containing `return` MUST be lowered through
+    /// `lower_value_to_step` / `eval_subexpr_and_then` and is rejected here.
     fn lower_expr_effects(
         &mut self,
         expr: &SirExpr,
@@ -1631,6 +1849,14 @@ impl<'a> LowerBuilder<'a> {
         mut_locals: &BTreeSet<LocalId>,
         ret_ctx: Option<&FnReturnCtx>,
     ) -> Result<(Vec<PendingLet>, VclTerm), LowerError> {
+        if expr_may_return(expr) {
+            return Err(LowerError::UnsupportedImperativeControlFlow {
+                reason:
+                    "early `return` inside value expression requires Step-mode lowering context"
+                        .to_string(),
+                span: expr.span,
+            });
+        }
         let origin = span_to_origin(self.sm, expr.span);
         match &expr.kind {
             TypedExprKind::IntLit(n) => Ok((
@@ -1872,8 +2098,9 @@ impl<'a> LowerBuilder<'a> {
                             &state_vars,
                             var_map,
                             &mut lets,
+                            expr.span,
                             origin,
-                        );
+                        )?;
                         Ok((lets, res_term))
                     }
                 }
@@ -1943,6 +2170,8 @@ impl<'a> LowerBuilder<'a> {
                         let mut tmap = var_map.clone();
                         let (tl, vt) =
                             self.lower_expr_effects(then_branch, &mut tmap, mut_locals, ret_ctx)?;
+                        let vt =
+                            self.discard_to_unit_if_needed(then_branch, vt, then_branch.span)?;
                         return Ok((
                             lets,
                             VclTerm::If {
@@ -1960,6 +2189,7 @@ impl<'a> LowerBuilder<'a> {
                     let mut tmap = var_map.clone();
                     let (tl, vt) =
                         self.lower_expr_effects(then_branch, &mut tmap, mut_locals, ret_ctx)?;
+                    let vt = self.discard_to_unit_if_needed(then_branch, vt, then_branch.span)?;
                     let vt_packed = wrap_lets(
                         tl,
                         pack_value_and_vars(vt, &state_vars, &tmap, origin.clone()),
@@ -1985,8 +2215,9 @@ impl<'a> LowerBuilder<'a> {
                         &state_vars,
                         var_map,
                         &mut lets,
+                        expr.span,
                         origin,
-                    );
+                    )?;
                     return Ok((lets, res_term));
                 };
                 let mut mutated = BTreeSet::new();
@@ -2040,8 +2271,9 @@ impl<'a> LowerBuilder<'a> {
                         &state_vars,
                         var_map,
                         &mut lets,
+                        expr.span,
                         origin,
-                    );
+                    )?;
                     Ok((lets, res_term))
                 }
             }
@@ -2057,7 +2289,7 @@ impl<'a> LowerBuilder<'a> {
                     let mut varms = Vec::with_capacity(arms.len());
                     for arm in arms {
                         let mut arm_map = var_map.clone();
-                        let vpat = self.lower_pattern(&arm.pattern, &mut arm_map);
+                        let vpat = self.lower_pattern(&arm.pattern, &mut arm_map)?;
                         let vguard = match &arm.guard {
                             Some(g) => {
                                 let mut gmap = arm_map.clone();
@@ -2093,7 +2325,7 @@ impl<'a> LowerBuilder<'a> {
                     let mut varms = Vec::with_capacity(arms.len());
                     for arm in arms {
                         let mut arm_map = var_map.clone();
-                        let vpat = self.lower_pattern(&arm.pattern, &mut arm_map);
+                        let vpat = self.lower_pattern(&arm.pattern, &mut arm_map)?;
                         let vguard = match &arm.guard {
                             Some(g) => {
                                 let mut gmap = arm_map.clone();
@@ -2126,8 +2358,9 @@ impl<'a> LowerBuilder<'a> {
                         &state_vars,
                         var_map,
                         &mut lets,
+                        expr.span,
                         origin,
-                    );
+                    )?;
                     Ok((lets, res_term))
                 }
             }
@@ -2174,7 +2407,7 @@ impl<'a> LowerBuilder<'a> {
                     };
                     if fn_has_inout(callee_fn) {
                         let call_res_ty = lowered_fn_ret_type(callee_fn);
-                        let call_res_vid = self.alloc_var();
+                        let call_res_vid = self.alloc_var(expr.span)?;
                         lets.push(PendingLet {
                             var: call_res_vid,
                             ty: call_res_ty,
@@ -2182,7 +2415,7 @@ impl<'a> LowerBuilder<'a> {
                             origin: origin.clone(),
                         });
                         for (idx, (lid, vty)) in inout_targets.into_iter().enumerate() {
-                            let out_vid = self.alloc_var();
+                            let out_vid = self.alloc_var(expr.span)?;
                             lets.push(PendingLet {
                                 var: out_vid,
                                 ty: vty.clone(),
@@ -2247,25 +2480,19 @@ impl<'a> LowerBuilder<'a> {
             } => self.lower_quantifier(
                 *kind, pattern, elem_ty, coll, body, expr.span, var_map, mut_locals, ret_ctx,
             ),
-            TypedExprKind::Return { value } => {
-                let (lets, val_term) =
-                    self.lower_expr_effects(value, var_map, mut_locals, ret_ctx)?;
-                Ok((lets, pack_return_value(val_term, var_map, ret_ctx, origin)))
-            }
+            TypedExprKind::Return { .. } => Err(LowerError::UnsupportedImperativeControlFlow {
+                reason:
+                    "early `return` inside value expression requires Step-mode lowering context"
+                        .to_string(),
+                span: expr.span,
+            }),
             TypedExprKind::Block { stmts, tail } => {
-                if expr.diverges
-                    && let Some(rc) = ret_ctx
-                {
-                    let term = self.lower_block(
-                        stmts,
-                        tail.as_deref(),
-                        expr.span,
-                        var_map,
-                        mut_locals,
-                        Some(rc),
-                        BlockMode::FnTail,
-                    )?;
-                    return Ok((Vec::new(), term));
+                if expr.diverges {
+                    return Err(LowerError::UnsupportedImperativeControlFlow {
+                        reason: "diverging block inside value expression requires Step-mode lowering context"
+                            .to_string(),
+                        span: expr.span,
+                    });
                 }
                 let mut mutated = BTreeSet::new();
                 collect_assigned_locals_stmts(stmts, mut_locals, &mut mutated);
@@ -2306,14 +2533,16 @@ impl<'a> LowerBuilder<'a> {
                         &state_vars,
                         var_map,
                         &mut lets,
+                        expr.span,
                         origin,
-                    );
+                    )?;
                     Ok((lets, res_term))
                 }
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn bind_exported_tuple(
         &mut self,
         tuple_term: VclTerm,
@@ -2321,14 +2550,15 @@ impl<'a> LowerBuilder<'a> {
         state_vars: &[LocalId],
         var_map: &mut BTreeMap<LocalId, (VarId, VclType)>,
         lets: &mut Vec<PendingLet>,
+        span: Span,
         origin: Option<SourceOrigin>,
-    ) -> VclTerm {
+    ) -> Result<VclTerm, LowerError> {
         let mut tuple_tys = Vec::with_capacity(1 + state_vars.len());
         tuple_tys.push(val_ty);
         for lid in state_vars {
             tuple_tys.push(var_map[lid].1.clone());
         }
-        let res_vid = self.alloc_var();
+        let res_vid = self.alloc_var(span)?;
         lets.push(PendingLet {
             var: res_vid,
             ty: VclType::Tuple(tuple_tys),
@@ -2337,7 +2567,7 @@ impl<'a> LowerBuilder<'a> {
         });
         for (idx, &lid) in state_vars.iter().enumerate() {
             let vty = var_map[&lid].1.clone();
-            let out_vid = self.alloc_var();
+            let out_vid = self.alloc_var(span)?;
             lets.push(PendingLet {
                 var: out_vid,
                 ty: vty.clone(),
@@ -2350,11 +2580,11 @@ impl<'a> LowerBuilder<'a> {
             });
             var_map.insert(lid, (out_vid, vty));
         }
-        VclTerm::TupleProj {
+        Ok(VclTerm::TupleProj {
             tuple: Box::new(VclTerm::var(res_vid)),
             index: 0,
             origin,
-        }
+        })
     }
 
     fn lower_container_op(
@@ -2638,8 +2868,30 @@ impl<'a> LowerBuilder<'a> {
         mut_locals: &BTreeSet<LocalId>,
         ret_ctx: Option<&FnReturnCtx>,
     ) -> Result<(Vec<PendingLet>, VclTerm), LowerError> {
-        let origin = span_to_origin(self.sm, span);
         let (lets, vcoll) = self.lower_expr_effects(coll, var_map, mut_locals, ret_ctx)?;
+        let term =
+            self.lower_quantifier_with_vcoll(kind, pattern, elem_ty, vcoll, body, span, var_map)?;
+        Ok((lets, term))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_quantifier_with_vcoll(
+        &mut self,
+        kind: QuantifierKind,
+        pattern: &TypedPattern,
+        elem_ty: &ValType,
+        vcoll: VclTerm,
+        body: &SirExpr,
+        span: Span,
+        var_map: &BTreeMap<LocalId, (VarId, VclType)>,
+    ) -> Result<VclTerm, LowerError> {
+        if expr_may_return(body) {
+            return Err(LowerError::UnsupportedImperativeControlFlow {
+                reason: "`return` inside a quantifier body is not allowed".to_string(),
+                span: body.span,
+            });
+        }
+        let origin = span_to_origin(self.sm, span);
 
         let mut pat_bound = BTreeSet::new();
         collect_pattern_locals(pattern, &mut pat_bound);
@@ -2656,18 +2908,18 @@ impl<'a> LowerBuilder<'a> {
                 id: outer_vid,
                 origin: origin.clone(),
             });
-            let cap_vid = self.alloc_var();
+            let cap_vid = self.alloc_var(span)?;
             inner_map.insert(lid, (cap_vid, vty.clone()));
             vcl_params.push((cap_vid, format!("cap${}", lid.0), vty));
         }
 
-        let acc_vid = self.alloc_var();
-        let elem_vid = self.alloc_var();
+        let acc_vid = self.alloc_var(span)?;
+        let elem_vid = self.alloc_var(span)?;
         let vcl_elem_ty = lower_val_type(elem_ty);
         vcl_params.push((acc_vid, "acc".to_string(), VclType::Bool));
         vcl_params.push((elem_vid, "elem".to_string(), vcl_elem_ty));
 
-        let vpat = self.lower_pattern(pattern, &mut inner_map);
+        let vpat = self.lower_pattern(pattern, &mut inner_map)?;
         let empty_muts = BTreeSet::new();
         let (p_lets, p_term) = self.lower_expr_effects(body, &mut inner_map, &empty_muts, None)?;
         let vpred = wrap_lets(p_lets, p_term);
@@ -2692,7 +2944,7 @@ impl<'a> LowerBuilder<'a> {
             ),
         };
 
-        let step_def = self.alloc_def();
+        let step_def = self.alloc_def(span)?;
         self.lifted_defs.push(VclDef {
             id: step_def,
             name: format!("lifted$quant${}", step_def.0),
@@ -2704,16 +2956,1580 @@ impl<'a> LowerBuilder<'a> {
             origin: origin.clone(),
         });
 
-        Ok((
-            lets,
-            VclTerm::ListFold {
-                coll: Box::new(vcoll),
-                init: Box::new(VclTerm::bool_lit(init_bool)),
-                step_def,
-                env_args,
-                origin,
+        Ok(VclTerm::ListFold {
+            coll: Box::new(vcoll),
+            init: Box::new(VclTerm::bool_lit(init_bool)),
+            step_def,
+            env_args,
+            origin,
+        })
+    }
+
+    /// Evaluate a subexpression `expr` and pass its resulting value term and updated `var_map`
+    /// to `build_cont`.
+    /// - Fast path (`!expr_may_return(expr)`): emits zero `Step` wrappers (identical to `lower_expr_effects`).
+    /// - Diverging path (`expr.diverges`): skips dead continuation `build_cont` completely.
+    /// - Partial-return path (`expr_may_return(expr) && !expr.diverges`): lowers `expr` to
+    ///   `Step<ret_ctx.vcl_ret_ty, Payload>` and dispatches `Return` vs `Continue`.
+    #[allow(clippy::too_many_arguments)]
+    fn eval_subexpr_and_then<F>(
+        &mut self,
+        expr: &SirExpr,
+        var_map: &BTreeMap<LocalId, (VarId, VclType)>,
+        mut_locals: &BTreeSet<LocalId>,
+        ret_ctx: &FnReturnCtx,
+        target: StepTarget<'_>,
+        build_cont: F,
+    ) -> Result<VclTerm, LowerError>
+    where
+        F: FnOnce(
+            &mut Self,
+            VclTerm,
+            &BTreeMap<LocalId, (VarId, VclType)>,
+        ) -> Result<VclTerm, LowerError>,
+    {
+        if !expr_may_return(expr) {
+            let mut next_map = var_map.clone();
+            let (lets, term) =
+                self.lower_expr_effects(expr, &mut next_map, mut_locals, Some(ret_ctx))?;
+            let cont = build_cont(self, term, &next_map)?;
+            return Ok(wrap_lets(lets, cont));
+        }
+
+        if expr.diverges {
+            return match target {
+                StepTarget::FnTail => self.lower_expr_fn_tail(expr, var_map, mut_locals, ret_ctx),
+                StepTarget::Step(outer_state_ty) => self.lower_value_to_step(
+                    expr,
+                    outer_state_ty,
+                    &[],
+                    var_map,
+                    mut_locals,
+                    ret_ctx,
+                ),
+            };
+        }
+
+        let val_ty = expr
+            .ty
+            .as_ref()
+            .map(lower_val_type)
+            .unwrap_or(VclType::Unit);
+        let mut assigned = BTreeSet::new();
+        collect_assigned_locals_expr(expr, mut_locals, &mut assigned);
+        let step_state_vars: Vec<LocalId> = assigned.into_iter().collect();
+
+        let step_term = self.lower_value_to_step(
+            expr,
+            &val_ty,
+            &step_state_vars,
+            var_map,
+            mut_locals,
+            ret_ctx,
+        )?;
+
+        let origin = span_to_origin(self.sm, expr.span);
+        let ret_vid = self.alloc_var(expr.span)?;
+        let ret_arm_body = match target {
+            StepTarget::FnTail => VclTerm::var(ret_vid),
+            StepTarget::Step(outer_state_ty) => VclTerm::StepReturn {
+                ret_ty: ret_ctx.vcl_ret_ty.clone(),
+                state_ty: outer_state_ty.clone(),
+                value: Box::new(VclTerm::var(ret_vid)),
+                origin: origin.clone(),
             },
-        ))
+        };
+
+        let payload_vid = self.alloc_var(expr.span)?;
+        let cont_body = if step_state_vars.is_empty() {
+            build_cont(
+                self,
+                VclTerm::Var {
+                    id: payload_vid,
+                    origin: origin.clone(),
+                },
+                var_map,
+            )?
+        } else {
+            let mut cont_map = var_map.clone();
+            let mut unpack_lets = Vec::with_capacity(1 + step_state_vars.len());
+            let val_vid = self.alloc_var(expr.span)?;
+            unpack_lets.push(PendingLet {
+                var: val_vid,
+                ty: val_ty,
+                val: VclTerm::TupleProj {
+                    tuple: Box::new(VclTerm::var(payload_vid)),
+                    index: 0,
+                    origin: origin.clone(),
+                },
+                origin: origin.clone(),
+            });
+            for (idx, &lid) in step_state_vars.iter().enumerate() {
+                let (_, vty) = var_map[&lid].clone();
+                let sv_vid = self.alloc_var(expr.span)?;
+                unpack_lets.push(PendingLet {
+                    var: sv_vid,
+                    ty: vty.clone(),
+                    val: VclTerm::TupleProj {
+                        tuple: Box::new(VclTerm::var(payload_vid)),
+                        index: 1 + idx,
+                        origin: origin.clone(),
+                    },
+                    origin: origin.clone(),
+                });
+                cont_map.insert(lid, (sv_vid, vty));
+            }
+            let inner = build_cont(
+                self,
+                VclTerm::Var {
+                    id: val_vid,
+                    origin: origin.clone(),
+                },
+                &cont_map,
+            )?;
+            wrap_lets(unpack_lets, inner)
+        };
+
+        Ok(VclTerm::Match {
+            scrutinee: Box::new(step_term),
+            arms: vec![
+                VclMatchArm {
+                    pattern: VclPattern::StepReturn(Box::new(VclPattern::Bind(ret_vid))),
+                    guard: None,
+                    body: ret_arm_body,
+                },
+                VclMatchArm {
+                    pattern: VclPattern::StepContinue(Box::new(VclPattern::Bind(payload_vid))),
+                    guard: None,
+                    body: cont_body,
+                },
+            ],
+            origin,
+        })
+    }
+
+    /// Strictly evaluate a sequence of subexpressions left-to-right, preserving eager evaluation
+    /// of earlier operands before any later operand that may early-return.
+    #[allow(clippy::too_many_arguments)]
+    fn eval_subexpr_list_and_then<'b, F>(
+        &mut self,
+        exprs: &[&SirExpr],
+        var_map: &BTreeMap<LocalId, (VarId, VclType)>,
+        mut_locals: &BTreeSet<LocalId>,
+        ret_ctx: &FnReturnCtx,
+        target: StepTarget<'_>,
+        build_cont: F,
+    ) -> Result<VclTerm, LowerError>
+    where
+        F: FnOnce(
+                &mut Self,
+                Vec<VclTerm>,
+                &BTreeMap<LocalId, (VarId, VclType)>,
+            ) -> Result<VclTerm, LowerError>
+            + 'b,
+    {
+        self.eval_subexpr_list_acc(
+            exprs,
+            Vec::with_capacity(exprs.len()),
+            var_map,
+            mut_locals,
+            ret_ctx,
+            target,
+            Box::new(build_cont),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn eval_subexpr_list_acc<'b>(
+        &mut self,
+        exprs: &[&SirExpr],
+        mut acc: Vec<VclTerm>,
+        var_map: &BTreeMap<LocalId, (VarId, VclType)>,
+        mut_locals: &BTreeSet<LocalId>,
+        ret_ctx: &FnReturnCtx,
+        target: StepTarget<'_>,
+        build_cont: Box<
+            dyn FnOnce(
+                    &mut Self,
+                    Vec<VclTerm>,
+                    &BTreeMap<LocalId, (VarId, VclType)>,
+                ) -> Result<VclTerm, LowerError>
+                + 'b,
+        >,
+    ) -> Result<VclTerm, LowerError> {
+        let Some((first, rest)) = exprs.split_first() else {
+            return build_cont(self, acc, var_map);
+        };
+        let rest_may_return = rest.iter().any(|e| expr_may_return(e));
+        if !expr_may_return(first) && rest_may_return {
+            let mut next_map = var_map.clone();
+            let (mut lets, term) =
+                self.lower_expr_effects(first, &mut next_map, mut_locals, Some(ret_ctx))?;
+            let first_val = if matches!(term, VclTerm::Lit { .. } | VclTerm::Var { .. }) {
+                term
+            } else {
+                let tmp_vid = self.alloc_var(first.span)?;
+                let tmp_ty = first
+                    .ty
+                    .as_ref()
+                    .map(lower_val_type)
+                    .unwrap_or(VclType::Unit);
+                let first_origin = span_to_origin(self.sm, first.span);
+                lets.push(PendingLet {
+                    var: tmp_vid,
+                    ty: tmp_ty,
+                    val: term,
+                    origin: first_origin.clone(),
+                });
+                VclTerm::Var {
+                    id: tmp_vid,
+                    origin: first_origin,
+                }
+            };
+            acc.push(first_val);
+            let cont = self.eval_subexpr_list_acc(
+                rest, acc, &next_map, mut_locals, ret_ctx, target, build_cont,
+            )?;
+            return Ok(wrap_lets(lets, cont));
+        }
+
+        self.eval_subexpr_and_then(
+            first,
+            var_map,
+            mut_locals,
+            ret_ctx,
+            target.clone(),
+            move |this, first_val, next_map| {
+                acc.push(first_val);
+                this.eval_subexpr_list_acc(
+                    rest, acc, next_map, mut_locals, ret_ctx, target, build_cont,
+                )
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_call_args_and_then<'b, F>(
+        &mut self,
+        args: &[TypedCallArg],
+        var_map: &BTreeMap<LocalId, (VarId, VclType)>,
+        mut_locals: &BTreeSet<LocalId>,
+        ret_ctx: &FnReturnCtx,
+        target: StepTarget<'_>,
+        build_cont: F,
+    ) -> Result<VclTerm, LowerError>
+    where
+        F: FnOnce(
+                &mut Self,
+                Vec<VclTerm>,
+                Vec<(LocalId, VclType)>,
+                &BTreeMap<LocalId, (VarId, VclType)>,
+            ) -> Result<VclTerm, LowerError>
+            + 'b,
+    {
+        self.eval_call_args_acc(
+            args,
+            Vec::with_capacity(args.len()),
+            Vec::new(),
+            var_map,
+            mut_locals,
+            ret_ctx,
+            target,
+            Box::new(build_cont),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn eval_call_args_acc<'b>(
+        &mut self,
+        args: &[TypedCallArg],
+        mut acc_vals: Vec<VclTerm>,
+        mut acc_inouts: Vec<(LocalId, VclType)>,
+        var_map: &BTreeMap<LocalId, (VarId, VclType)>,
+        mut_locals: &BTreeSet<LocalId>,
+        ret_ctx: &FnReturnCtx,
+        target: StepTarget<'_>,
+        build_cont: Box<
+            dyn FnOnce(
+                    &mut Self,
+                    Vec<VclTerm>,
+                    Vec<(LocalId, VclType)>,
+                    &BTreeMap<LocalId, (VarId, VclType)>,
+                ) -> Result<VclTerm, LowerError>
+                + 'b,
+        >,
+    ) -> Result<VclTerm, LowerError> {
+        let Some((first, rest)) = args.split_first() else {
+            return build_cont(self, acc_vals, acc_inouts, var_map);
+        };
+        if first.is_inout {
+            let TypedExprKind::Local { id, .. } = &first.expr.kind else {
+                return Err(LowerError::UnsupportedImperativeControlFlow {
+                    reason: "`inout` argument must be a local variable".to_string(),
+                    span: first.span,
+                });
+            };
+            let (vid, vty) = var_map[id].clone();
+            acc_vals.push(VclTerm::Var {
+                id: vid,
+                origin: span_to_origin(self.sm, first.expr.span),
+            });
+            acc_inouts.push((*id, vty));
+            return self.eval_call_args_acc(
+                rest, acc_vals, acc_inouts, var_map, mut_locals, ret_ctx, target, build_cont,
+            );
+        }
+
+        let rest_may_return = rest.iter().any(|a| !a.is_inout && expr_may_return(&a.expr));
+        if !expr_may_return(&first.expr) && rest_may_return {
+            let mut next_map = var_map.clone();
+            let (mut lets, term) =
+                self.lower_expr_effects(&first.expr, &mut next_map, mut_locals, Some(ret_ctx))?;
+            let first_val = if matches!(term, VclTerm::Lit { .. } | VclTerm::Var { .. }) {
+                term
+            } else {
+                let tmp_vid = self.alloc_var(first.expr.span)?;
+                let tmp_ty = first
+                    .expr
+                    .ty
+                    .as_ref()
+                    .map(lower_val_type)
+                    .unwrap_or(VclType::Unit);
+                let first_origin = span_to_origin(self.sm, first.expr.span);
+                lets.push(PendingLet {
+                    var: tmp_vid,
+                    ty: tmp_ty,
+                    val: term,
+                    origin: first_origin.clone(),
+                });
+                VclTerm::Var {
+                    id: tmp_vid,
+                    origin: first_origin,
+                }
+            };
+            acc_vals.push(first_val);
+            let cont = self.eval_call_args_acc(
+                rest, acc_vals, acc_inouts, &next_map, mut_locals, ret_ctx, target, build_cont,
+            )?;
+            return Ok(wrap_lets(lets, cont));
+        }
+
+        self.eval_subexpr_and_then(
+            &first.expr,
+            var_map,
+            mut_locals,
+            ret_ctx,
+            target.clone(),
+            move |this, first_val, next_map| {
+                acc_vals.push(first_val);
+                this.eval_call_args_acc(
+                    rest, acc_vals, acc_inouts, next_map, mut_locals, ret_ctx, target, build_cont,
+                )
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_step_value(
+        &mut self,
+        expr: &SirExpr,
+        val_ty: &VclType,
+        val_term: VclTerm,
+        state_vars: &[LocalId],
+        payload_ty: &VclType,
+        var_map: &BTreeMap<LocalId, (VarId, VclType)>,
+        ret_ctx: &FnReturnCtx,
+    ) -> Result<VclTerm, LowerError> {
+        let origin = span_to_origin(self.sm, expr.span);
+        let term = if *val_ty == VclType::Unit {
+            self.discard_to_unit_if_needed(expr, val_term, expr.span)?
+        } else {
+            val_term
+        };
+        let payload = pack_val_step_payload(term, state_vars, var_map, origin.clone());
+        Ok(VclTerm::StepContinue {
+            ret_ty: ret_ctx.vcl_ret_ty.clone(),
+            state_ty: payload_ty.clone(),
+            state: Box::new(payload),
+            origin,
+        })
+    }
+
+    /// Lower an expression that may early-return into `Step<ret_ctx.vcl_ret_ty, Payload>`,
+    /// where `Payload` is `val_ty` when `state_vars.is_empty()` or `(val_ty, S_1, ..., S_k)`.
+    #[allow(clippy::too_many_arguments)]
+    fn lower_value_to_step(
+        &mut self,
+        expr: &SirExpr,
+        val_ty: &VclType,
+        state_vars: &[LocalId],
+        var_map: &BTreeMap<LocalId, (VarId, VclType)>,
+        mut_locals: &BTreeSet<LocalId>,
+        ret_ctx: &FnReturnCtx,
+    ) -> Result<VclTerm, LowerError> {
+        let payload_ty = make_val_step_payload_type(val_ty, state_vars, var_map);
+        let origin = span_to_origin(self.sm, expr.span);
+
+        if !expr_may_return(expr) {
+            let mut next_map = var_map.clone();
+            let (lets, val_term) =
+                self.lower_expr_effects(expr, &mut next_map, mut_locals, Some(ret_ctx))?;
+            let step = self.finish_step_value(
+                expr,
+                val_ty,
+                val_term,
+                state_vars,
+                &payload_ty,
+                &next_map,
+                ret_ctx,
+            )?;
+            return Ok(wrap_lets(lets, step));
+        }
+
+        match &expr.kind {
+            TypedExprKind::Return { value } => self.eval_subexpr_and_then(
+                value,
+                var_map,
+                mut_locals,
+                ret_ctx,
+                StepTarget::Step(&payload_ty),
+                |_, val_term, next_map| {
+                    let packed =
+                        pack_return_value(val_term, next_map, Some(ret_ctx), origin.clone());
+                    Ok(VclTerm::StepReturn {
+                        ret_ty: ret_ctx.vcl_ret_ty.clone(),
+                        state_ty: payload_ty.clone(),
+                        value: Box::new(packed),
+                        origin,
+                    })
+                },
+            ),
+            TypedExprKind::Block { stmts, tail } => self.lower_block_to_step(
+                stmts,
+                tail.as_deref(),
+                expr.span,
+                val_ty,
+                state_vars,
+                &payload_ty,
+                var_map,
+                mut_locals,
+                ret_ctx,
+            ),
+            TypedExprKind::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                if else_branch.is_none() && *val_ty != VclType::Unit {
+                    return Err(LowerError::UnsupportedImperativeControlFlow {
+                        reason: "`if` without `else` in value position".to_string(),
+                        span: expr.span,
+                    });
+                }
+                self.eval_subexpr_and_then(
+                    cond,
+                    var_map,
+                    mut_locals,
+                    ret_ctx,
+                    StepTarget::Step(&payload_ty),
+                    |this, vcond, cond_map| {
+                        let vt = this.lower_value_to_step(
+                            then_branch,
+                            val_ty,
+                            state_vars,
+                            cond_map,
+                            mut_locals,
+                            ret_ctx,
+                        )?;
+                        let ve = match else_branch {
+                            Some(eb) => this.lower_value_to_step(
+                                eb, val_ty, state_vars, cond_map, mut_locals, ret_ctx,
+                            )?,
+                            None => {
+                                let payload = pack_val_step_payload(
+                                    VclTerm::Lit {
+                                        value: VclValue::Unit,
+                                        origin: origin.clone(),
+                                    },
+                                    state_vars,
+                                    cond_map,
+                                    origin.clone(),
+                                );
+                                VclTerm::StepContinue {
+                                    ret_ty: ret_ctx.vcl_ret_ty.clone(),
+                                    state_ty: payload_ty.clone(),
+                                    state: Box::new(payload),
+                                    origin: origin.clone(),
+                                }
+                            }
+                        };
+                        Ok(VclTerm::If {
+                            cond: Box::new(vcond),
+                            then_branch: Box::new(vt),
+                            else_branch: Box::new(ve),
+                            origin,
+                        })
+                    },
+                )
+            }
+            TypedExprKind::Match { scrutinee, arms } => self.eval_subexpr_and_then(
+                scrutinee,
+                var_map,
+                mut_locals,
+                ret_ctx,
+                StepTarget::Step(&payload_ty),
+                |this, vscrut, s_map| {
+                    let mut varms = Vec::with_capacity(arms.len());
+                    for arm in arms {
+                        let mut arm_map = s_map.clone();
+                        let vpat = this.lower_pattern(&arm.pattern, &mut arm_map)?;
+                        let vguard = match &arm.guard {
+                            Some(g) => {
+                                if expr_may_return(g) {
+                                    return Err(LowerError::UnsupportedImperativeControlFlow {
+                                        reason: "early `return` inside `match` guard is not supported in VCL lowering".to_string(),
+                                        span: g.span,
+                                    });
+                                }
+                                let mut gmap = arm_map.clone();
+                                let (gl, gt) = this.lower_expr_effects(
+                                    g,
+                                    &mut gmap,
+                                    mut_locals,
+                                    Some(ret_ctx),
+                                )?;
+                                Some(wrap_lets(gl, gt))
+                            }
+                            None => None,
+                        };
+                        let vbody = this.lower_value_to_step(
+                            &arm.body, val_ty, state_vars, &arm_map, mut_locals, ret_ctx,
+                        )?;
+                        varms.push(VclMatchArm {
+                            pattern: vpat,
+                            guard: vguard,
+                            body: vbody,
+                        });
+                    }
+                    Ok(VclTerm::Match {
+                        scrutinee: Box::new(vscrut),
+                        arms: varms,
+                        origin,
+                    })
+                },
+            ),
+            TypedExprKind::Binary {
+                op: op @ (BinOp::And | BinOp::Or),
+                lhs,
+                rhs,
+            } => self.eval_subexpr_and_then(
+                lhs,
+                var_map,
+                mut_locals,
+                ret_ctx,
+                StepTarget::Step(&payload_ty),
+                |this, vl, l_map| {
+                    let rhs_step = this.lower_value_to_step(
+                        rhs, val_ty, state_vars, l_map, mut_locals, ret_ctx,
+                    )?;
+                    let short_val = if *val_ty == VclType::Unit {
+                        VclTerm::Lit {
+                            value: VclValue::Unit,
+                            origin: origin.clone(),
+                        }
+                    } else {
+                        VclTerm::bool_lit(*op == BinOp::Or)
+                    };
+                    let short_payload =
+                        pack_val_step_payload(short_val, state_vars, l_map, origin.clone());
+                    let short_step = VclTerm::StepContinue {
+                        ret_ty: ret_ctx.vcl_ret_ty.clone(),
+                        state_ty: payload_ty.clone(),
+                        state: Box::new(short_payload),
+                        origin: origin.clone(),
+                    };
+                    if *op == BinOp::And {
+                        Ok(VclTerm::If {
+                            cond: Box::new(vl),
+                            then_branch: Box::new(rhs_step),
+                            else_branch: Box::new(short_step),
+                            origin,
+                        })
+                    } else {
+                        Ok(VclTerm::If {
+                            cond: Box::new(vl),
+                            then_branch: Box::new(short_step),
+                            else_branch: Box::new(rhs_step),
+                            origin,
+                        })
+                    }
+                },
+            ),
+            TypedExprKind::Binary { op, lhs, rhs } => self.eval_subexpr_list_and_then(
+                &[lhs.as_ref(), rhs.as_ref()],
+                var_map,
+                mut_locals,
+                ret_ctx,
+                StepTarget::Step(&payload_ty),
+                |this, vals, next_map| {
+                    let mut it = vals.into_iter();
+                    let l = it.next().unwrap();
+                    let r = it.next().unwrap();
+                    let term = if *op == BinOp::Concat {
+                        VclTerm::Container {
+                            op: VclContainerOp::ListConcat {
+                                lhs: Box::new(l),
+                                rhs: Box::new(r),
+                            },
+                            origin: origin.clone(),
+                        }
+                    } else {
+                        let vop = match op {
+                            BinOp::Add => VclBinOp::Add,
+                            BinOp::Sub => VclBinOp::Sub,
+                            BinOp::Mul => VclBinOp::Mul,
+                            BinOp::Div => VclBinOp::Div,
+                            BinOp::Mod => VclBinOp::Mod,
+                            BinOp::Eq => VclBinOp::Eq,
+                            BinOp::Ne => VclBinOp::Ne,
+                            BinOp::Lt => VclBinOp::Lt,
+                            BinOp::Le => VclBinOp::Le,
+                            BinOp::Gt => VclBinOp::Gt,
+                            BinOp::Ge => VclBinOp::Ge,
+                            BinOp::And | BinOp::Or | BinOp::Concat => unreachable!(),
+                        };
+                        VclTerm::Binary {
+                            op: vop,
+                            lhs: Box::new(l),
+                            rhs: Box::new(r),
+                            origin: origin.clone(),
+                        }
+                    };
+                    this.finish_step_value(
+                        expr,
+                        val_ty,
+                        term,
+                        state_vars,
+                        &payload_ty,
+                        next_map,
+                        ret_ctx,
+                    )
+                },
+            ),
+            TypedExprKind::Unary { op, expr: inner } => {
+                let vop = match op {
+                    UnaryOp::Neg => VclUnaryOp::Neg,
+                    UnaryOp::Not => VclUnaryOp::Not,
+                };
+                self.eval_subexpr_and_then(
+                    inner,
+                    var_map,
+                    mut_locals,
+                    ret_ctx,
+                    StepTarget::Step(&payload_ty),
+                    |this, v, next_map| {
+                        let term = VclTerm::Unary {
+                            op: vop,
+                            expr: Box::new(v),
+                            origin: origin.clone(),
+                        };
+                        this.finish_step_value(
+                            expr,
+                            val_ty,
+                            term,
+                            state_vars,
+                            &payload_ty,
+                            next_map,
+                            ret_ctx,
+                        )
+                    },
+                )
+            }
+            TypedExprKind::TupleLit(items) => {
+                let refs: Vec<&SirExpr> = items.iter().collect();
+                self.eval_subexpr_list_and_then(
+                    &refs,
+                    var_map,
+                    mut_locals,
+                    ret_ctx,
+                    StepTarget::Step(&payload_ty),
+                    |this, vitems, next_map| {
+                        let term = if vitems.is_empty() {
+                            VclTerm::Lit {
+                                value: VclValue::Unit,
+                                origin: origin.clone(),
+                            }
+                        } else {
+                            VclTerm::TupleLit {
+                                items: vitems,
+                                origin: origin.clone(),
+                            }
+                        };
+                        this.finish_step_value(
+                            expr,
+                            val_ty,
+                            term,
+                            state_vars,
+                            &payload_ty,
+                            next_map,
+                            ret_ctx,
+                        )
+                    },
+                )
+            }
+            TypedExprKind::TupleProj { tuple, index } => self.eval_subexpr_and_then(
+                tuple,
+                var_map,
+                mut_locals,
+                ret_ctx,
+                StepTarget::Step(&payload_ty),
+                |this, t, next_map| {
+                    let term = VclTerm::TupleProj {
+                        tuple: Box::new(t),
+                        index: *index,
+                        origin: origin.clone(),
+                    };
+                    this.finish_step_value(
+                        expr,
+                        val_ty,
+                        term,
+                        state_vars,
+                        &payload_ty,
+                        next_map,
+                        ret_ctx,
+                    )
+                },
+            ),
+            TypedExprKind::OptionSome { elem_ty, value } => self.eval_subexpr_and_then(
+                value,
+                var_map,
+                mut_locals,
+                ret_ctx,
+                StepTarget::Step(&payload_ty),
+                |this, v, next_map| {
+                    let term = VclTerm::SomeLit {
+                        elem_ty: lower_val_type(elem_ty),
+                        value: Box::new(v),
+                        origin: origin.clone(),
+                    };
+                    this.finish_step_value(
+                        expr,
+                        val_ty,
+                        term,
+                        state_vars,
+                        &payload_ty,
+                        next_map,
+                        ret_ctx,
+                    )
+                },
+            ),
+            TypedExprKind::ListLit { elem_ty, items } => {
+                let refs: Vec<&SirExpr> = items.iter().collect();
+                self.eval_subexpr_list_and_then(
+                    &refs,
+                    var_map,
+                    mut_locals,
+                    ret_ctx,
+                    StepTarget::Step(&payload_ty),
+                    |this, vitems, next_map| {
+                        let term = VclTerm::ListLit {
+                            elem_ty: lower_val_type(elem_ty),
+                            items: vitems,
+                            origin: origin.clone(),
+                        };
+                        this.finish_step_value(
+                            expr,
+                            val_ty,
+                            term,
+                            state_vars,
+                            &payload_ty,
+                            next_map,
+                            ret_ctx,
+                        )
+                    },
+                )
+            }
+            TypedExprKind::MapLit {
+                key_ty,
+                val_ty: map_val_ty,
+                entries,
+            } => {
+                let mut refs = Vec::with_capacity(entries.len() * 2);
+                for (k, v) in entries {
+                    refs.push(k);
+                    refs.push(v);
+                }
+                self.eval_subexpr_list_and_then(
+                    &refs,
+                    var_map,
+                    mut_locals,
+                    ret_ctx,
+                    StepTarget::Step(&payload_ty),
+                    |this, flat_vals, next_map| {
+                        let mut ventries = Vec::with_capacity(entries.len());
+                        let mut it = flat_vals.into_iter();
+                        while let (Some(k), Some(v)) = (it.next(), it.next()) {
+                            ventries.push((k, v));
+                        }
+                        let term = VclTerm::MapLit {
+                            key_ty: lower_val_type(key_ty),
+                            val_ty: lower_val_type(map_val_ty),
+                            entries: ventries,
+                            origin: origin.clone(),
+                        };
+                        this.finish_step_value(
+                            expr,
+                            val_ty,
+                            term,
+                            state_vars,
+                            &payload_ty,
+                            next_map,
+                            ret_ctx,
+                        )
+                    },
+                )
+            }
+            TypedExprKind::StructLit { id, fields } => {
+                let refs: Vec<&SirExpr> = fields.iter().collect();
+                self.eval_subexpr_list_and_then(
+                    &refs,
+                    var_map,
+                    mut_locals,
+                    ret_ctx,
+                    StepTarget::Step(&payload_ty),
+                    |this, vfields, next_map| {
+                        let term = VclTerm::StructLit {
+                            id: StructId(id.0),
+                            fields: vfields,
+                            origin: origin.clone(),
+                        };
+                        this.finish_step_value(
+                            expr,
+                            val_ty,
+                            term,
+                            state_vars,
+                            &payload_ty,
+                            next_map,
+                            ret_ctx,
+                        )
+                    },
+                )
+            }
+            TypedExprKind::FieldProj {
+                base, field_idx, ..
+            } => self.eval_subexpr_and_then(
+                base,
+                var_map,
+                mut_locals,
+                ret_ctx,
+                StepTarget::Step(&payload_ty),
+                |this, b, next_map| {
+                    let term = VclTerm::FieldProj {
+                        base: Box::new(b),
+                        field_idx: *field_idx,
+                        origin: origin.clone(),
+                    };
+                    this.finish_step_value(
+                        expr,
+                        val_ty,
+                        term,
+                        state_vars,
+                        &payload_ty,
+                        next_map,
+                        ret_ctx,
+                    )
+                },
+            ),
+            TypedExprKind::EnumLit {
+                id,
+                variant_idx,
+                payload: Some(p),
+            } => self.eval_subexpr_and_then(
+                p,
+                var_map,
+                mut_locals,
+                ret_ctx,
+                StepTarget::Step(&payload_ty),
+                |this, pv, next_map| {
+                    let term = VclTerm::EnumLit {
+                        id: EnumId(id.0),
+                        variant_idx: *variant_idx,
+                        payload: Some(Box::new(pv)),
+                        origin: origin.clone(),
+                    };
+                    this.finish_step_value(
+                        expr,
+                        val_ty,
+                        term,
+                        state_vars,
+                        &payload_ty,
+                        next_map,
+                        ret_ctx,
+                    )
+                },
+            ),
+            TypedExprKind::Call {
+                target,
+                callee_name,
+                args,
+                ..
+            } => self.eval_call_args_and_then(
+                args,
+                var_map,
+                mut_locals,
+                ret_ctx,
+                StepTarget::Step(&payload_ty),
+                |this, vargs, inout_targets, next_map| match target {
+                    CallTarget::Function(fid) => {
+                        let callee_fn = this
+                            .module
+                            .function(*fid)
+                            .expect("called FnId must exist in SirModule");
+                        let call_term = VclTerm::Call {
+                            callee: DefId(fid.0),
+                            args: vargs,
+                            origin: origin.clone(),
+                        };
+                        if fn_has_inout(callee_fn) {
+                            let mut call_map = next_map.clone();
+                            let mut lets = Vec::new();
+                            let call_res_ty = lowered_fn_ret_type(callee_fn);
+                            let call_res_vid = this.alloc_var(expr.span)?;
+                            lets.push(PendingLet {
+                                var: call_res_vid,
+                                ty: call_res_ty,
+                                val: call_term,
+                                origin: origin.clone(),
+                            });
+                            for (idx, (lid, vty)) in inout_targets.into_iter().enumerate() {
+                                let out_vid = this.alloc_var(expr.span)?;
+                                lets.push(PendingLet {
+                                    var: out_vid,
+                                    ty: vty.clone(),
+                                    val: VclTerm::TupleProj {
+                                        tuple: Box::new(VclTerm::var(call_res_vid)),
+                                        index: 1 + idx,
+                                        origin: origin.clone(),
+                                    },
+                                    origin: origin.clone(),
+                                });
+                                call_map.insert(lid, (out_vid, vty));
+                            }
+                            let ret_proj = VclTerm::TupleProj {
+                                tuple: Box::new(VclTerm::var(call_res_vid)),
+                                index: 0,
+                                origin: origin.clone(),
+                            };
+                            let step = this.finish_step_value(
+                                expr,
+                                val_ty,
+                                ret_proj,
+                                state_vars,
+                                &payload_ty,
+                                &call_map,
+                                ret_ctx,
+                            )?;
+                            Ok(wrap_lets(lets, step))
+                        } else {
+                            this.finish_step_value(
+                                expr,
+                                val_ty,
+                                call_term,
+                                state_vars,
+                                &payload_ty,
+                                next_map,
+                                ret_ctx,
+                            )
+                        }
+                    }
+                    CallTarget::Contract(cid) => {
+                        if let Some((subst_cid, target_def_id)) = this.contract_call_subst
+                            && *cid == subst_cid
+                        {
+                            let call_term = VclTerm::Call {
+                                callee: target_def_id,
+                                args: vargs,
+                                origin: origin.clone(),
+                            };
+                            this.finish_step_value(
+                                expr,
+                                val_ty,
+                                call_term,
+                                state_vars,
+                                &payload_ty,
+                                next_map,
+                                ret_ctx,
+                            )
+                        } else {
+                            Err(LowerError::AbstractContractInTerm {
+                                callee: callee_name.clone(),
+                                span: expr.span,
+                            })
+                        }
+                    }
+                },
+            ),
+            TypedExprKind::ContainerOp(cop) => match cop {
+                TypedContainerOp::ListLen(a)
+                | TypedContainerOp::ListIsEmpty(a)
+                | TypedContainerOp::ListSumInt(a)
+                | TypedContainerOp::MapLen(a)
+                | TypedContainerOp::MapKeys(a)
+                | TypedContainerOp::MapValues(a) => self.eval_subexpr_and_then(
+                    a,
+                    var_map,
+                    mut_locals,
+                    ret_ctx,
+                    StepTarget::Step(&payload_ty),
+                    |this, va, next_map| {
+                        let term = match cop {
+                            TypedContainerOp::ListLen(_) => VclTerm::Container {
+                                op: VclContainerOp::ListLen { list: Box::new(va) },
+                                origin: origin.clone(),
+                            },
+                            TypedContainerOp::ListIsEmpty(_) => VclTerm::Binary {
+                                op: VclBinOp::Eq,
+                                lhs: Box::new(VclTerm::Container {
+                                    op: VclContainerOp::ListLen { list: Box::new(va) },
+                                    origin: origin.clone(),
+                                }),
+                                rhs: Box::new(VclTerm::int_lit(0)),
+                                origin: origin.clone(),
+                            },
+                            TypedContainerOp::ListSumInt(_) => VclTerm::Container {
+                                op: VclContainerOp::ListSumInt { list: Box::new(va) },
+                                origin: origin.clone(),
+                            },
+                            TypedContainerOp::MapLen(_) => VclTerm::Container {
+                                op: VclContainerOp::MapLen { map: Box::new(va) },
+                                origin: origin.clone(),
+                            },
+                            TypedContainerOp::MapKeys(_) => VclTerm::Container {
+                                op: VclContainerOp::MapKeys { map: Box::new(va) },
+                                origin: origin.clone(),
+                            },
+                            TypedContainerOp::MapValues(_) => VclTerm::Container {
+                                op: VclContainerOp::MapValues { map: Box::new(va) },
+                                origin: origin.clone(),
+                            },
+                            _ => unreachable!(),
+                        };
+                        this.finish_step_value(
+                            expr,
+                            val_ty,
+                            term,
+                            state_vars,
+                            &payload_ty,
+                            next_map,
+                            ret_ctx,
+                        )
+                    },
+                ),
+                TypedContainerOp::ListGet { list: a, index: b }
+                | TypedContainerOp::ListContains { list: a, elem: b }
+                | TypedContainerOp::ListPush { list: a, elem: b }
+                | TypedContainerOp::MapContains { map: a, key: b }
+                | TypedContainerOp::MapGet { map: a, key: b }
+                | TypedContainerOp::MapRemove { map: a, key: b } => self
+                    .eval_subexpr_list_and_then(
+                        &[a.as_ref(), b.as_ref()],
+                        var_map,
+                        mut_locals,
+                        ret_ctx,
+                        StepTarget::Step(&payload_ty),
+                        |this, vals, next_map| {
+                            let mut it = vals.into_iter();
+                            let va = it.next().unwrap();
+                            let vb = it.next().unwrap();
+                            let op = match cop {
+                                TypedContainerOp::ListGet { .. } => VclContainerOp::ListGet {
+                                    list: Box::new(va),
+                                    index: Box::new(vb),
+                                },
+                                TypedContainerOp::ListContains { .. } => {
+                                    VclContainerOp::ListContains {
+                                        list: Box::new(va),
+                                        elem: Box::new(vb),
+                                    }
+                                }
+                                TypedContainerOp::ListPush { .. } => VclContainerOp::ListPush {
+                                    list: Box::new(va),
+                                    elem: Box::new(vb),
+                                },
+                                TypedContainerOp::MapContains { .. } => {
+                                    VclContainerOp::MapContains {
+                                        map: Box::new(va),
+                                        key: Box::new(vb),
+                                    }
+                                }
+                                TypedContainerOp::MapGet { .. } => VclContainerOp::MapGet {
+                                    map: Box::new(va),
+                                    key: Box::new(vb),
+                                },
+                                TypedContainerOp::MapRemove { .. } => VclContainerOp::MapRemove {
+                                    map: Box::new(va),
+                                    key: Box::new(vb),
+                                },
+                                _ => unreachable!(),
+                            };
+                            this.finish_step_value(
+                                expr,
+                                val_ty,
+                                VclTerm::Container {
+                                    op,
+                                    origin: origin.clone(),
+                                },
+                                state_vars,
+                                &payload_ty,
+                                next_map,
+                                ret_ctx,
+                            )
+                        },
+                    ),
+                TypedContainerOp::MapInsert { map, key, val } => self.eval_subexpr_list_and_then(
+                    &[map.as_ref(), key.as_ref(), val.as_ref()],
+                    var_map,
+                    mut_locals,
+                    ret_ctx,
+                    StepTarget::Step(&payload_ty),
+                    |this, vals, next_map| {
+                        let mut it = vals.into_iter();
+                        let vm = it.next().unwrap();
+                        let vk = it.next().unwrap();
+                        let vv = it.next().unwrap();
+                        this.finish_step_value(
+                            expr,
+                            val_ty,
+                            VclTerm::Container {
+                                op: VclContainerOp::MapSet {
+                                    map: Box::new(vm),
+                                    key: Box::new(vk),
+                                    val: Box::new(vv),
+                                },
+                                origin: origin.clone(),
+                            },
+                            state_vars,
+                            &payload_ty,
+                            next_map,
+                            ret_ctx,
+                        )
+                    },
+                ),
+                TypedContainerOp::ListMap { list, param, body } => self.eval_subexpr_and_then(
+                    list,
+                    var_map,
+                    mut_locals,
+                    ret_ctx,
+                    StepTarget::Step(&payload_ty),
+                    |this, vlist, next_map| {
+                        let (map_def, env_args) = this.lift_closure(
+                            "map",
+                            std::slice::from_ref(param),
+                            body,
+                            next_map,
+                            expr.span,
+                        )?;
+                        this.finish_step_value(
+                            expr,
+                            val_ty,
+                            VclTerm::ListMap {
+                                list: Box::new(vlist),
+                                map_def,
+                                env_args,
+                                origin: origin.clone(),
+                            },
+                            state_vars,
+                            &payload_ty,
+                            next_map,
+                            ret_ctx,
+                        )
+                    },
+                ),
+                TypedContainerOp::ListFilter { list, param, body } => self.eval_subexpr_and_then(
+                    list,
+                    var_map,
+                    mut_locals,
+                    ret_ctx,
+                    StepTarget::Step(&payload_ty),
+                    |this, vlist, next_map| {
+                        let (pred_def, env_args) = this.lift_closure(
+                            "filter",
+                            std::slice::from_ref(param),
+                            body,
+                            next_map,
+                            expr.span,
+                        )?;
+                        this.finish_step_value(
+                            expr,
+                            val_ty,
+                            VclTerm::ListFilter {
+                                list: Box::new(vlist),
+                                pred_def,
+                                env_args,
+                                origin: origin.clone(),
+                            },
+                            state_vars,
+                            &payload_ty,
+                            next_map,
+                            ret_ctx,
+                        )
+                    },
+                ),
+                TypedContainerOp::ListFold {
+                    list,
+                    init,
+                    acc_param,
+                    elem_param,
+                    body,
+                } => self.eval_subexpr_list_and_then(
+                    &[list.as_ref(), init.as_ref()],
+                    var_map,
+                    mut_locals,
+                    ret_ctx,
+                    StepTarget::Step(&payload_ty),
+                    |this, vals, next_map| {
+                        let mut it = vals.into_iter();
+                        let vlist = it.next().unwrap();
+                        let vinit = it.next().unwrap();
+                        let (step_def, env_args) = this.lift_closure(
+                            "fold",
+                            &[acc_param.clone(), elem_param.clone()],
+                            body,
+                            next_map,
+                            expr.span,
+                        )?;
+                        this.finish_step_value(
+                            expr,
+                            val_ty,
+                            VclTerm::ListFold {
+                                coll: Box::new(vlist),
+                                init: Box::new(vinit),
+                                step_def,
+                                env_args,
+                                origin: origin.clone(),
+                            },
+                            state_vars,
+                            &payload_ty,
+                            next_map,
+                            ret_ctx,
+                        )
+                    },
+                ),
+                TypedContainerOp::MapMapValues {
+                    map,
+                    key_param,
+                    val_param,
+                    body,
+                } => self.eval_subexpr_and_then(
+                    map,
+                    var_map,
+                    mut_locals,
+                    ret_ctx,
+                    StepTarget::Step(&payload_ty),
+                    |this, vmap, next_map| {
+                        let (map_def, env_args) = this.lift_closure(
+                            "map_values",
+                            &[key_param.clone(), val_param.clone()],
+                            body,
+                            next_map,
+                            expr.span,
+                        )?;
+                        this.finish_step_value(
+                            expr,
+                            val_ty,
+                            VclTerm::MapMapValues {
+                                map: Box::new(vmap),
+                                map_def,
+                                env_args,
+                                origin: origin.clone(),
+                            },
+                            state_vars,
+                            &payload_ty,
+                            next_map,
+                            ret_ctx,
+                        )
+                    },
+                ),
+            },
+            TypedExprKind::Quantifier {
+                kind,
+                pattern,
+                elem_ty,
+                coll,
+                body,
+            } => self.eval_subexpr_and_then(
+                coll,
+                var_map,
+                mut_locals,
+                ret_ctx,
+                StepTarget::Step(&payload_ty),
+                |this, vcoll, next_map| {
+                    let term = this.lower_quantifier_with_vcoll(
+                        *kind, pattern, elem_ty, vcoll, body, expr.span, next_map,
+                    )?;
+                    this.finish_step_value(
+                        expr,
+                        val_ty,
+                        term,
+                        state_vars,
+                        &payload_ty,
+                        next_map,
+                        ret_ctx,
+                    )
+                },
+            ),
+            TypedExprKind::IntLit(_)
+            | TypedExprKind::U64Lit(_)
+            | TypedExprKind::BoolLit(_)
+            | TypedExprKind::Local { .. }
+            | TypedExprKind::OptionNone { .. }
+            | TypedExprKind::EnumLit { payload: None, .. } => {
+                unreachable!("leaf expression cannot satisfy expr_may_return")
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_block_to_step(
+        &mut self,
+        stmts: &[TypedStmt],
+        tail: Option<&SirExpr>,
+        block_span: Span,
+        val_ty: &VclType,
+        state_vars: &[LocalId],
+        payload_ty: &VclType,
+        var_map: &BTreeMap<LocalId, (VarId, VclType)>,
+        mut_locals: &BTreeSet<LocalId>,
+        ret_ctx: &FnReturnCtx,
+    ) -> Result<VclTerm, LowerError> {
+        let Some((first, rest)) = stmts.split_first() else {
+            let origin = span_to_origin(self.sm, block_span);
+            return match tail {
+                Some(t) => {
+                    self.lower_value_to_step(t, val_ty, state_vars, var_map, mut_locals, ret_ctx)
+                }
+                None => {
+                    if *val_ty != VclType::Unit {
+                        return Err(LowerError::UnsupportedImperativeControlFlow {
+                            reason: "void block cannot produce non-unit value".to_string(),
+                            span: block_span,
+                        });
+                    }
+                    let payload = pack_val_step_payload(
+                        VclTerm::Lit {
+                            value: VclValue::Unit,
+                            origin: origin.clone(),
+                        },
+                        state_vars,
+                        var_map,
+                        origin.clone(),
+                    );
+                    Ok(VclTerm::StepContinue {
+                        ret_ty: ret_ctx.vcl_ret_ty.clone(),
+                        state_ty: payload_ty.clone(),
+                        state: Box::new(payload),
+                        origin,
+                    })
+                }
+            };
+        };
+
+        match first {
+            TypedStmt::Let {
+                id,
+                mutable,
+                ty,
+                value,
+                span,
+                ..
+            } => self.eval_subexpr_and_then(
+                value,
+                var_map,
+                mut_locals,
+                ret_ctx,
+                StepTarget::Step(payload_ty),
+                |this, val_term, next_map| {
+                    let mut inner_map = next_map.clone();
+                    let vid = this.alloc_var(*span)?;
+                    let vty = lower_val_type(ty);
+                    inner_map.insert(*id, (vid, vty.clone()));
+                    let mut inner_muts = mut_locals.clone();
+                    if *mutable {
+                        inner_muts.insert(*id);
+                    }
+                    let cont = this.lower_block_to_step(
+                        rest,
+                        tail,
+                        block_span,
+                        val_ty,
+                        state_vars,
+                        payload_ty,
+                        &inner_map,
+                        &inner_muts,
+                        ret_ctx,
+                    )?;
+                    Ok(VclTerm::Let {
+                        var: vid,
+                        ty: vty,
+                        val: Box::new(val_term),
+                        body: Box::new(cont),
+                        origin: span_to_origin(this.sm, *span),
+                    })
+                },
+            ),
+            TypedStmt::Assign {
+                id, value, span, ..
+            } => self.eval_subexpr_and_then(
+                value,
+                var_map,
+                mut_locals,
+                ret_ctx,
+                StepTarget::Step(payload_ty),
+                |this, val_term, next_map| {
+                    let (_, vty) = next_map[id].clone();
+                    let mut inner_map = next_map.clone();
+                    let vid = this.alloc_var(*span)?;
+                    inner_map.insert(*id, (vid, vty.clone()));
+                    let cont = this.lower_block_to_step(
+                        rest, tail, block_span, val_ty, state_vars, payload_ty, &inner_map,
+                        mut_locals, ret_ctx,
+                    )?;
+                    Ok(VclTerm::Let {
+                        var: vid,
+                        ty: vty,
+                        val: Box::new(val_term),
+                        body: Box::new(cont),
+                        origin: span_to_origin(this.sm, *span),
+                    })
+                },
+            ),
+            TypedStmt::For {
+                pattern,
+                elem_ty,
+                iter,
+                body,
+                span,
+            } => self.eval_subexpr_and_then(
+                iter,
+                var_map,
+                mut_locals,
+                ret_ctx,
+                StepTarget::Step(payload_ty),
+                |this, viter, iter_map| {
+                    let f_origin = span_to_origin(this.sm, *span);
+                    let (fold_term, loop_state_vars) = this.lower_for_to_fold_until_with_viter(
+                        pattern, elem_ty, viter, body, *span, iter_map, mut_locals, ret_ctx,
+                    )?;
+                    let r_vid = this.alloc_var(*span)?;
+                    let out_s_vid = this.alloc_var(*span)?;
+                    let mut cont_map = iter_map.clone();
+                    let cont = this.with_unpacked_state(
+                        out_s_vid,
+                        &loop_state_vars,
+                        iter_map,
+                        &mut cont_map,
+                        *span,
+                        f_origin.clone(),
+                        |this2, cmap| {
+                            this2.lower_block_to_step(
+                                rest, tail, block_span, val_ty, state_vars, payload_ty, cmap,
+                                mut_locals, ret_ctx,
+                            )
+                        },
+                    )?;
+                    Ok(VclTerm::Match {
+                        scrutinee: Box::new(fold_term),
+                        arms: vec![
+                            VclMatchArm {
+                                pattern: VclPattern::StepReturn(Box::new(VclPattern::Bind(r_vid))),
+                                guard: None,
+                                body: VclTerm::StepReturn {
+                                    ret_ty: ret_ctx.vcl_ret_ty.clone(),
+                                    state_ty: payload_ty.clone(),
+                                    value: Box::new(VclTerm::var(r_vid)),
+                                    origin: f_origin.clone(),
+                                },
+                            },
+                            VclMatchArm {
+                                pattern: VclPattern::StepContinue(Box::new(VclPattern::Bind(
+                                    out_s_vid,
+                                ))),
+                                guard: None,
+                                body: cont,
+                            },
+                        ],
+                        origin: f_origin,
+                    })
+                },
+            ),
+            TypedStmt::Expr { expr: e, span } => {
+                if let TypedExprKind::If {
+                    cond,
+                    then_branch,
+                    else_branch: None,
+                } = &e.kind
+                    && then_branch.diverges
+                    && !expr_may_return(cond)
+                {
+                    let mut cond_map = var_map.clone();
+                    let (c_lets, c_term) =
+                        self.lower_expr_effects(cond, &mut cond_map, mut_locals, Some(ret_ctx))?;
+                    let t_term = self.lower_value_to_step(
+                        then_branch,
+                        val_ty,
+                        state_vars,
+                        &cond_map,
+                        mut_locals,
+                        ret_ctx,
+                    )?;
+                    let cont_term = self.lower_block_to_step(
+                        rest, tail, block_span, val_ty, state_vars, payload_ty, &cond_map,
+                        mut_locals, ret_ctx,
+                    )?;
+                    return Ok(wrap_lets(
+                        c_lets,
+                        VclTerm::If {
+                            cond: Box::new(c_term),
+                            then_branch: Box::new(t_term),
+                            else_branch: Box::new(cont_term),
+                            origin: span_to_origin(self.sm, *span),
+                        },
+                    ));
+                }
+                self.eval_subexpr_and_then(
+                    e,
+                    var_map,
+                    mut_locals,
+                    ret_ctx,
+                    StepTarget::Step(payload_ty),
+                    |this, e_term, next_map| {
+                        let cont = this.lower_block_to_step(
+                            rest, tail, block_span, val_ty, state_vars, payload_ty, next_map,
+                            mut_locals, ret_ctx,
+                        )?;
+                        if matches!(
+                            e_term,
+                            VclTerm::Lit {
+                                value: VclValue::Unit,
+                                ..
+                            }
+                        ) {
+                            Ok(cont)
+                        } else {
+                            let dummy = this.alloc_var(*span)?;
+                            let e_ty = e.ty.as_ref().map(lower_val_type).unwrap_or(VclType::Unit);
+                            Ok(VclTerm::Let {
+                                var: dummy,
+                                ty: e_ty,
+                                val: Box::new(e_term),
+                                body: Box::new(cont),
+                                origin: span_to_origin(this.sm, *span),
+                            })
+                        }
+                    },
+                )
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2727,6 +4543,16 @@ impl<'a> LowerBuilder<'a> {
         ret_ctx: Option<&FnReturnCtx>,
         mode: BlockMode<'_>,
     ) -> Result<VclTerm, LowerError> {
+        if !matches!(mode, BlockMode::FnTail)
+            && (stmts_may_return(stmts) || tail.is_some_and(expr_may_return))
+        {
+            return Err(LowerError::UnsupportedImperativeControlFlow {
+                reason: "early `return` inside value block requires Step-mode lowering context"
+                    .to_string(),
+                span: block_span,
+            });
+        }
+
         let Some((first, rest)) = stmts.split_first() else {
             let origin = span_to_origin(self.sm, block_span);
             return match mode {
@@ -2789,20 +4615,47 @@ impl<'a> LowerBuilder<'a> {
                 span,
                 ..
             } => {
-                if value.diverges {
-                    return if let Some(rc) = ret_ctx {
-                        self.lower_expr_fn_tail(value, var_map, mut_locals, rc)
-                    } else {
-                        let mut m = var_map.clone();
-                        let (lets, t) =
-                            self.lower_expr_effects(value, &mut m, mut_locals, ret_ctx)?;
-                        Ok(wrap_lets(lets, t))
-                    };
+                if let Some(rc) = ret_ctx
+                    && matches!(mode, BlockMode::FnTail)
+                {
+                    return self.eval_subexpr_and_then(
+                        value,
+                        var_map,
+                        mut_locals,
+                        rc,
+                        StepTarget::FnTail,
+                        |this, val_term, next_map| {
+                            let mut inner_map = next_map.clone();
+                            let vid = this.alloc_var(*span)?;
+                            let vty = lower_val_type(ty);
+                            inner_map.insert(*id, (vid, vty.clone()));
+                            let mut inner_muts = mut_locals.clone();
+                            if *mutable {
+                                inner_muts.insert(*id);
+                            }
+                            let body_term = this.lower_block(
+                                rest,
+                                tail,
+                                block_span,
+                                &inner_map,
+                                &inner_muts,
+                                ret_ctx,
+                                mode,
+                            )?;
+                            Ok(VclTerm::Let {
+                                var: vid,
+                                ty: vty,
+                                val: Box::new(val_term),
+                                body: Box::new(body_term),
+                                origin: span_to_origin(this.sm, *span),
+                            })
+                        },
+                    );
                 }
                 let mut inner_map = var_map.clone();
                 let (val_lets, val_term) =
                     self.lower_expr_effects(value, &mut inner_map, mut_locals, ret_ctx)?;
-                let vid = self.alloc_var();
+                let vid = self.alloc_var(*span)?;
                 let vty = lower_val_type(ty);
                 inner_map.insert(*id, (vid, vty.clone()));
                 let mut inner_muts = mut_locals.clone();
@@ -2832,21 +4685,38 @@ impl<'a> LowerBuilder<'a> {
             TypedStmt::Assign {
                 id, value, span, ..
             } => {
-                if value.diverges {
-                    return if let Some(rc) = ret_ctx {
-                        self.lower_expr_fn_tail(value, var_map, mut_locals, rc)
-                    } else {
-                        let mut m = var_map.clone();
-                        let (lets, t) =
-                            self.lower_expr_effects(value, &mut m, mut_locals, ret_ctx)?;
-                        Ok(wrap_lets(lets, t))
-                    };
+                if let Some(rc) = ret_ctx
+                    && matches!(mode, BlockMode::FnTail)
+                {
+                    return self.eval_subexpr_and_then(
+                        value,
+                        var_map,
+                        mut_locals,
+                        rc,
+                        StepTarget::FnTail,
+                        |this, val_term, next_map| {
+                            let (_, vty) = next_map[id].clone();
+                            let mut inner_map = next_map.clone();
+                            let vid = this.alloc_var(*span)?;
+                            inner_map.insert(*id, (vid, vty.clone()));
+                            let body_term = this.lower_block(
+                                rest, tail, block_span, &inner_map, mut_locals, ret_ctx, mode,
+                            )?;
+                            Ok(VclTerm::Let {
+                                var: vid,
+                                ty: vty,
+                                val: Box::new(val_term),
+                                body: Box::new(body_term),
+                                origin: span_to_origin(this.sm, *span),
+                            })
+                        },
+                    );
                 }
                 let (_, vty) = var_map[id].clone();
                 let mut inner_map = var_map.clone();
                 let (val_lets, val_term) =
                     self.lower_expr_effects(value, &mut inner_map, mut_locals, ret_ctx)?;
-                let vid = self.alloc_var();
+                let vid = self.alloc_var(*span)?;
                 inner_map.insert(*id, (vid, vty.clone()));
                 let body_term = self.lower_block(
                     rest, tail, block_span, &inner_map, mut_locals, ret_ctx, mode,
@@ -2885,9 +4755,11 @@ impl<'a> LowerBuilder<'a> {
                     return if let Some(rc) = ret_ctx {
                         self.lower_expr_fn_tail(e, var_map, mut_locals, rc)
                     } else {
-                        let mut m = var_map.clone();
-                        let (lets, t) = self.lower_expr_effects(e, &mut m, mut_locals, ret_ctx)?;
-                        Ok(wrap_lets(lets, t))
+                        Err(LowerError::UnsupportedImperativeControlFlow {
+                            reason: "diverging expression statement outside function body"
+                                .to_string(),
+                            span: *span,
+                        })
                     };
                 }
                 if let TypedExprKind::If {
@@ -2897,6 +4769,7 @@ impl<'a> LowerBuilder<'a> {
                 } = &e.kind
                     && then_branch.diverges
                     && else_branch.is_none()
+                    && !expr_may_return(cond)
                     && let Some(rc) = ret_ctx
                 {
                     let mut cond_map = var_map.clone();
@@ -2937,46 +4810,88 @@ impl<'a> LowerBuilder<'a> {
                     );
                 }
 
+                if let Some(rc) = ret_ctx
+                    && matches!(mode, BlockMode::FnTail)
+                {
+                    return self.eval_subexpr_and_then(
+                        e,
+                        var_map,
+                        mut_locals,
+                        rc,
+                        StepTarget::FnTail,
+                        |this, e_term, next_map| {
+                            let cont = this.lower_block(
+                                rest, tail, block_span, next_map, mut_locals, ret_ctx, mode,
+                            )?;
+                            if matches!(
+                                e_term,
+                                VclTerm::Lit {
+                                    value: VclValue::Unit,
+                                    ..
+                                }
+                            ) {
+                                Ok(cont)
+                            } else {
+                                let dummy = this.alloc_var(*span)?;
+                                let e_ty =
+                                    e.ty.as_ref().map(lower_val_type).unwrap_or(VclType::Unit);
+                                Ok(VclTerm::Let {
+                                    var: dummy,
+                                    ty: e_ty,
+                                    val: Box::new(e_term),
+                                    body: Box::new(cont),
+                                    origin: span_to_origin(this.sm, *span),
+                                })
+                            }
+                        },
+                    );
+                }
+
                 let mut local_map = var_map.clone();
                 let (e_lets, e_term) =
                     self.lower_expr_effects(e, &mut local_map, mut_locals, ret_ctx)?;
                 let cont = self.lower_block(
                     rest, tail, block_span, &local_map, mut_locals, ret_ctx, mode,
                 )?;
-                if let Some(ty) = &e.ty {
-                    let dummy = self.alloc_var();
+                if matches!(
+                    e_term,
+                    VclTerm::Lit {
+                        value: VclValue::Unit,
+                        ..
+                    }
+                ) {
+                    Ok(wrap_lets(e_lets, cont))
+                } else {
+                    let dummy = self.alloc_var(*span)?;
+                    let e_ty = e.ty.as_ref().map(lower_val_type).unwrap_or(VclType::Unit);
                     Ok(wrap_lets(
                         e_lets,
                         VclTerm::Let {
                             var: dummy,
-                            ty: lower_val_type(ty),
+                            ty: e_ty,
                             val: Box::new(e_term),
                             body: Box::new(cont),
                             origin: span_to_origin(self.sm, *span),
                         },
                     ))
-                } else {
-                    Ok(wrap_lets(e_lets, cont))
                 }
             }
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn lower_for_to_fold_until(
+    fn lower_for_to_fold_until_with_viter(
         &mut self,
         pattern: &TypedPattern,
         elem_ty: &ValType,
-        iter: &SirExpr,
+        viter: VclTerm,
         loop_body: &[TypedStmt],
         loop_span: Span,
-        var_map: &mut BTreeMap<LocalId, (VarId, VclType)>,
+        var_map: &BTreeMap<LocalId, (VarId, VclType)>,
         mut_locals: &BTreeSet<LocalId>,
         ret_ctx: &FnReturnCtx,
-    ) -> Result<LoweredFor, LowerError> {
+    ) -> Result<(VclTerm, Vec<LocalId>), LowerError> {
         let origin = span_to_origin(self.sm, loop_span);
-        let (iter_lets, viter) =
-            self.lower_expr_effects(iter, var_map, mut_locals, Some(ret_ctx))?;
 
         // Determine outer mutable variables assigned inside `loop_body`, sorted by `LocalId`.
         let mut assigned_set = BTreeSet::new();
@@ -3010,18 +4925,18 @@ impl<'a> LowerBuilder<'a> {
                 id: outer_vid,
                 origin: origin.clone(),
             });
-            let cap_vid = self.alloc_var();
+            let cap_vid = self.alloc_var(loop_span)?;
             step_var_map.insert(lid, (cap_vid, vty.clone()));
             step_params.push((cap_vid, format!("cap${}", lid.0), vty));
         }
 
-        let state_param_vid = self.alloc_var();
-        let elem_param_vid = self.alloc_var();
+        let state_param_vid = self.alloc_var(loop_span)?;
+        let elem_param_vid = self.alloc_var(loop_span)?;
         let vcl_elem_ty = lower_val_type(elem_ty);
         step_params.push((state_param_vid, "state".to_string(), state_ty.clone()));
         step_params.push((elem_param_vid, "elem".to_string(), vcl_elem_ty));
 
-        let vpat = self.lower_pattern(pattern, &mut step_var_map);
+        let vpat = self.lower_pattern(pattern, &mut step_var_map)?;
         let inner_muts: BTreeSet<LocalId> = state_vars.iter().copied().collect();
 
         // Unpack `state_param_vid` into `step_var_map` for `state_vars`, then lower `loop_body` in Step mode.
@@ -3030,6 +4945,7 @@ impl<'a> LowerBuilder<'a> {
             &state_vars,
             var_map,
             &mut step_var_map,
+            loop_span,
             origin.clone(),
             |this, smap| {
                 this.lower_stmts_in_step_mode(
@@ -3054,7 +4970,7 @@ impl<'a> LowerBuilder<'a> {
             origin: origin.clone(),
         };
 
-        let step_def_id = self.alloc_def();
+        let step_def_id = self.alloc_def(loop_span)?;
         self.lifted_defs.push(VclDef {
             id: step_def_id,
             name: format!("lifted$for_step${}", step_def_id.0),
@@ -3077,11 +4993,7 @@ impl<'a> LowerBuilder<'a> {
             origin,
         };
 
-        Ok(LoweredFor {
-            iter_lets,
-            fold_term,
-            state_vars,
-        })
+        Ok((fold_term, state_vars))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3101,61 +5013,69 @@ impl<'a> LowerBuilder<'a> {
         mode: BlockMode<'_>,
     ) -> Result<VclTerm, LowerError> {
         let origin = span_to_origin(self.sm, loop_span);
-        let mut local_map = var_map.clone();
-        let lowered = self.lower_for_to_fold_until(
-            pattern,
-            elem_ty,
-            iter,
-            loop_body,
-            loop_span,
-            &mut local_map,
-            mut_locals,
-            ret_ctx,
-        )?;
-
-        let ret_var = self.alloc_var();
-        let out_state_var = self.alloc_var();
-        let mut cont_map = local_map.clone();
-        let cont_term = self.with_unpacked_state(
-            out_state_var,
-            &lowered.state_vars,
-            &local_map,
-            &mut cont_map,
-            origin.clone(),
-            |this, cmap| {
-                this.lower_block(
-                    rest,
-                    tail,
-                    block_span,
-                    cmap,
-                    mut_locals,
-                    Some(ret_ctx),
-                    mode,
-                )
-            },
-        )?;
-
-        Ok(wrap_lets(
-            lowered.iter_lets,
-            VclTerm::Match {
-                scrutinee: Box::new(lowered.fold_term),
-                arms: vec![
-                    VclMatchArm {
-                        pattern: VclPattern::StepReturn(Box::new(VclPattern::Bind(ret_var))),
-                        guard: None,
-                        body: VclTerm::var(ret_var),
+        let build_fold_match =
+            |this: &mut Self, viter: VclTerm, iter_map: &BTreeMap<LocalId, (VarId, VclType)>| {
+                let (fold_term, state_vars) = this.lower_for_to_fold_until_with_viter(
+                    pattern, elem_ty, viter, loop_body, loop_span, iter_map, mut_locals, ret_ctx,
+                )?;
+                let ret_var = this.alloc_var(loop_span)?;
+                let out_state_var = this.alloc_var(loop_span)?;
+                let mut cont_map = iter_map.clone();
+                let cont_term = this.with_unpacked_state(
+                    out_state_var,
+                    &state_vars,
+                    iter_map,
+                    &mut cont_map,
+                    loop_span,
+                    origin.clone(),
+                    |this2, cmap| {
+                        this2.lower_block(
+                            rest,
+                            tail,
+                            block_span,
+                            cmap,
+                            mut_locals,
+                            Some(ret_ctx),
+                            mode,
+                        )
                     },
-                    VclMatchArm {
-                        pattern: VclPattern::StepContinue(Box::new(VclPattern::Bind(
-                            out_state_var,
-                        ))),
-                        guard: None,
-                        body: cont_term,
-                    },
-                ],
-                origin,
-            },
-        ))
+                )?;
+                Ok(VclTerm::Match {
+                    scrutinee: Box::new(fold_term),
+                    arms: vec![
+                        VclMatchArm {
+                            pattern: VclPattern::StepReturn(Box::new(VclPattern::Bind(ret_var))),
+                            guard: None,
+                            body: VclTerm::var(ret_var),
+                        },
+                        VclMatchArm {
+                            pattern: VclPattern::StepContinue(Box::new(VclPattern::Bind(
+                                out_state_var,
+                            ))),
+                            guard: None,
+                            body: cont_term,
+                        },
+                    ],
+                    origin: origin.clone(),
+                })
+            };
+
+        if matches!(mode, BlockMode::FnTail) {
+            self.eval_subexpr_and_then(
+                iter,
+                var_map,
+                mut_locals,
+                ret_ctx,
+                StepTarget::FnTail,
+                build_fold_match,
+            )
+        } else {
+            let mut local_map = var_map.clone();
+            let (iter_lets, viter) =
+                self.lower_expr_effects(iter, &mut local_map, mut_locals, Some(ret_ctx))?;
+            let term = build_fold_match(self, viter, &local_map)?;
+            Ok(wrap_lets(iter_lets, term))
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3191,14 +5111,15 @@ impl<'a> LowerBuilder<'a> {
             stmt_span,
         )?;
 
-        let ret_var = self.alloc_var();
-        let next_state_var = self.alloc_var();
+        let ret_var = self.alloc_var(stmt_span)?;
+        let next_state_var = self.alloc_var(stmt_span)?;
         let mut cont_map = var_map.clone();
         let cont_term = self.with_unpacked_state(
             next_state_var,
             &state_vars,
             var_map,
             &mut cont_map,
+            stmt_span,
             origin.clone(),
             |this, cmap| {
                 this.lower_block(
@@ -3261,112 +5182,103 @@ impl<'a> LowerBuilder<'a> {
                 value,
                 span: sspan,
                 ..
-            } => {
-                if value.diverges {
-                    return self.lower_expr_in_step_mode(
-                        value, var_map, mut_locals, state_vars, state_ty, ret_ctx,
-                    );
-                }
-                let mut inner_map = var_map.clone();
-                let (val_lets, val_term) =
-                    self.lower_expr_effects(value, &mut inner_map, mut_locals, Some(ret_ctx))?;
-                let vid = self.alloc_var();
-                let vty = lower_val_type(ty);
-                inner_map.insert(*id, (vid, vty.clone()));
-                let mut inner_muts = mut_locals.clone();
-                if *mutable {
-                    inner_muts.insert(*id);
-                }
-                let cont = self.lower_stmts_in_step_mode(
-                    rest,
-                    &inner_map,
-                    &inner_muts,
-                    state_vars,
-                    state_ty,
-                    ret_ctx,
-                    span,
-                )?;
-                Ok(wrap_lets(
-                    val_lets,
-                    VclTerm::Let {
+            } => self.eval_subexpr_and_then(
+                value,
+                var_map,
+                mut_locals,
+                ret_ctx,
+                StepTarget::Step(state_ty),
+                |this, val_term, next_map| {
+                    let mut inner_map = next_map.clone();
+                    let vid = this.alloc_var(*sspan)?;
+                    let vty = lower_val_type(ty);
+                    inner_map.insert(*id, (vid, vty.clone()));
+                    let mut inner_muts = mut_locals.clone();
+                    if *mutable {
+                        inner_muts.insert(*id);
+                    }
+                    let cont = this.lower_stmts_in_step_mode(
+                        rest,
+                        &inner_map,
+                        &inner_muts,
+                        state_vars,
+                        state_ty,
+                        ret_ctx,
+                        span,
+                    )?;
+                    Ok(VclTerm::Let {
                         var: vid,
                         ty: vty,
                         val: Box::new(val_term),
                         body: Box::new(cont),
-                        origin: span_to_origin(self.sm, *sspan),
-                    },
-                ))
-            }
+                        origin: span_to_origin(this.sm, *sspan),
+                    })
+                },
+            ),
             TypedStmt::Assign {
                 id,
                 value,
                 span: sspan,
                 ..
-            } => {
-                if value.diverges {
-                    return self.lower_expr_in_step_mode(
-                        value, var_map, mut_locals, state_vars, state_ty, ret_ctx,
-                    );
-                }
-                let (_, vty) = var_map[id].clone();
-                let mut inner_map = var_map.clone();
-                let (val_lets, val_term) =
-                    self.lower_expr_effects(value, &mut inner_map, mut_locals, Some(ret_ctx))?;
-                let vid = self.alloc_var();
-                inner_map.insert(*id, (vid, vty.clone()));
-                let cont = self.lower_stmts_in_step_mode(
-                    rest, &inner_map, mut_locals, state_vars, state_ty, ret_ctx, span,
-                )?;
-                Ok(wrap_lets(
-                    val_lets,
-                    VclTerm::Let {
+            } => self.eval_subexpr_and_then(
+                value,
+                var_map,
+                mut_locals,
+                ret_ctx,
+                StepTarget::Step(state_ty),
+                |this, val_term, next_map| {
+                    let (_, vty) = next_map[id].clone();
+                    let mut inner_map = next_map.clone();
+                    let vid = this.alloc_var(*sspan)?;
+                    inner_map.insert(*id, (vid, vty.clone()));
+                    let cont = this.lower_stmts_in_step_mode(
+                        rest, &inner_map, mut_locals, state_vars, state_ty, ret_ctx, span,
+                    )?;
+                    Ok(VclTerm::Let {
                         var: vid,
                         ty: vty,
                         val: Box::new(val_term),
                         body: Box::new(cont),
-                        origin: span_to_origin(self.sm, *sspan),
-                    },
-                ))
-            }
+                        origin: span_to_origin(this.sm, *sspan),
+                    })
+                },
+            ),
             TypedStmt::For {
                 pattern,
                 elem_ty,
                 iter,
                 body: inner_body,
                 span: fspan,
-            } => {
-                let f_origin = span_to_origin(self.sm, *fspan);
-                let mut local_map = var_map.clone();
-                let lowered = self.lower_for_to_fold_until(
-                    pattern,
-                    elem_ty,
-                    iter,
-                    inner_body,
-                    *fspan,
-                    &mut local_map,
-                    mut_locals,
-                    ret_ctx,
-                )?;
+            } => self.eval_subexpr_and_then(
+                iter,
+                var_map,
+                mut_locals,
+                ret_ctx,
+                StepTarget::Step(state_ty),
+                |this, viter, iter_map| {
+                    let f_origin = span_to_origin(this.sm, *fspan);
+                    let (fold_term, loop_state_vars) = this.lower_for_to_fold_until_with_viter(
+                        pattern, elem_ty, viter, inner_body, *fspan, iter_map, mut_locals, ret_ctx,
+                    )?;
 
-                let r_vid = self.alloc_var();
-                let out_s_vid = self.alloc_var();
-                let mut cont_map = local_map.clone();
-                let cont = self.with_unpacked_state(
-                    out_s_vid,
-                    &lowered.state_vars,
-                    &local_map,
-                    &mut cont_map,
-                    f_origin.clone(),
-                    |this, cmap| {
-                        this.lower_stmts_in_step_mode(
-                            rest, cmap, mut_locals, state_vars, state_ty, ret_ctx, span,
-                        )
-                    },
-                )?;
-                Ok(wrap_lets(
-                    lowered.iter_lets,
-                    VclTerm::Match {
-                        scrutinee: Box::new(lowered.fold_term),
+                    let r_vid = this.alloc_var(*fspan)?;
+                    let out_s_vid = this.alloc_var(*fspan)?;
+                    let mut cont_map = iter_map.clone();
+                    let cont = this.with_unpacked_state(
+                        out_s_vid,
+                        &loop_state_vars,
+                        iter_map,
+                        &mut cont_map,
+                        *fspan,
+                        f_origin.clone(),
+                        |this2, cmap| {
+                            this2.lower_stmts_in_step_mode(
+                                rest, cmap, mut_locals, state_vars, state_ty, ret_ctx, span,
+                            )
+                        },
+                    )?;
+                    Ok(VclTerm::Match {
+                        scrutinee: Box::new(fold_term),
                         arms: vec![
                             VclMatchArm {
                                 pattern: VclPattern::StepReturn(Box::new(VclPattern::Bind(r_vid))),
@@ -3387,9 +5299,9 @@ impl<'a> LowerBuilder<'a> {
                             },
                         ],
                         origin: f_origin,
-                    },
-                ))
-            }
+                    })
+                },
+            ),
             TypedStmt::Expr {
                 expr: e,
                 span: espan,
@@ -3425,8 +5337,8 @@ impl<'a> LowerBuilder<'a> {
                 if rest.is_empty() {
                     return Ok(step_one);
                 }
-                let r_vid = self.alloc_var();
-                let s_vid = self.alloc_var();
+                let r_vid = self.alloc_var(*espan)?;
+                let s_vid = self.alloc_var(*espan)?;
                 let mut cont_map = var_map.clone();
                 let e_origin = span_to_origin(self.sm, *espan);
                 let cont = self.with_unpacked_state(
@@ -3434,6 +5346,7 @@ impl<'a> LowerBuilder<'a> {
                     &sub_state_vars,
                     var_map,
                     &mut cont_map,
+                    *espan,
                     e_origin.clone(),
                     |this, cmap| {
                         this.lower_stmts_in_step_mode(
@@ -3487,19 +5400,23 @@ impl<'a> LowerBuilder<'a> {
                         origin,
                     });
                 }
-                let mut local_map = var_map.clone();
-                let (lets, rv) =
-                    self.lower_expr_effects(value, &mut local_map, mut_locals, Some(ret_ctx))?;
-                let packed_ret = pack_return_value(rv, &local_map, Some(ret_ctx), origin.clone());
-                Ok(wrap_lets(
-                    lets,
-                    VclTerm::StepReturn {
-                        ret_ty: ret_ctx.vcl_ret_ty.clone(),
-                        state_ty: state_ty.clone(),
-                        value: Box::new(packed_ret),
-                        origin,
+                self.eval_subexpr_and_then(
+                    value,
+                    var_map,
+                    mut_locals,
+                    ret_ctx,
+                    StepTarget::Step(state_ty),
+                    |_, rv, local_map| {
+                        let packed_ret =
+                            pack_return_value(rv, local_map, Some(ret_ctx), origin.clone());
+                        Ok(VclTerm::StepReturn {
+                            ret_ty: ret_ctx.vcl_ret_ty.clone(),
+                            state_ty: state_ty.clone(),
+                            value: Box::new(packed_ret),
+                            origin,
+                        })
                     },
-                ))
+                )
             }
             TypedExprKind::Block { stmts, tail } => {
                 let mut all_stmts = stmts.clone();
@@ -3517,124 +5434,148 @@ impl<'a> LowerBuilder<'a> {
                 cond,
                 then_branch,
                 else_branch,
-            } => {
-                let mut cond_map = var_map.clone();
-                let (c_lets, vc) =
-                    self.lower_expr_effects(cond, &mut cond_map, mut_locals, Some(ret_ctx))?;
-                let vt = self.lower_expr_in_step_mode(
-                    then_branch,
-                    &cond_map,
-                    mut_locals,
-                    state_vars,
-                    state_ty,
-                    ret_ctx,
-                )?;
-                let ve = if let Some(eb) = else_branch {
-                    self.lower_expr_in_step_mode(
-                        eb, &cond_map, mut_locals, state_vars, state_ty, ret_ctx,
-                    )?
-                } else {
-                    let packed = pack_state_term(state_vars, &cond_map, origin.clone());
-                    VclTerm::StepContinue {
-                        ret_ty: ret_ctx.vcl_ret_ty.clone(),
-                        state_ty: state_ty.clone(),
-                        state: Box::new(packed),
-                        origin: origin.clone(),
-                    }
-                };
-                Ok(wrap_lets(
-                    c_lets,
-                    VclTerm::If {
+            } => self.eval_subexpr_and_then(
+                cond,
+                var_map,
+                mut_locals,
+                ret_ctx,
+                StepTarget::Step(state_ty),
+                |this, vc, cond_map| {
+                    let vt = this.lower_expr_in_step_mode(
+                        then_branch,
+                        cond_map,
+                        mut_locals,
+                        state_vars,
+                        state_ty,
+                        ret_ctx,
+                    )?;
+                    let ve = if let Some(eb) = else_branch {
+                        this.lower_expr_in_step_mode(
+                            eb, cond_map, mut_locals, state_vars, state_ty, ret_ctx,
+                        )?
+                    } else {
+                        let packed = pack_state_term(state_vars, cond_map, origin.clone());
+                        VclTerm::StepContinue {
+                            ret_ty: ret_ctx.vcl_ret_ty.clone(),
+                            state_ty: state_ty.clone(),
+                            state: Box::new(packed),
+                            origin: origin.clone(),
+                        }
+                    };
+                    Ok(VclTerm::If {
                         cond: Box::new(vc),
                         then_branch: Box::new(vt),
                         else_branch: Box::new(ve),
                         origin,
-                    },
-                ))
-            }
-            TypedExprKind::Match { scrutinee, arms } => {
-                let mut s_map = var_map.clone();
-                let (s_lets, vs) =
-                    self.lower_expr_effects(scrutinee, &mut s_map, mut_locals, Some(ret_ctx))?;
-                let mut varms = Vec::with_capacity(arms.len());
-                for TypedMatchArm {
-                    pattern,
-                    guard,
-                    body,
-                    ..
-                } in arms
-                {
-                    let mut arm_map = s_map.clone();
-                    let vpat = self.lower_pattern(pattern, &mut arm_map);
-                    let vguard = match guard {
-                        Some(g) => {
-                            let mut g_map = arm_map.clone();
-                            let (g_lets, g_term) =
-                                self.lower_expr_effects(g, &mut g_map, mut_locals, Some(ret_ctx))?;
-                            Some(wrap_lets(g_lets, g_term))
-                        }
-                        None => None,
-                    };
-                    let vbody = self.lower_expr_in_step_mode(
-                        body, &arm_map, mut_locals, state_vars, state_ty, ret_ctx,
-                    )?;
-                    varms.push(VclMatchArm {
-                        pattern: vpat,
-                        guard: vguard,
-                        body: vbody,
-                    });
-                }
-                Ok(wrap_lets(
-                    s_lets,
-                    VclTerm::Match {
+                    })
+                },
+            ),
+            TypedExprKind::Match { scrutinee, arms } => self.eval_subexpr_and_then(
+                scrutinee,
+                var_map,
+                mut_locals,
+                ret_ctx,
+                StepTarget::Step(state_ty),
+                |this, vs, s_map| {
+                    let mut varms = Vec::with_capacity(arms.len());
+                    for TypedMatchArm {
+                        pattern,
+                        guard,
+                        body,
+                        ..
+                    } in arms
+                    {
+                        let mut arm_map = s_map.clone();
+                        let vpat = this.lower_pattern(pattern, &mut arm_map)?;
+                        let vguard = match guard {
+                            Some(g) => {
+                                if expr_may_return(g) {
+                                    return Err(LowerError::UnsupportedImperativeControlFlow {
+                                        reason: "early `return` inside `match` guard is not supported in VCL lowering".to_string(),
+                                        span: g.span,
+                                    });
+                                }
+                                let mut g_map = arm_map.clone();
+                                let (g_lets, g_term) = this.lower_expr_effects(
+                                    g,
+                                    &mut g_map,
+                                    mut_locals,
+                                    Some(ret_ctx),
+                                )?;
+                                Some(wrap_lets(g_lets, g_term))
+                            }
+                            None => None,
+                        };
+                        let vbody = this.lower_expr_in_step_mode(
+                            body, &arm_map, mut_locals, state_vars, state_ty, ret_ctx,
+                        )?;
+                        varms.push(VclMatchArm {
+                            pattern: vpat,
+                            guard: vguard,
+                            body: vbody,
+                        });
+                    }
+                    Ok(VclTerm::Match {
                         scrutinee: Box::new(vs),
                         arms: varms,
                         origin,
-                    },
-                ))
-            }
-            _ => {
-                // Evaluate expression (threading any `inout` call mutations into `local_map`), then continue.
-                let mut local_map = var_map.clone();
-                if let Some(ty) = &expr.ty {
-                    let (lets, v) =
-                        self.lower_expr_effects(expr, &mut local_map, mut_locals, Some(ret_ctx))?;
-                    let dummy = self.alloc_var();
-                    let packed = pack_state_term(state_vars, &local_map, origin.clone());
-                    Ok(wrap_lets(
-                        lets,
-                        VclTerm::Let {
-                            var: dummy,
-                            ty: lower_val_type(ty),
-                            val: Box::new(v),
-                            body: Box::new(VclTerm::StepContinue {
-                                ret_ty: ret_ctx.vcl_ret_ty.clone(),
-                                state_ty: state_ty.clone(),
-                                state: Box::new(packed),
-                                origin: origin.clone(),
-                            }),
-                            origin,
-                        },
-                    ))
-                } else {
-                    let packed = pack_state_term(state_vars, &local_map, origin.clone());
-                    Ok(VclTerm::StepContinue {
-                        ret_ty: ret_ctx.vcl_ret_ty.clone(),
-                        state_ty: state_ty.clone(),
-                        state: Box::new(packed),
-                        origin,
                     })
-                }
+                },
+            ),
+            _ => {
+                // Strictly evaluate expression (including void expressions and partial returns,
+                // threading any `inout` call mutations into `local_map`), then continue.
+                self.eval_subexpr_and_then(
+                    expr,
+                    var_map,
+                    mut_locals,
+                    ret_ctx,
+                    StepTarget::Step(state_ty),
+                    |this, v, local_map| {
+                        let packed = pack_state_term(state_vars, local_map, origin.clone());
+                        let cont = VclTerm::StepContinue {
+                            ret_ty: ret_ctx.vcl_ret_ty.clone(),
+                            state_ty: state_ty.clone(),
+                            state: Box::new(packed),
+                            origin: origin.clone(),
+                        };
+                        if matches!(
+                            v,
+                            VclTerm::Lit {
+                                value: VclValue::Unit,
+                                ..
+                            }
+                        ) {
+                            Ok(cont)
+                        } else {
+                            let dummy = this.alloc_var(expr.span)?;
+                            let vty = expr
+                                .ty
+                                .as_ref()
+                                .map(lower_val_type)
+                                .unwrap_or(VclType::Unit);
+                            Ok(VclTerm::Let {
+                                var: dummy,
+                                ty: vty,
+                                val: Box::new(v),
+                                body: Box::new(cont),
+                                origin,
+                            })
+                        }
+                    },
+                )
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn with_unpacked_state<F>(
         &mut self,
         state_vid: VarId,
         state_vars: &[LocalId],
         type_source: &BTreeMap<LocalId, (VarId, VclType)>,
         target_map: &mut BTreeMap<LocalId, (VarId, VclType)>,
+        span: Span,
         origin: Option<SourceOrigin>,
         build_body: F,
     ) -> Result<VclTerm, LowerError>
@@ -3656,7 +5597,7 @@ impl<'a> LowerBuilder<'a> {
                 let mut bindings = Vec::with_capacity(state_vars.len());
                 for (idx, &lid) in state_vars.iter().enumerate() {
                     let (_, vty) = type_source[&lid].clone();
-                    let fvid = self.alloc_var();
+                    let fvid = self.alloc_var(span)?;
                     target_map.insert(lid, (fvid, vty.clone()));
                     bindings.push((fvid, vty, idx));
                 }
@@ -3675,6 +5616,511 @@ impl<'a> LowerBuilder<'a> {
                     };
                 }
                 Ok(acc)
+            }
+        }
+    }
+}
+
+fn lifted_kind_of_def(def: &VclDef) -> Option<&str> {
+    def.name
+        .strip_prefix("lifted$")
+        .and_then(|rest| rest.rsplit_once('$'))
+        .map(|(kind, _)| kind)
+}
+
+fn collect_lifted_by_kind(defs: &[VclDef]) -> BTreeMap<String, Vec<DefId>> {
+    let mut out: BTreeMap<String, Vec<DefId>> = BTreeMap::new();
+    for d in defs {
+        if let Some(kind) = lifted_kind_of_def(d) {
+            out.entry(kind.to_string()).or_default().push(d.id);
+        }
+    }
+    out
+}
+
+fn make_val_step_payload_type(
+    val_ty: &VclType,
+    state_vars: &[LocalId],
+    var_map: &BTreeMap<LocalId, (VarId, VclType)>,
+) -> VclType {
+    if state_vars.is_empty() {
+        val_ty.clone()
+    } else {
+        let mut items = Vec::with_capacity(1 + state_vars.len());
+        items.push(val_ty.clone());
+        for lid in state_vars {
+            items.push(var_map[lid].1.clone());
+        }
+        VclType::Tuple(items)
+    }
+}
+
+fn pack_val_step_payload(
+    val_term: VclTerm,
+    state_vars: &[LocalId],
+    var_map: &BTreeMap<LocalId, (VarId, VclType)>,
+    origin: Option<SourceOrigin>,
+) -> VclTerm {
+    if state_vars.is_empty() {
+        val_term
+    } else {
+        pack_value_and_vars(val_term, state_vars, var_map, origin)
+    }
+}
+
+/// Returns `true` iff `expr` syntactically contains a `return` belonging to the enclosing function
+/// (does not cross into nested closure or quantifier bodies).
+fn expr_may_return(expr: &SirExpr) -> bool {
+    match &expr.kind {
+        TypedExprKind::IntLit(_)
+        | TypedExprKind::U64Lit(_)
+        | TypedExprKind::BoolLit(_)
+        | TypedExprKind::Local { .. }
+        | TypedExprKind::OptionNone { .. } => false,
+        TypedExprKind::Return { .. } => true,
+        TypedExprKind::TupleLit(xs)
+        | TypedExprKind::ListLit { items: xs, .. }
+        | TypedExprKind::StructLit { fields: xs, .. } => xs.iter().any(expr_may_return),
+        TypedExprKind::MapLit { entries, .. } => entries
+            .iter()
+            .any(|(k, v)| expr_may_return(k) || expr_may_return(v)),
+        TypedExprKind::TupleProj { tuple: inner, .. }
+        | TypedExprKind::OptionSome { value: inner, .. }
+        | TypedExprKind::FieldProj { base: inner, .. }
+        | TypedExprKind::Unary { expr: inner, .. } => expr_may_return(inner),
+        TypedExprKind::EnumLit { payload, .. } => payload.as_deref().is_some_and(expr_may_return),
+        TypedExprKind::Binary { lhs, rhs, .. } => expr_may_return(lhs) || expr_may_return(rhs),
+        TypedExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            expr_may_return(cond)
+                || expr_may_return(then_branch)
+                || else_branch.as_deref().is_some_and(expr_may_return)
+        }
+        TypedExprKind::Match { scrutinee, arms } => {
+            expr_may_return(scrutinee)
+                || arms.iter().any(|a| {
+                    a.guard.as_ref().is_some_and(expr_may_return) || expr_may_return(&a.body)
+                })
+        }
+        TypedExprKind::Call { args, .. } => args.iter().any(|a| expr_may_return(&a.expr)),
+        TypedExprKind::ContainerOp(cop) => match cop {
+            TypedContainerOp::ListLen(a)
+            | TypedContainerOp::ListIsEmpty(a)
+            | TypedContainerOp::ListSumInt(a)
+            | TypedContainerOp::MapLen(a)
+            | TypedContainerOp::MapKeys(a)
+            | TypedContainerOp::MapValues(a)
+            | TypedContainerOp::ListMap { list: a, .. }
+            | TypedContainerOp::ListFilter { list: a, .. }
+            | TypedContainerOp::MapMapValues { map: a, .. } => expr_may_return(a),
+            TypedContainerOp::ListGet { list: a, index: b }
+            | TypedContainerOp::ListContains { list: a, elem: b }
+            | TypedContainerOp::ListPush { list: a, elem: b }
+            | TypedContainerOp::MapContains { map: a, key: b }
+            | TypedContainerOp::MapGet { map: a, key: b }
+            | TypedContainerOp::MapRemove { map: a, key: b }
+            | TypedContainerOp::ListFold {
+                list: a, init: b, ..
+            } => expr_may_return(a) || expr_may_return(b),
+            TypedContainerOp::MapInsert { map, key, val } => {
+                expr_may_return(map) || expr_may_return(key) || expr_may_return(val)
+            }
+        },
+        TypedExprKind::Quantifier { coll, .. } => expr_may_return(coll),
+        TypedExprKind::Block { stmts, tail } => {
+            stmts_may_return(stmts) || tail.as_deref().is_some_and(expr_may_return)
+        }
+    }
+}
+
+fn stmts_may_return(stmts: &[TypedStmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        TypedStmt::Let { value, .. } | TypedStmt::Assign { value, .. } => expr_may_return(value),
+        TypedStmt::For { iter, body, .. } => expr_may_return(iter) || stmts_may_return(body),
+        TypedStmt::Expr { expr, .. } => expr_may_return(expr),
+    })
+}
+
+fn collect_all_module_local_ids(module: &SirModule) -> BTreeSet<u32> {
+    let mut out = BTreeSet::new();
+    let mut pat_set = BTreeSet::new();
+
+    for f in &module.functions {
+        for p in &f.params {
+            out.insert(p.id.0);
+        }
+        for r in &f.requires {
+            collect_all_locals_in_expr(&r.expr, &mut out);
+        }
+        collect_all_locals_in_expr(&f.body, &mut out);
+        if let Some(via) = &f.via {
+            out.insert(via.ret_binder_id.0);
+            for &(a, b) in &via.old_param_locals {
+                out.insert(a.0);
+                out.insert(b.0);
+            }
+            for arm in &via.arms {
+                pat_set.clear();
+                collect_pattern_locals(&arm.pattern, &mut pat_set);
+                out.extend(pat_set.iter().map(|id| id.0));
+                if let Some(g) = &arm.guard {
+                    collect_all_locals_in_expr(g, &mut out);
+                }
+                collect_all_locals_in_expr(&arm.body, &mut out);
+            }
+        }
+    }
+    for c in &module.contracts {
+        for p in &c.params {
+            out.insert(p.id.0);
+        }
+        for r in &c.requires {
+            collect_all_locals_in_expr(&r.expr, &mut out);
+        }
+    }
+    for l in &module.laws {
+        for p in &l.params {
+            out.insert(p.id.0);
+        }
+        for r in &l.requires {
+            collect_all_locals_in_expr(&r.expr, &mut out);
+        }
+        collect_all_locals_in_expr(&l.raw_body, &mut out);
+    }
+    for d in &module.decisions {
+        for inp in &d.inputs {
+            collect_all_locals_in_expr(inp, &mut out);
+        }
+        collect_all_locals_in_expr(&d.expect, &mut out);
+    }
+    out
+}
+
+fn collect_all_locals_in_stmts(stmts: &[TypedStmt], out: &mut BTreeSet<u32>) {
+    let mut pat_set = BTreeSet::new();
+    for s in stmts {
+        match s {
+            TypedStmt::Let { id, value, .. } => {
+                out.insert(id.0);
+                collect_all_locals_in_expr(value, out);
+            }
+            TypedStmt::Assign { id, value, .. } => {
+                out.insert(id.0);
+                collect_all_locals_in_expr(value, out);
+            }
+            TypedStmt::For {
+                pattern,
+                iter,
+                body,
+                ..
+            } => {
+                pat_set.clear();
+                collect_pattern_locals(pattern, &mut pat_set);
+                out.extend(pat_set.iter().map(|id| id.0));
+                collect_all_locals_in_expr(iter, out);
+                collect_all_locals_in_stmts(body, out);
+            }
+            TypedStmt::Expr { expr, .. } => collect_all_locals_in_expr(expr, out),
+        }
+    }
+}
+
+fn collect_all_locals_in_expr(expr: &SirExpr, out: &mut BTreeSet<u32>) {
+    match &expr.kind {
+        TypedExprKind::IntLit(_)
+        | TypedExprKind::U64Lit(_)
+        | TypedExprKind::BoolLit(_)
+        | TypedExprKind::OptionNone { .. } => {}
+        TypedExprKind::Local { id, .. } => {
+            out.insert(id.0);
+        }
+        TypedExprKind::TupleLit(xs)
+        | TypedExprKind::ListLit { items: xs, .. }
+        | TypedExprKind::StructLit { fields: xs, .. } => {
+            for x in xs {
+                collect_all_locals_in_expr(x, out);
+            }
+        }
+        TypedExprKind::MapLit { entries, .. } => {
+            for (k, v) in entries {
+                collect_all_locals_in_expr(k, out);
+                collect_all_locals_in_expr(v, out);
+            }
+        }
+        TypedExprKind::TupleProj { tuple: inner, .. }
+        | TypedExprKind::OptionSome { value: inner, .. }
+        | TypedExprKind::FieldProj { base: inner, .. }
+        | TypedExprKind::Unary { expr: inner, .. }
+        | TypedExprKind::Return { value: inner } => {
+            collect_all_locals_in_expr(inner, out);
+        }
+        TypedExprKind::EnumLit { payload, .. } => {
+            if let Some(p) = payload {
+                collect_all_locals_in_expr(p, out);
+            }
+        }
+        TypedExprKind::Binary { lhs, rhs, .. } => {
+            collect_all_locals_in_expr(lhs, out);
+            collect_all_locals_in_expr(rhs, out);
+        }
+        TypedExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            collect_all_locals_in_expr(cond, out);
+            collect_all_locals_in_expr(then_branch, out);
+            if let Some(eb) = else_branch {
+                collect_all_locals_in_expr(eb, out);
+            }
+        }
+        TypedExprKind::Match { scrutinee, arms } => {
+            collect_all_locals_in_expr(scrutinee, out);
+            let mut pat_set = BTreeSet::new();
+            for a in arms {
+                pat_set.clear();
+                collect_pattern_locals(&a.pattern, &mut pat_set);
+                out.extend(pat_set.iter().map(|id| id.0));
+                if let Some(g) = &a.guard {
+                    collect_all_locals_in_expr(g, out);
+                }
+                collect_all_locals_in_expr(&a.body, out);
+            }
+        }
+        TypedExprKind::Call { args, .. } => {
+            for a in args {
+                collect_all_locals_in_expr(&a.expr, out);
+            }
+        }
+        TypedExprKind::ContainerOp(cop) => match cop {
+            TypedContainerOp::ListLen(a)
+            | TypedContainerOp::ListIsEmpty(a)
+            | TypedContainerOp::ListSumInt(a)
+            | TypedContainerOp::MapLen(a)
+            | TypedContainerOp::MapKeys(a)
+            | TypedContainerOp::MapValues(a) => collect_all_locals_in_expr(a, out),
+            TypedContainerOp::ListGet { list: a, index: b }
+            | TypedContainerOp::ListContains { list: a, elem: b }
+            | TypedContainerOp::ListPush { list: a, elem: b }
+            | TypedContainerOp::MapContains { map: a, key: b }
+            | TypedContainerOp::MapGet { map: a, key: b }
+            | TypedContainerOp::MapRemove { map: a, key: b } => {
+                collect_all_locals_in_expr(a, out);
+                collect_all_locals_in_expr(b, out);
+            }
+            TypedContainerOp::MapInsert { map, key, val } => {
+                collect_all_locals_in_expr(map, out);
+                collect_all_locals_in_expr(key, out);
+                collect_all_locals_in_expr(val, out);
+            }
+            TypedContainerOp::ListMap { list, param, body }
+            | TypedContainerOp::ListFilter { list, param, body } => {
+                collect_all_locals_in_expr(list, out);
+                out.insert(param.id.0);
+                collect_all_locals_in_expr(body, out);
+            }
+            TypedContainerOp::ListFold {
+                list,
+                init,
+                acc_param,
+                elem_param,
+                body,
+            } => {
+                collect_all_locals_in_expr(list, out);
+                collect_all_locals_in_expr(init, out);
+                out.insert(acc_param.id.0);
+                out.insert(elem_param.id.0);
+                collect_all_locals_in_expr(body, out);
+            }
+            TypedContainerOp::MapMapValues {
+                map,
+                key_param,
+                val_param,
+                body,
+            } => {
+                collect_all_locals_in_expr(map, out);
+                out.insert(key_param.id.0);
+                out.insert(val_param.id.0);
+                collect_all_locals_in_expr(body, out);
+            }
+        },
+        TypedExprKind::Quantifier {
+            pattern,
+            coll,
+            body,
+            ..
+        } => {
+            let mut pat_set = BTreeSet::new();
+            collect_pattern_locals(pattern, &mut pat_set);
+            out.extend(pat_set.iter().map(|id| id.0));
+            collect_all_locals_in_expr(coll, out);
+            collect_all_locals_in_expr(body, out);
+        }
+        TypedExprKind::Block { stmts, tail } => {
+            collect_all_locals_in_stmts(stmts, out);
+            if let Some(t) = tail {
+                collect_all_locals_in_expr(t, out);
+            }
+        }
+    }
+}
+
+fn collect_all_vcl_vars(defs: &[VclDef]) -> BTreeSet<u32> {
+    let mut out = BTreeSet::new();
+    for d in defs {
+        for (vid, _, _) in &d.params {
+            out.insert(vid.0);
+        }
+        if let Some(req) = &d.requires {
+            collect_vcl_vars_in_term(req, &mut out);
+        }
+        collect_vcl_vars_in_term(&d.body, &mut out);
+    }
+    out
+}
+
+fn collect_vcl_vars_in_pattern(pat: &VclPattern, out: &mut BTreeSet<u32>) {
+    match pat {
+        VclPattern::Wildcard | VclPattern::Lit(_) | VclPattern::OptionNone => {}
+        VclPattern::Bind(v) => {
+            out.insert(v.0);
+        }
+        VclPattern::Tuple(ps) => {
+            for p in ps {
+                collect_vcl_vars_in_pattern(p, out);
+            }
+        }
+        VclPattern::OptionSome(p) | VclPattern::StepReturn(p) | VclPattern::StepContinue(p) => {
+            collect_vcl_vars_in_pattern(p, out)
+        }
+        VclPattern::EnumVariant { payload, .. } => {
+            if let Some(p) = payload {
+                collect_vcl_vars_in_pattern(p, out);
+            }
+        }
+    }
+}
+
+fn collect_vcl_vars_in_term(term: &VclTerm, out: &mut BTreeSet<u32>) {
+    match term {
+        VclTerm::Lit { .. } | VclTerm::NoneLit { .. } => {}
+        VclTerm::Var { id, .. } => {
+            out.insert(id.0);
+        }
+        VclTerm::Unary { expr, .. }
+        | VclTerm::TupleProj { tuple: expr, .. }
+        | VclTerm::FieldProj { base: expr, .. }
+        | VclTerm::SomeLit { value: expr, .. }
+        | VclTerm::StepReturn { value: expr, .. }
+        | VclTerm::StepContinue { state: expr, .. } => collect_vcl_vars_in_term(expr, out),
+        VclTerm::Binary { lhs, rhs, .. }
+        | VclTerm::ListCons {
+            head: lhs,
+            tail: rhs,
+            ..
+        } => {
+            collect_vcl_vars_in_term(lhs, out);
+            collect_vcl_vars_in_term(rhs, out);
+        }
+        VclTerm::If {
+            cond,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            collect_vcl_vars_in_term(cond, out);
+            collect_vcl_vars_in_term(then_branch, out);
+            collect_vcl_vars_in_term(else_branch, out);
+        }
+        VclTerm::Let { var, val, body, .. } => {
+            out.insert(var.0);
+            collect_vcl_vars_in_term(val, out);
+            collect_vcl_vars_in_term(body, out);
+        }
+        VclTerm::TupleLit { items, .. }
+        | VclTerm::ListLit { items, .. }
+        | VclTerm::StructLit { fields: items, .. }
+        | VclTerm::Call { args: items, .. } => {
+            for t in items {
+                collect_vcl_vars_in_term(t, out);
+            }
+        }
+        VclTerm::MapLit { entries, .. } => {
+            for (k, v) in entries {
+                collect_vcl_vars_in_term(k, out);
+                collect_vcl_vars_in_term(v, out);
+            }
+        }
+        VclTerm::EnumLit { payload, .. } => {
+            if let Some(p) = payload {
+                collect_vcl_vars_in_term(p, out);
+            }
+        }
+        VclTerm::Match {
+            scrutinee, arms, ..
+        } => {
+            collect_vcl_vars_in_term(scrutinee, out);
+            for a in arms {
+                collect_vcl_vars_in_pattern(&a.pattern, out);
+                if let Some(g) = &a.guard {
+                    collect_vcl_vars_in_term(g, out);
+                }
+                collect_vcl_vars_in_term(&a.body, out);
+            }
+        }
+        VclTerm::Container { op, .. } => match op {
+            VclContainerOp::ListLen { list: a }
+            | VclContainerOp::ListSumInt { list: a }
+            | VclContainerOp::MapLen { map: a }
+            | VclContainerOp::MapKeys { map: a }
+            | VclContainerOp::MapValues { map: a } => collect_vcl_vars_in_term(a, out),
+            VclContainerOp::ListGet { list: a, index: b }
+            | VclContainerOp::ListContains { list: a, elem: b }
+            | VclContainerOp::ListPush { list: a, elem: b }
+            | VclContainerOp::ListConcat { lhs: a, rhs: b }
+            | VclContainerOp::MapContains { map: a, key: b }
+            | VclContainerOp::MapGet { map: a, key: b }
+            | VclContainerOp::MapRemove { map: a, key: b } => {
+                collect_vcl_vars_in_term(a, out);
+                collect_vcl_vars_in_term(b, out);
+            }
+            VclContainerOp::MapSet { map, key, val } => {
+                collect_vcl_vars_in_term(map, out);
+                collect_vcl_vars_in_term(key, out);
+                collect_vcl_vars_in_term(val, out);
+            }
+        },
+        VclTerm::ListMap { list, env_args, .. }
+        | VclTerm::ListFilter { list, env_args, .. }
+        | VclTerm::MapMapValues {
+            map: list,
+            env_args,
+            ..
+        } => {
+            collect_vcl_vars_in_term(list, out);
+            for a in env_args {
+                collect_vcl_vars_in_term(a, out);
+            }
+        }
+        VclTerm::ListFold {
+            coll,
+            init,
+            env_args,
+            ..
+        }
+        | VclTerm::FoldUntil {
+            coll,
+            init,
+            env_args,
+            ..
+        } => {
+            collect_vcl_vars_in_term(coll, out);
+            collect_vcl_vars_in_term(init, out);
+            for a in env_args {
+                collect_vcl_vars_in_term(a, out);
             }
         }
     }
@@ -5055,6 +7501,595 @@ pub total fn tail_inout_call(inout a: Int, delta: Int) -> Bool {
         assert_ne!(
             dig_base, dig_h,
             "law-only helper change must invalidate obligation_digest"
+        );
+    }
+
+    #[test]
+    fn k1_2_2_stage_a_void_statements_strict_eval_and_safe_short_circuit() {
+        use vouch_kernel::KernelError;
+        use vouch_sir::compile_single;
+
+        let lower_and_admit = |src: &str, target: &str| {
+            let (sm, res) = compile_single("stage_a.vch", src);
+            let m = res.expect("source must compile");
+            let f = m.find_function(target).expect("target fn");
+            let low = lower_function_env(&m, &sm, f.id).expect("lower");
+            let adm = admit_env(&low.env);
+            (low, adm)
+        };
+
+        // 1. T35: discarded unit `if` inside value block preserves `u64` subtraction check.
+        let (_, adm_t35) = lower_and_admit(
+            "total fn g(x: u64) -> Int { let unused = { if x - 1u64 == 0u64 {} 7 }; 7 }",
+            "g",
+        );
+        assert!(
+            matches!(
+                adm_t35,
+                Err(KernelError::UnresolvedDomainCheck { op: "u64_sub", .. })
+            ),
+            "T35 must fail kernel domain admission with u64_sub, got {adm_t35:?}"
+        );
+
+        // 2. Void `if` without `else` whose `then_branch` has `Int` type (`1 / 0`) or block-let `1 / 0`.
+        let (_, adm_div_expr) = lower_and_admit(
+            "total fn g(x: u64) -> Int { let unused = { if x == 0u64 { 1 / 0 } 7 }; 7 }",
+            "g",
+        );
+        assert!(
+            matches!(
+                adm_div_expr,
+                Err(KernelError::UnresolvedDomainCheck { op: "div", .. })
+            ),
+            "void if with Int div-by-zero body must be rejected: {adm_div_expr:?}"
+        );
+        let (_, adm_div_block) = lower_and_admit(
+            "total fn g(x: u64) -> Int { let unused = { if x == 0u64 { let a = 1 / 0; } 7 }; 7 }",
+            "g",
+        );
+        assert!(
+            matches!(
+                adm_div_block,
+                Err(KernelError::UnresolvedDomainCheck { op: "div", .. })
+            ),
+            "void if with block div-by-zero must be rejected: {adm_div_block:?}"
+        );
+
+        // 3. Void statement calling a helper whose `requires` is violated (both in value block and `for` step mode).
+        let (_, adm_req_block) = lower_and_admit(
+            r#"
+            total fn must_pos(x: Int) -> () requires x > 0 { () }
+            total fn g(x: Int) -> Int {
+                let unused = { must_pos(x); 7 };
+                7
+            }
+            "#,
+            "g",
+        );
+        assert!(
+            matches!(
+                adm_req_block,
+                Err(KernelError::UnresolvedCalleePrecondition { .. })
+            ),
+            "void call violating requires in value block must be rejected: {adm_req_block:?}"
+        );
+
+        let (_, adm_req_loop) = lower_and_admit(
+            r#"
+            total fn must_pos(x: Int) -> () requires x > 0 { () }
+            total fn g(xs: List<Int>) -> Int {
+                for x in xs {
+                    must_pos(x);
+                }
+                7
+            }
+            "#,
+            "g",
+        );
+        assert!(
+            matches!(
+                adm_req_loop,
+                Err(KernelError::UnresolvedCalleePrecondition { .. })
+            ),
+            "void call violating requires in for-loop step mode must be rejected: {adm_req_loop:?}"
+        );
+
+        // 4. Safe short-circuit control: `if x != 0u64 && x - 1u64 == 0u64 {}` admits and returns 7 on 0, 1, u64::MAX.
+        let (low_safe, adm_safe) = lower_and_admit(
+            "total fn g(x: u64) -> Int { let unused = { if x != 0u64 && x - 1u64 == 0u64 {} 7 }; 7 }",
+            "g",
+        );
+        let adm_safe = adm_safe.expect("guarded short-circuit void if must admit");
+        for x in [0u64, 1u64, u64::MAX] {
+            let (val, _) = eval_closed(
+                &adm_safe,
+                &VclTerm::Call {
+                    callee: low_safe.target_def,
+                    args: vec![VclTerm::u64_lit(x)],
+                    origin: None,
+                },
+                10_000,
+            )
+            .unwrap();
+            assert_eq!(val, VclValue::Int(BigInt::from(7)));
+        }
+
+        // 5. Untaken branch partial op must NOT be over-evaluated when branch is guarded.
+        let (low_branch, adm_branch) = lower_and_admit(
+            r#"
+            total fn g(x: u64) -> Int {
+                let unused = {
+                    if x > 0u64 {
+                        let _d = x - 1u64;
+                    }
+                    7
+                };
+                7
+            }
+            "#,
+            "g",
+        );
+        let adm_branch = adm_branch.expect("guarded untaken branch must admit");
+        for x in [0u64, 1u64, 42u64] {
+            let (val, _) = eval_closed(
+                &adm_branch,
+                &VclTerm::Call {
+                    callee: low_branch.target_def,
+                    args: vec![VclTerm::u64_lit(x)],
+                    origin: None,
+                },
+                10_000,
+            )
+            .unwrap();
+            assert_eq!(val, VclValue::Int(BigInt::from(7)));
+        }
+    }
+
+    #[test]
+    fn k1_2_2_stage_b_partial_early_return_eval_closed_and_controls() {
+        use vouch_kernel::KernelError;
+        use vouch_sir::compile_single;
+
+        let eval_u64 = |src: &str, target: &str, x: u64| {
+            let (sm, res) = compile_single("stage_b.vch", src);
+            let m = res.expect("source must compile");
+            let f = m.find_function(target).expect("target fn");
+            let low = lower_function_env(&m, &sm, f.id).expect("lower");
+            let adm = admit_env(&low.env).expect("admit");
+            eval_closed(
+                &adm,
+                &VclTerm::Call {
+                    callee: low.target_def,
+                    args: vec![VclTerm::u64_lit(x)],
+                    origin: None,
+                },
+                20_000,
+            )
+            .unwrap()
+            .0
+        };
+
+        // 1. T36 direct `eval_closed` verification: g(0) = 8, g(1) = 7.
+        let t36_src = r#"
+            total fn g(x: u64) -> Int {
+                let unused = if x == 0u64 { return 8; } else { 7 };
+                7
+            }
+        "#;
+        assert_eq!(eval_u64(t36_src, "g", 0), VclValue::Int(BigInt::from(8)));
+        assert_eq!(eval_u64(t36_src, "g", 1), VclValue::Int(BigInt::from(7)));
+
+        // 2. Trailing underflow skipped on early return (`x - 1u64` safe on continue path; `x - 2u64` rejected).
+        let trailing_ok = r#"
+            total fn h(x: u64) -> Int {
+                let unused = if x == 0u64 { return 8; } else { 7 };
+                let _after = x - 1u64;
+                7
+            }
+        "#;
+        assert_eq!(
+            eval_u64(trailing_ok, "h", 0),
+            VclValue::Int(BigInt::from(8))
+        );
+        assert_eq!(
+            eval_u64(trailing_ok, "h", 1),
+            VclValue::Int(BigInt::from(7))
+        );
+        assert_eq!(
+            eval_u64(trailing_ok, "h", 9),
+            VclValue::Int(BigInt::from(7))
+        );
+
+        let trailing_bad = r#"
+            total fn h_bad(x: u64) -> Int {
+                let unused = if x == 0u64 { return 8; } else { 7 };
+                let _after = x - 2u64;
+                7
+            }
+        "#;
+        let (sm, res) = compile_single("trailing_bad.vch", trailing_bad);
+        let m = res.unwrap();
+        let low = lower_function_env(&m, &sm, m.find_function("h_bad").unwrap().id).unwrap();
+        assert!(matches!(
+            admit_env(&low.env),
+            Err(KernelError::UnresolvedDomainCheck { op: "u64_sub", .. })
+        ));
+
+        // 3. Nested early return + short-circuit `&&` with early return + `for` loop initializer return.
+        let nested_src = r#"
+            total fn nested(x: u64) -> Int {
+                return if x == 0u64 {
+                    return 8;
+                } else {
+                    if x == 1u64 { return 9; } else { 7 }
+                };
+            }
+            total fn short_and(x: u64) -> Int {
+                let ok = (x != 0u64) && (if x == 1u64 { return 9; } else { true });
+                if ok { 1 } else { 0 }
+            }
+            total fn loop_init_ret(xs: List<Int>) -> Int {
+                let mut acc: Int = 0;
+                for item in xs {
+                    let v = if item < 0 { return -1; } else { item };
+                    acc = acc + v;
+                }
+                acc
+            }
+        "#;
+        assert_eq!(
+            eval_u64(nested_src, "nested", 0),
+            VclValue::Int(BigInt::from(8))
+        );
+        assert_eq!(
+            eval_u64(nested_src, "nested", 1),
+            VclValue::Int(BigInt::from(9))
+        );
+        assert_eq!(
+            eval_u64(nested_src, "nested", 2),
+            VclValue::Int(BigInt::from(7))
+        );
+        assert_eq!(
+            eval_u64(nested_src, "short_and", 0),
+            VclValue::Int(BigInt::from(0))
+        );
+        assert_eq!(
+            eval_u64(nested_src, "short_and", 1),
+            VclValue::Int(BigInt::from(9))
+        );
+        assert_eq!(
+            eval_u64(nested_src, "short_and", 2),
+            VclValue::Int(BigInt::from(1))
+        );
+
+        let (sm_l, res_l) = compile_single("loop_ret.vch", nested_src);
+        let ml = res_l.unwrap();
+        let low_l =
+            lower_function_env(&ml, &sm_l, ml.find_function("loop_init_ret").unwrap().id).unwrap();
+        let adm_l = admit_env(&low_l.env).unwrap();
+        let (v_sum, _) = eval_closed(
+            &adm_l,
+            &VclTerm::Call {
+                callee: low_l.target_def,
+                args: vec![VclTerm::ListLit {
+                    elem_ty: VclType::Int,
+                    items: vec![
+                        VclTerm::int_lit(1),
+                        VclTerm::int_lit(2),
+                        VclTerm::int_lit(3),
+                    ],
+                    origin: None,
+                }],
+                origin: None,
+            },
+            20_000,
+        )
+        .unwrap();
+        assert_eq!(v_sum, VclValue::Int(BigInt::from(6)));
+        let (v_neg, _) = eval_closed(
+            &adm_l,
+            &VclTerm::Call {
+                callee: low_l.target_def,
+                args: vec![VclTerm::ListLit {
+                    elem_ty: VclType::Int,
+                    items: vec![
+                        VclTerm::int_lit(1),
+                        VclTerm::int_lit(-5),
+                        VclTerm::int_lit(10),
+                    ],
+                    origin: None,
+                }],
+                origin: None,
+            },
+            20_000,
+        )
+        .unwrap();
+        assert_eq!(v_neg, VclValue::Int(BigInt::from(-1)));
+
+        // 4. Stateful (`inout` + `let mut`) partial return packs exact mutated `inout` state on both paths.
+        let stateful_src = r#"
+            total fn stateful_ret(x: u64, inout s: Int) -> Int {
+                let mut a: Int = 1;
+                let u = if x == 0u64 {
+                    s = s + 10;
+                    return 8;
+                } else {
+                    s = s + 1;
+                    a = 5;
+                    7
+                };
+                a + u + s
+            }
+        "#;
+        let (sm_s, res_s) = compile_single("stateful.vch", stateful_src);
+        let ms = res_s.unwrap();
+        let low_s =
+            lower_function_env(&ms, &sm_s, ms.find_function("stateful_ret").unwrap().id).unwrap();
+        let adm_s = admit_env(&low_s.env).unwrap();
+        let (v_early, _) = eval_closed(
+            &adm_s,
+            &VclTerm::Call {
+                callee: low_s.target_def,
+                args: vec![VclTerm::u64_lit(0), VclTerm::int_lit(100)],
+                origin: None,
+            },
+            20_000,
+        )
+        .unwrap();
+        assert_eq!(
+            v_early,
+            VclValue::Tuple(vec![
+                VclValue::Int(BigInt::from(8)),
+                VclValue::Int(BigInt::from(110)),
+            ])
+        );
+        let (v_cont, _) = eval_closed(
+            &adm_s,
+            &VclTerm::Call {
+                callee: low_s.target_def,
+                args: vec![VclTerm::u64_lit(1), VclTerm::int_lit(100)],
+                origin: None,
+            },
+            20_000,
+        )
+        .unwrap();
+        assert_eq!(
+            v_cont,
+            VclValue::Tuple(vec![
+                VclValue::Int(BigInt::from(113)),
+                VclValue::Int(BigInt::from(101)),
+            ])
+        );
+
+        // 5. Strict left-to-right operand ordering: earlier partial op MUST run even if later operand returns;
+        //    earlier return MUST skip later partial op.
+        let order_ok = r#"
+            total fn ok_ord(x: u64) -> Int {
+                let t = (if x == 0u64 { return 8; } else { 7 }, x - 1u64);
+                t.0
+            }
+        "#;
+        assert_eq!(
+            eval_u64(order_ok, "ok_ord", 0),
+            VclValue::Int(BigInt::from(8))
+        );
+        assert_eq!(
+            eval_u64(order_ok, "ok_ord", 1),
+            VclValue::Int(BigInt::from(7))
+        );
+
+        let order_bad = r#"
+            total fn bad_ord(x: u64) -> Int {
+                let t = (x - 1u64, if x == 0u64 { return 8; } else { 7 });
+                t.1
+            }
+        "#;
+        let (sm_ob, res_ob) = compile_single("bad_ord.vch", order_bad);
+        let mob = res_ob.unwrap();
+        let low_ob =
+            lower_function_env(&mob, &sm_ob, mob.find_function("bad_ord").unwrap().id).unwrap();
+        assert!(matches!(
+            admit_env(&low_ob.env),
+            Err(KernelError::UnresolvedDomainCheck { op: "u64_sub", .. })
+        ));
+
+        // 6. Early return inside a `match` guard fails closed with `UnsupportedImperativeControlFlow`.
+        let guard_ret = r#"
+            total fn guard_bad(x: u64) -> Int {
+                match x {
+                    n if (if n == 0u64 { return 8; } else { true }) => 7,
+                    _ => 0,
+                }
+            }
+        "#;
+        let (sm_g, res_g) = compile_single("guard_ret.vch", guard_ret);
+        let mg = res_g.unwrap();
+        let err_g = lower_function_env(&mg, &sm_g, mg.find_function("guard_bad").unwrap().id);
+        assert!(matches!(
+            err_g,
+            Err(LowerError::UnsupportedImperativeControlFlow { .. })
+        ));
+    }
+
+    #[test]
+    fn k1_2_2_stage_d_id_allocator_small_cap_exhaustion_and_lifted_order() {
+        use vouch_front::span::{FileId, Span};
+        use vouch_sir::{SirFnId, compile_single};
+
+        let dummy_span = Span {
+            file_id: FileId(0),
+            start: 0,
+            end: 0,
+        };
+
+        // 1. Unit-test `IdAllocator`: skip occupied, wrap past max_id (both 0 free & 0 occupied), exhaust.
+        let mut alloc = IdAllocator::new("TestId", [0u32, 2u32].into_iter().collect(), 2, 3);
+        assert_eq!(alloc.alloc(dummy_span).unwrap(), 3);
+        assert_eq!(alloc.alloc(dummy_span).unwrap(), 1);
+        assert!(matches!(
+            alloc.alloc(dummy_span),
+            Err(LowerError::IdSpaceExhausted { kind: "TestId", .. })
+        ));
+
+        let mut wrap_zero_free = IdAllocator::new("WrapId", [2u32].into_iter().collect(), 3, 3);
+        assert_eq!(wrap_zero_free.alloc(dummy_span).unwrap(), 3);
+        assert_eq!(wrap_zero_free.alloc(dummy_span).unwrap(), 0);
+        assert_eq!(wrap_zero_free.alloc(dummy_span).unwrap(), 1);
+        assert!(matches!(
+            wrap_zero_free.alloc(dummy_span),
+            Err(LowerError::IdSpaceExhausted { kind: "WrapId", .. })
+        ));
+
+        // 2. Small-cap exhaustion across candidate/closure, Law obligation, DEC, and synthetic LocalId.
+        let src = r#"
+            contract c(xs: List<Int>) -> List<Int>
+            law id_law(xs: List<Int>) for c {
+                c(xs).len() == xs.map(|z| z + 9).len()
+            }
+            total fn g(xs: List<Int>) -> List<Int> implements c {
+                xs.map(|x| x + 1).map(|y| y + 2)
+            }
+            decision D1 for c {
+                input: ([1, 2]),
+                expect: [1, 2].map(|w| w + 3),
+            }
+        "#;
+        let (sm, res) = compile_single("stage_d.vch", src);
+        let module = res.unwrap();
+        let g = module.find_function("g").unwrap();
+
+        // Candidate closure DefId exhaustion (max_def_id = 1 allows only 0 and 1, g takes 0, 2nd closure exhausts).
+        let err_cand_def = lower_function_env_inner(
+            &module,
+            &sm,
+            g.id,
+            LowerFault::None,
+            IdLimits {
+                max_def_id: 1,
+                max_var_id: u32::MAX,
+                max_local_id: u32::MAX,
+            },
+        );
+        assert!(matches!(
+            err_cand_def,
+            Err(LowerError::IdSpaceExhausted { kind: "DefId", .. })
+        ));
+
+        // Law obligation VarId/DefId exhaustion must propagate as `Err(IdSpaceExhausted)`, not `unsupported_obligations`.
+        let err_law_def = lower_function_env_with_obligations_inner(
+            &module,
+            &sm,
+            g.id,
+            IdLimits {
+                max_def_id: 2, // 0=g, 1=map0, 2=map1 -> law's map2 exhausts!
+                max_var_id: u32::MAX,
+                max_local_id: u32::MAX,
+            },
+        );
+        assert!(matches!(
+            err_law_def,
+            Err(LowerError::IdSpaceExhausted { kind: "DefId", .. })
+        ));
+
+        // DEC lowering exhaustion when decision expression lifts a closure.
+        let mut normal_low = lower_function_env(&module, &sm, g.id).unwrap();
+        let dec = &module.decisions[0];
+        let err_dec = lower_decision_goal_inner(
+            &module,
+            &sm,
+            g,
+            dec,
+            &mut normal_low.env,
+            Some(&mut normal_low.lifted_by_kind),
+            None,
+            IdLimits {
+                max_def_id: 0, // 0 is already used by g
+                max_var_id: u32::MAX,
+                max_local_id: u32::MAX,
+            },
+        );
+        assert!(matches!(
+            err_dec,
+            Err(LowerError::IdSpaceExhausted { kind: "DefId", .. })
+        ));
+
+        // Synthetic LocalId avoids colliding with existing module locals (including at `0x8000_0000`)
+        // and errors cleanly when capped.
+        let mut synth_at_base = IdAllocator::new(
+            "LocalId",
+            [0x8000_0000u32].into_iter().collect(),
+            0x8000_0000,
+            u32::MAX,
+        );
+        assert_eq!(synth_at_base.alloc(dummy_span).unwrap(), 0x8000_0001);
+
+        let (sm_io, res_io) = compile_single(
+            "inout.vch",
+            "total fn inc(inout x: Int) -> Int { x = x + 1; x }",
+        );
+        let mod_io = res_io.unwrap();
+        let inc_id = mod_io.find_function("inc").unwrap().id;
+        let old_param_id = mod_io.functions[0].params[0].id;
+        assert!(
+            collect_all_module_local_ids(&mod_io).contains(&old_param_id.0),
+            "collector must record existing parameter LocalIds"
+        );
+        let err_synth = lower_function_env_inner(
+            &mod_io,
+            &sm_io,
+            inc_id,
+            LowerFault::DropInOutFinalBinding,
+            IdLimits {
+                max_def_id: u32::MAX,
+                max_var_id: u32::MAX,
+                max_local_id: 0, // 0 is already occupied by `x`
+            },
+        );
+        assert!(matches!(
+            err_synth,
+            Err(LowerError::IdSpaceExhausted {
+                kind: "LocalId",
+                ..
+            })
+        ));
+        // Clean check: also test non-exhausted small cap succeeds cleanly.
+        let ok_synth = lower_function_env_inner(
+            &mod_io,
+            &sm_io,
+            inc_id,
+            LowerFault::DropInOutFinalBinding,
+            IdLimits {
+                max_def_id: u32::MAX,
+                max_var_id: u32::MAX,
+                max_local_id: 1,
+            },
+        );
+        assert!(ok_synth.is_ok());
+
+        // 3. Target closures stay strictly before Law-only closures in `lifted_by_kind`,
+        //    and remain order-stable across `u32::MAX` wraparound even when `0` is occupied!
+        let with_ob = lower_function_env_with_obligations(&module, &sm, g.id).unwrap();
+        let target_maps = &normal_low.lifted_by_kind["map"];
+        let with_law_maps = &with_ob.lowered.lifted_by_kind["map"];
+        assert_eq!(target_maps.len(), 2);
+        assert_eq!(with_law_maps.len(), 3);
+        assert_eq!(&with_law_maps[..2], &target_maps[..]);
+
+        let (sm_w, res_w) = compile_single(
+            "wrap_zero_used.vch",
+            r#"
+            total fn keep_zero(x: Int) -> Int { x }
+            total fn g(xs: List<Int>) -> List<Int> { xs.map(|x| x + 1).map(|y| y + 2) }
+            "#,
+        );
+        let mut mw = res_w.unwrap();
+        mw.functions[0].id = SirFnId(0);
+        mw.functions[1].id = SirFnId(u32::MAX - 1000);
+        let low_w = lower_function_env(&mw, &sm_w, SirFnId(u32::MAX - 1000)).unwrap();
+        assert_eq!(
+            low_w.lifted_by_kind["map"],
+            vec![DefId(u32::MAX), DefId(1)],
+            "wraparound with DefId(0) occupied must allocate [u32::MAX, 1] in lifting order"
         );
     }
 }

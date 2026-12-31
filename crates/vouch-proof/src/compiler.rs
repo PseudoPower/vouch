@@ -23,7 +23,7 @@ pub fn compile_module_with_obligations(
     obligations: &[ProofObligation],
 ) -> Result<(String, ProofModule), VpfError> {
     let ast = parse_vpf(vpf_src)?;
-    let mut ctx = CompileCtx::new(lowered, admitted, obligations, &ast.target_name);
+    let mut ctx = CompileCtx::new(lowered, admitted, obligations, &ast.target_name)?;
 
     // 1. Register type aliases in declaration order
     for alias in &ast.type_aliases {
@@ -293,7 +293,7 @@ impl CompileCtx {
         admitted: &AdmittedEnv,
         obligations: &[ProofObligation],
         target_alias: &str,
-    ) -> Self {
+    ) -> Result<Self, VpfError> {
         let mut structs_by_name = BTreeMap::new();
         let mut structs_by_id = BTreeMap::new();
         for s in &lowered.env.structs {
@@ -323,16 +323,23 @@ impl CompileCtx {
         let mut max_def_id = 0u32;
         let mut max_var_id = 0u32;
 
-        // Gather all defs from admitted + lowered, sorted deterministically by DefId
+        // Index lowered definitions without losing duplicates check, then merge with admitted
+        // without duplicating definitions present in both.
+        let mut lowered_defs_by_id: BTreeMap<DefId, &VclDef> = BTreeMap::new();
         let mut all_defs: BTreeMap<DefId, VclDef> = BTreeMap::new();
         for d in &lowered.env.defs {
+            if lowered_defs_by_id.insert(d.id, d).is_some() {
+                return Err(VpfError::new(format!(
+                    "duplicate definition DefId({}) ('{}') in lowered environment",
+                    d.id.0, d.name
+                )));
+            }
             all_defs.insert(d.id, d.clone());
         }
         for (id, adef) in admitted.iter() {
             all_defs.insert(*id, adef.def.clone());
         }
 
-        let mut lifted_by_kind: BTreeMap<String, Vec<DefId>> = BTreeMap::new();
         for (id, def) in all_defs {
             used_defs.insert(id);
             max_def_id = max_def_id.max(id.0);
@@ -345,13 +352,69 @@ impl CompileCtx {
                 collect_all_vars_in_term(req, &mut used_vars);
             }
 
-            if let Some(rest) = def.name.strip_prefix("lifted$")
-                && let Some((kind, _num)) = rest.rsplit_once('$')
-            {
-                lifted_by_kind.entry(kind.to_string()).or_default().push(id);
-            }
             defs_by_name.insert(def.name.clone(), id);
             defs_by_id.insert(id, def);
+        }
+
+        // Preserve exact lifting order from `lowered.lifted_by_kind` (independent of numeric DefId),
+        // verifying that every entry uniquely points to the same admitted closure.
+        let mut lifted_by_kind: BTreeMap<String, Vec<DefId>> = BTreeMap::new();
+        let mut seen_lifted: BTreeSet<DefId> = BTreeSet::new();
+        for (kind, ids) in &lowered.lifted_by_kind {
+            let mut ordered = Vec::with_capacity(ids.len());
+            for (idx, &id) in ids.iter().enumerate() {
+                if !seen_lifted.insert(id) {
+                    return Err(VpfError::new(format!(
+                        "duplicate lifted closure reference @lifted({kind}, {idx}) -> DefId({})",
+                        id.0
+                    )));
+                }
+                let lowered_def = lowered_defs_by_id.get(&id).copied().ok_or_else(|| {
+                    VpfError::new(format!(
+                        "lifted closure @lifted({kind}, {idx}) -> DefId({}) is missing from lowered environment",
+                        id.0
+                    ))
+                })?;
+                let admitted_def = admitted.get(id).ok_or_else(|| {
+                    VpfError::new(format!(
+                        "lifted closure @lifted({kind}, {idx}) -> DefId({}) is missing from admitted environment",
+                        id.0
+                    ))
+                })?;
+                if admitted_def.def != *lowered_def {
+                    return Err(VpfError::new(format!(
+                        "lifted closure @lifted({kind}, {idx}) -> DefId({}) differs between lowered and admitted environments",
+                        id.0
+                    )));
+                }
+                let parsed_kind = lowered_def
+                    .name
+                    .strip_prefix("lifted$")
+                    .and_then(|rest| rest.rsplit_once('$'))
+                    .map(|(k, _)| k);
+                if parsed_kind != Some(kind.as_str()) {
+                    return Err(VpfError::new(format!(
+                        "lifted closure @lifted({kind}, {idx}) -> DefId({}) ('{}') does not match kind '{kind}'",
+                        id.0, lowered_def.name
+                    )));
+                }
+                ordered.push(id);
+            }
+            if !ordered.is_empty() {
+                lifted_by_kind.insert(kind.clone(), ordered);
+            }
+        }
+        // Fail closed if any lifted closure in lowered or admitted was omitted from `lifted_by_kind`.
+        for (id, def) in &defs_by_id {
+            if let Some(rest) = def.name.strip_prefix("lifted$")
+                && rest.rsplit_once('$').is_some()
+                && !seen_lifted.contains(id)
+            {
+                return Err(VpfError::new(format!(
+                    "lifted closure DefId({}) ('{}') is missing from lowered lifted_by_kind metadata",
+                    id.0, def.name
+                )));
+            }
         }
 
         for ob in obligations {
@@ -374,7 +437,7 @@ impl CompileCtx {
             .checked_add(1000)
             .map_or(200_000, |v| v.max(200_000));
 
-        Self {
+        Ok(Self {
             structs_by_name,
             structs_by_id,
             enums_by_name,
@@ -391,7 +454,7 @@ impl CompileCtx {
             var_cursor,
             next_hyp_id: 0,
             alloc_err: None,
-        }
+        })
     }
 
     fn fresh_def(&mut self) -> Result<DefId, VpfError> {
