@@ -7,12 +7,12 @@ use vouch_front::ast::{Determinism, EnumId, FnFlavor, ParamMode, StructId, ValTy
 use vouch_front::check_sources;
 use vouch_front::sema::{
     CallEventId, CallTarget, ContractId, DecisionId, FnId, FnRole, LawId, LocalId, TypedCallArg,
-    TypedContainerOp, TypedContract, TypedEnsures, TypedExprKind, TypedFunction, TypedMatchArm,
-    TypedPattern, TypedProgram, TypedStmt, ViaStateDisposition,
+    TypedContainerOp, TypedContract, TypedDecisionExpect, TypedEnsures, TypedExprKind,
+    TypedFunction, TypedMatchArm, TypedPattern, TypedProgram, TypedStmt, ViaStateDisposition,
 };
 use vouch_front::span::{DiagCode, Diagnostic, SourceMap, Span};
 
-pub const SIR_VERSION: &str = "sir-s1-v1";
+pub const SIR_VERSION: &str = "sir-s2-v0";
 
 pub use vouch_front::ast::{
     EnumId as SirEnumId, ParamMode as SirParamMode, StructId as SirStructId,
@@ -21,10 +21,11 @@ pub use vouch_front::sema::{
     CallEventId as SirCallEventId, CallTarget as SirCallTarget, ContractId as SirContractId,
     DecisionId as SirDecisionId, FnId as SirFnId, FnRole as SirFnRole, LawId as SirLawId,
     LocalId as SirLocalId, TypedCallArg as SirCallArg, TypedContainerOp as SirContainerOp,
-    TypedEnumDecl as SirEnumDecl, TypedExpr as SirExpr, TypedExprKind as SirExprKind,
-    TypedMatchArm as SirMatchArm, TypedParam as SirParam, TypedPattern as SirPattern,
-    TypedStmt as SirStmt, TypedStructDecl as SirStructDecl, TypedViaArm as SirViaArm,
-    TypedViaClause as SirViaClause, ViaStateDisposition as SirViaStateDisposition,
+    TypedDecisionExpect as DecisionExpect, TypedEnumDecl as SirEnumDecl, TypedExpr as SirExpr,
+    TypedExprKind as SirExprKind, TypedMatchArm as SirMatchArm, TypedParam as SirParam,
+    TypedPattern as SirPattern, TypedStmt as SirStmt, TypedStructDecl as SirStructDecl,
+    TypedVerifyPolicy as SirVerifyPolicy, TypedViaArm as SirViaArm, TypedViaClause as SirViaClause,
+    ViaStateDisposition as SirViaStateDisposition,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,6 +77,7 @@ pub struct SirFunction {
     pub requires: Vec<SirClause>,
     pub body: SirExpr,
     pub via: Option<SirViaClause>,
+    pub verify_policy: Option<SirVerifyPolicy>,
     pub semantic_digest: String,
     pub span: Span,
 }
@@ -128,9 +130,15 @@ pub struct DecisionCase {
     pub target_contract: ContractId,
     pub target_version: Option<String>,
     pub inputs: Vec<SirExpr>,
-    pub expect: SirExpr,
+    pub expect: DecisionExpect,
     pub rationale: Option<String>,
     pub span: Span,
+}
+
+impl DecisionCase {
+    pub fn exact_expect(&self) -> Option<&SirExpr> {
+        self.expect.exact_expect()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -242,6 +250,7 @@ fn lower_to_sir(sm: &SourceMap, prog: TypedProgram) -> Result<SirModule, Vec<Dia
                 .collect(),
             body: f.body.clone(),
             via: f.via.clone(),
+            verify_policy: f.verify_policy.clone(),
             semantic_digest: fn_digests[&f.id].clone(),
             span: f.span,
         })
@@ -1187,6 +1196,11 @@ fn find_max_local_id(prog: &TypedProgram) -> u32 {
             m = m.max(p.id.0);
         }
     }
+    for d in &prog.decisions {
+        if let TypedDecisionExpect::Where { binder_id, .. } = &d.expect {
+            m = m.max(binder_id.0);
+        }
+    }
     m + 5000
 }
 
@@ -1311,6 +1325,36 @@ fn compute_fn_digest(
             }
         }
     }
+    if let Some(vp) = &f.verify_policy {
+        hasher.update(b":verify:");
+        hasher.update(vp.contract_id.0.to_le_bytes());
+        hasher.update(b":w=");
+        if let Some(wf) = fn_map.get(&vp.witness_fn) {
+            hasher.update(wf.name.as_bytes());
+            hasher.update(b":");
+        }
+        let wd = if let Some(d) = memo.get(&vp.witness_fn) {
+            d.clone()
+        } else if fn_map.contains_key(&vp.witness_fn) {
+            compute_fn_digest(vp.witness_fn, fn_map, memo, visiting)
+        } else {
+            format!("fn-{}", vp.witness_fn.0)
+        };
+        hasher.update(wd.as_bytes());
+        hasher.update(b":fb=");
+        if let Some(ff) = fn_map.get(&vp.fallback_fn) {
+            hasher.update(ff.name.as_bytes());
+            hasher.update(b":");
+        }
+        let fbd = if let Some(d) = memo.get(&vp.fallback_fn) {
+            d.clone()
+        } else if fn_map.contains_key(&vp.fallback_fn) {
+            compute_fn_digest(vp.fallback_fn, fn_map, memo, visiting)
+        } else {
+            format!("fn-{}", vp.fallback_fn.0)
+        };
+        hasher.update(fbd.as_bytes());
+    }
 
     visiting.remove(&fid);
     let digest = hex_encode(&hasher.finalize());
@@ -1425,15 +1469,39 @@ fn compute_contract_digest(
                 &mut hasher,
             );
         }
-        hash_sir_expr(
-            &dec.expect,
-            &mut lm,
-            &mut next,
-            &empty_fn_map,
-            &mut memo,
-            &mut visiting,
-            &mut hasher,
-        );
+        match &dec.expect {
+            DecisionExpect::Exact(expr) => {
+                hasher.update(b":exact:");
+                hash_sir_expr(
+                    expr,
+                    &mut lm,
+                    &mut next,
+                    &empty_fn_map,
+                    &mut memo,
+                    &mut visiting,
+                    &mut hasher,
+                );
+            }
+            DecisionExpect::Where {
+                binder_id,
+                predicate,
+                ..
+            } => {
+                hasher.update(b":where:");
+                let binder_idx = next;
+                next += 1;
+                lm.insert(*binder_id, binder_idx);
+                hash_sir_expr(
+                    predicate,
+                    &mut lm,
+                    &mut next,
+                    &empty_fn_map,
+                    &mut memo,
+                    &mut visiting,
+                    &mut hasher,
+                );
+            }
+        }
     }
 
     hex_encode(&hasher.finalize())

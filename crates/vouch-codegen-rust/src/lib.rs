@@ -16,8 +16,9 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use vouch_vir::{
-    VirBinOp, VirCallArg, VirContainerOp, VirEnumDecl, VirExpr, VirFn, VirIntRepr, VirModule,
-    VirPassMode, VirPattern, VirStmt, VirStructDecl, VirType, VirUnaryOp,
+    VirBinOp, VirCallArg, VirContainerOp, VirEnumDecl, VirExpr, VirFn, VirIntRepr,
+    VirIsolationMode, VirModule, VirPassMode, VirPattern, VirStmt, VirStructDecl, VirType,
+    VirUnaryOp, VirViaSpec, VirWitnessWrapper,
 };
 
 /// Emit standalone, `#![forbid(unsafe_code)]` Rust source code for `module`.
@@ -432,12 +433,26 @@ enum VarBindingKind {
     Owned,
     SharedRef,
     MutRef,
+    DeltaMapOwned,
+    DeltaMapMutRef,
+    CowStageOwned,
+    CowStageMutRef,
+}
+
+impl VarBindingKind {
+    fn is_staged(self) -> bool {
+        matches!(
+            self,
+            Self::DeltaMapOwned | Self::DeltaMapMutRef | Self::CowStageOwned | Self::CowStageMutRef
+        )
+    }
 }
 
 #[derive(Debug, Clone)]
 struct VarInfo {
     kind: VarBindingKind,
     ty: Option<VirType>,
+    rust_name: String,
 }
 
 struct RustEmitter<'a> {
@@ -472,8 +487,25 @@ impl<'a> RustEmitter<'a> {
     }
 
     fn bind_var(&mut self, name: &str, kind: VarBindingKind, ty: Option<VirType>) {
+        self.bind_var_aliased(name, rust_ident(name), kind, ty);
+    }
+
+    fn bind_var_aliased(
+        &mut self,
+        name: &str,
+        rust_name: String,
+        kind: VarBindingKind,
+        ty: Option<VirType>,
+    ) {
         if let Some(scope) = self.scopes.last_mut() {
-            scope.insert(name.to_string(), VarInfo { kind, ty });
+            scope.insert(
+                name.to_string(),
+                VarInfo {
+                    kind,
+                    ty,
+                    rust_name,
+                },
+            );
         }
     }
 
@@ -486,10 +518,43 @@ impl<'a> RustEmitter<'a> {
         None
     }
 
+    fn var_rust_name(&self, name: &str) -> String {
+        self.lookup_var(name)
+            .map(|v| v.rust_name.clone())
+            .unwrap_or_else(|| rust_ident(name))
+    }
+
+    fn delta_map_ref_expr(&self, expr: &VirExpr) -> Option<String> {
+        if let VirExpr::Var(name) = expr
+            && let Some(info) = self.lookup_var(name)
+        {
+            match info.kind {
+                VarBindingKind::DeltaMapOwned => return Some(format!("&{}", info.rust_name)),
+                VarBindingKind::DeltaMapMutRef => return Some(format!("&*{}", info.rust_name)),
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn staged_equals_base_var(&self, lhs: &VirExpr, rhs: &VirExpr) -> Option<String> {
+        let matched_name = match (lhs, rhs) {
+            (VirExpr::Var(a), VirExpr::OldBase(b)) | (VirExpr::OldBase(b), VirExpr::Var(a))
+                if a == b =>
+            {
+                a
+            }
+            _ => return None,
+        };
+        self.lookup_var(matched_name)
+            .filter(|v| v.kind.is_staged())
+            .map(|v| v.rust_name.clone())
+    }
+
     fn emit_module(&mut self) {
         self.out.push_str("#![forbid(unsafe_code)]\n");
         self.out.push_str(
-            "#![allow(unused_imports, unused_variables, unused_mut, unused_parens, dead_code, unreachable_code)]\n\n",
+            "#![allow(unused_imports, unused_variables, unused_mut, unused_parens, dead_code, unreachable_code, non_snake_case)]\n\n",
         );
         self.out.push_str("use vouch_rt::*;\n");
 
@@ -506,6 +571,11 @@ impl<'a> RustEmitter<'a> {
         for f in &self.module.functions {
             self.out.push('\n');
             self.emit_fn(f);
+        }
+
+        for w in &self.module.wrappers {
+            self.out.push('\n');
+            self.emit_witness_wrapper(w);
         }
     }
 
@@ -571,6 +641,21 @@ impl<'a> RustEmitter<'a> {
                 VirPassMode::InOutMut => {
                     let _ = write!(self.out, "{pname}: &mut {pty}");
                 }
+                VirPassMode::DeltaMapMut => {
+                    if let VirType::Map(k, v) = &p.ty {
+                        let _ = write!(
+                            self.out,
+                            "{pname}: &mut vouch_rt::DeltaMap<'_, {}, {}>",
+                            format_type(k),
+                            format_type(v)
+                        );
+                    } else {
+                        let _ = write!(self.out, "{pname}: &mut {pty}");
+                    }
+                }
+                VirPassMode::CowStageMut => {
+                    let _ = write!(self.out, "{pname}: &mut vouch_rt::CowStage<'_, {pty}>");
+                }
             }
         }
         if f.ret_ty == VirType::Unit {
@@ -585,6 +670,8 @@ impl<'a> RustEmitter<'a> {
                 VirPassMode::ByVal => VarBindingKind::Owned,
                 VirPassMode::ByRef => VarBindingKind::SharedRef,
                 VirPassMode::InOutMut => VarBindingKind::MutRef,
+                VirPassMode::DeltaMapMut => VarBindingKind::DeltaMapMutRef,
+                VirPassMode::CowStageMut => VarBindingKind::CowStageMutRef,
             };
             self.bind_var(&p.name, kind, Some(p.ty.clone()));
         }
@@ -643,61 +730,115 @@ impl<'a> RustEmitter<'a> {
                 )
             }
             VirStmt::Assign { target, value } => {
-                let is_mut_ref = self
-                    .lookup_var(target)
-                    .is_some_and(|v| v.kind == VarBindingKind::MutRef);
+                let target_kind = self.lookup_var(target).map(|v| v.kind);
                 let val_code = self.emit_expr_owned(value, indent);
-                let tname = rust_ident(target);
-                if is_mut_ref {
-                    if expr_mentions_var(value, target) {
-                        let tmp = self.fresh_name("val");
+                let tname = self.var_rust_name(target);
+                match target_kind {
+                    Some(VarBindingKind::DeltaMapMutRef | VarBindingKind::DeltaMapOwned) => {
+                        let tmp = self.fresh_name("map_val");
+                        let ok = self.fresh_name("old_k");
+                        let nk = self.fresh_name("new_k");
+                        let nv = self.fresh_name("new_v");
                         format!(
-                            "{pad}{{\n{pad}    let {tmp} = {val_code};\n{pad}    *{tname} = {tmp};\n{pad}}}\n"
+                            "{pad}{{\n\
+                             {pad}    let {tmp} = {val_code};\n\
+                             {pad}    for {ok} in {tname}.keys() {{\n\
+                             {pad}        if !{tmp}.contains_key(&{ok}) {{\n\
+                             {pad}            {tname}.remove(&{ok});\n\
+                             {pad}        }}\n\
+                             {pad}    }}\n\
+                             {pad}    for ({nk}, {nv}) in {tmp} {{\n\
+                             {pad}        {tname}.set({nk}, {nv});\n\
+                             {pad}    }}\n\
+                             {pad}}}\n"
                         )
-                    } else {
-                        format!("{pad}*{tname} = {val_code};\n")
                     }
-                } else {
-                    format!("{pad}{tname} = {val_code};\n")
+                    Some(VarBindingKind::CowStageMutRef | VarBindingKind::CowStageOwned) => {
+                        if expr_mentions_var(value, target) {
+                            let tmp = self.fresh_name("val");
+                            format!(
+                                "{pad}{{\n{pad}    let {tmp} = {val_code};\n{pad}    *{tname}.as_mut() = {tmp};\n{pad}}}\n"
+                            )
+                        } else {
+                            format!("{pad}*{tname}.as_mut() = {val_code};\n")
+                        }
+                    }
+                    Some(VarBindingKind::MutRef) => {
+                        if expr_mentions_var(value, target) {
+                            let tmp = self.fresh_name("val");
+                            format!(
+                                "{pad}{{\n{pad}    let {tmp} = {val_code};\n{pad}    *{tname} = {tmp};\n{pad}}}\n"
+                            )
+                        } else {
+                            format!("{pad}*{tname} = {val_code};\n")
+                        }
+                    }
+                    _ => format!("{pad}{tname} = {val_code};\n"),
                 }
             }
             VirStmt::MapSet { target, key, val } => {
-                let tname = rust_ident(target);
+                let target_kind = self.lookup_var(target).map(|v| v.kind);
+                let tname = self.var_rust_name(target);
                 let key_code = self.emit_expr_owned(key, indent);
                 let val_code = self.emit_expr_owned(val, indent);
+                let set_call = |k: &str, v: &str| match target_kind {
+                    Some(VarBindingKind::DeltaMapMutRef | VarBindingKind::DeltaMapOwned) => {
+                        format!("{tname}.set({k}, {v});")
+                    }
+                    Some(VarBindingKind::CowStageMutRef | VarBindingKind::CowStageOwned) => {
+                        format!("{tname}.as_mut().insert({k}, {v});")
+                    }
+                    _ => format!("{tname}.insert({k}, {v});"),
+                };
                 if expr_mentions_var(key, target) || expr_mentions_var(val, target) {
                     let tk = self.fresh_name("key");
                     let tv = self.fresh_name("val");
+                    let call = set_call(&tk, &tv);
                     format!(
-                        "{pad}{{\n{pad}    let {tk} = {key_code};\n{pad}    let {tv} = {val_code};\n{pad}    {tname}.insert({tk}, {tv});\n{pad}}}\n"
+                        "{pad}{{\n{pad}    let {tk} = {key_code};\n{pad}    let {tv} = {val_code};\n{pad}    {call}\n{pad}}}\n"
                     )
                 } else {
-                    format!("{pad}{tname}.insert({key_code}, {val_code});\n")
+                    let call = set_call(&key_code, &val_code);
+                    format!("{pad}{call}\n")
                 }
             }
             VirStmt::MapRemove { target, key } => {
-                let tname = rust_ident(target);
+                let target_kind = self.lookup_var(target).map(|v| v.kind);
+                let tname = self.var_rust_name(target);
+                let rem_call = |kref: &str| match target_kind {
+                    Some(VarBindingKind::CowStageMutRef | VarBindingKind::CowStageOwned) => {
+                        format!("{tname}.as_mut().remove({kref});")
+                    }
+                    _ => format!("{tname}.remove({kref});"),
+                };
                 if expr_mentions_var(key, target) {
                     let key_code = self.emit_expr_owned(key, indent);
                     let tk = self.fresh_name("key");
-                    format!(
-                        "{pad}{{\n{pad}    let {tk} = {key_code};\n{pad}    {tname}.remove(&{tk});\n{pad}}}\n"
-                    )
+                    let call = rem_call(&format!("&{tk}"));
+                    format!("{pad}{{\n{pad}    let {tk} = {key_code};\n{pad}    {call}\n{pad}}}\n")
                 } else {
                     let key_ref = self.emit_expr_ref(key, indent);
-                    format!("{pad}{tname}.remove({key_ref});\n")
+                    let call = rem_call(&key_ref);
+                    format!("{pad}{call}\n")
                 }
             }
             VirStmt::ListPush { target, elem } => {
-                let tname = rust_ident(target);
+                let target_kind = self.lookup_var(target).map(|v| v.kind);
+                let tname = self.var_rust_name(target);
                 let elem_code = self.emit_expr_owned(elem, indent);
+                let push_call = |e: &str| match target_kind {
+                    Some(VarBindingKind::CowStageMutRef | VarBindingKind::CowStageOwned) => {
+                        format!("{tname}.as_mut().push({e});")
+                    }
+                    _ => format!("{tname}.push({e});"),
+                };
                 if expr_mentions_var(elem, target) {
                     let te = self.fresh_name("elem");
-                    format!(
-                        "{pad}{{\n{pad}    let {te} = {elem_code};\n{pad}    {tname}.push({te});\n{pad}}}\n"
-                    )
+                    let call = push_call(&te);
+                    format!("{pad}{{\n{pad}    let {te} = {elem_code};\n{pad}    {call}\n{pad}}}\n")
                 } else {
-                    format!("{pad}{tname}.push({elem_code});\n")
+                    let call = push_call(&elem_code);
+                    format!("{pad}{call}\n")
                 }
             }
             VirStmt::ForList {
@@ -737,8 +878,13 @@ impl<'a> RustEmitter<'a> {
                     Some(VirType::Map(k, v)) => (Some(*k), Some(*v)),
                     _ => (None, None),
                 };
-                // Snapshot by cloning into owned BTreeMap before iterating (canonical key order).
-                let iter_code = self.emit_expr_owned(map, indent);
+                // Snapshot into an owned collection in canonical ascending key order before
+                // iterating so loop bodies may freely mutate the same map without borrow conflicts.
+                let iter_code = if let Some(dm_ref) = self.delta_map_ref_expr(map) {
+                    format!("vouch_rt::delta_map_entries({dm_ref})")
+                } else {
+                    self.emit_expr_owned(map, indent)
+                };
                 self.push_scope();
                 let mut extra_guards = Vec::new();
                 let kpat = self.emit_pattern(key_pat, key_ty.as_ref(), &mut extra_guards);
@@ -805,25 +951,44 @@ impl<'a> RustEmitter<'a> {
                     format!("{n}i128")
                 }
             }
-            VirExpr::Var(name) => {
-                let rname = rust_ident(name);
-                match self.lookup_var(name) {
-                    Some(info) => {
-                        let is_copy = info.ty.as_ref().is_some_and(VirType::is_copy_scalar);
-                        match (info.kind, is_copy) {
-                            (VarBindingKind::Owned, true) => rname,
-                            (VarBindingKind::Owned, false) => format!("{rname}.clone()"),
-                            (VarBindingKind::SharedRef | VarBindingKind::MutRef, true) => {
-                                format!("(*{rname})")
-                            }
-                            (VarBindingKind::SharedRef | VarBindingKind::MutRef, false) => {
-                                format!("(*{rname}).clone()")
-                            }
+            VirExpr::Var(name) => match self.lookup_var(name) {
+                Some(info) => {
+                    let rname = &info.rust_name;
+                    let is_copy = info.ty.as_ref().is_some_and(VirType::is_copy_scalar);
+                    match (info.kind, is_copy) {
+                        (VarBindingKind::Owned, true) => rname.clone(),
+                        (VarBindingKind::Owned, false) => format!("{rname}.clone()"),
+                        (VarBindingKind::SharedRef | VarBindingKind::MutRef, true) => {
+                            format!("(*{rname})")
+                        }
+                        (VarBindingKind::SharedRef | VarBindingKind::MutRef, false) => {
+                            format!("(*{rname}).clone()")
+                        }
+                        (VarBindingKind::DeltaMapOwned | VarBindingKind::DeltaMapMutRef, _) => {
+                            format!("{rname}.to_btree_map()")
+                        }
+                        (VarBindingKind::CowStageOwned | VarBindingKind::CowStageMutRef, true) => {
+                            format!("(*{rname}.as_ref())")
+                        }
+                        (VarBindingKind::CowStageOwned | VarBindingKind::CowStageMutRef, false) => {
+                            format!("{rname}.to_owned_value()")
                         }
                     }
-                    None => format!("{rname}.clone()"),
                 }
-            }
+                None => format!("{}.clone()", rust_ident(name)),
+            },
+            VirExpr::OldBase(name) => match self.lookup_var(name) {
+                Some(info) if info.kind.is_staged() => {
+                    let rname = &info.rust_name;
+                    let is_copy = info.ty.as_ref().is_some_and(VirType::is_copy_scalar);
+                    if is_copy {
+                        format!("(*{rname}.base())")
+                    } else {
+                        format!("{rname}.base().clone()")
+                    }
+                }
+                _ => self.emit_expr_owned(&VirExpr::Var(name.clone()), indent),
+            },
             VirExpr::Unary {
                 op,
                 operand_ty,
@@ -987,14 +1152,27 @@ impl<'a> RustEmitter<'a> {
     /// Emit `expr` producing a shared reference `&T` without unnecessary cloning.
     fn emit_expr_ref(&mut self, expr: &VirExpr, indent: usize) -> String {
         match expr {
-            VirExpr::Var(name) => {
-                let rname = rust_ident(name);
-                match self.lookup_var(name).map(|v| v.kind) {
-                    Some(VarBindingKind::SharedRef) => rname,
-                    Some(VarBindingKind::MutRef) => format!("&*{rname}"),
-                    Some(VarBindingKind::Owned) | None => format!("&{rname}"),
+            VirExpr::Var(name) => match self.lookup_var(name) {
+                Some(info) => {
+                    let rname = &info.rust_name;
+                    match info.kind {
+                        VarBindingKind::SharedRef => rname.clone(),
+                        VarBindingKind::MutRef => format!("&*{rname}"),
+                        VarBindingKind::Owned => format!("&{rname}"),
+                        VarBindingKind::DeltaMapOwned | VarBindingKind::DeltaMapMutRef => {
+                            format!("&({rname}.to_btree_map())")
+                        }
+                        VarBindingKind::CowStageOwned | VarBindingKind::CowStageMutRef => {
+                            format!("{rname}.as_ref()")
+                        }
+                    }
                 }
-            }
+                None => format!("&{}", rust_ident(name)),
+            },
+            VirExpr::OldBase(name) => match self.lookup_var(name) {
+                Some(info) if info.kind.is_staged() => format!("{}.base()", info.rust_name),
+                _ => self.emit_expr_ref(&VirExpr::Var(name.clone()), indent),
+            },
             VirExpr::FieldAccess { base, field } => {
                 let place = self.emit_place_expr(base, indent);
                 format!("&{place}.{}", rust_ident(field))
@@ -1024,15 +1202,30 @@ impl<'a> RustEmitter<'a> {
     /// Emit a `List<T>` expression as a slice reference `&[T]` for `vouch_rt::list_*`.
     fn emit_slice_ref(&mut self, expr: &VirExpr, indent: usize) -> String {
         match expr {
-            VirExpr::Var(name) => {
-                let rname = rust_ident(name);
-                match self.lookup_var(name).map(|v| v.kind) {
-                    Some(VarBindingKind::SharedRef) | Some(VarBindingKind::Owned) | None => {
-                        format!("{rname}.as_slice()")
+            VirExpr::Var(name) => match self.lookup_var(name) {
+                Some(info) => {
+                    let rname = &info.rust_name;
+                    match info.kind {
+                        VarBindingKind::SharedRef | VarBindingKind::Owned => {
+                            format!("{rname}.as_slice()")
+                        }
+                        VarBindingKind::MutRef => format!("(&*{rname}).as_slice()"),
+                        VarBindingKind::CowStageOwned | VarBindingKind::CowStageMutRef => {
+                            format!("{rname}.as_ref().as_slice()")
+                        }
+                        VarBindingKind::DeltaMapOwned | VarBindingKind::DeltaMapMutRef => {
+                            format!("({rname}.to_btree_map()).as_slice()")
+                        }
                     }
-                    Some(VarBindingKind::MutRef) => format!("(&*{rname}).as_slice()"),
                 }
-            }
+                None => format!("{}.as_slice()", rust_ident(name)),
+            },
+            VirExpr::OldBase(name) => match self.lookup_var(name) {
+                Some(info) if info.kind.is_staged() => {
+                    format!("{}.base().as_slice()", info.rust_name)
+                }
+                _ => self.emit_slice_ref(&VirExpr::Var(name.clone()), indent),
+            },
             _ => {
                 let owned = self.emit_expr_owned(expr, indent);
                 format!("({owned}).as_slice()")
@@ -1043,7 +1236,24 @@ impl<'a> RustEmitter<'a> {
     /// Emit a place expression suitable for `.field` or `.index` access without cloning the base.
     fn emit_place_expr(&mut self, expr: &VirExpr, indent: usize) -> String {
         match expr {
-            VirExpr::Var(name) => rust_ident(name),
+            VirExpr::Var(name) => match self.lookup_var(name) {
+                Some(info) => match info.kind {
+                    VarBindingKind::Owned | VarBindingKind::SharedRef | VarBindingKind::MutRef => {
+                        info.rust_name.clone()
+                    }
+                    VarBindingKind::CowStageOwned | VarBindingKind::CowStageMutRef => {
+                        format!("{}.as_ref()", info.rust_name)
+                    }
+                    VarBindingKind::DeltaMapOwned | VarBindingKind::DeltaMapMutRef => {
+                        format!("({}.to_btree_map())", info.rust_name)
+                    }
+                },
+                None => rust_ident(name),
+            },
+            VirExpr::OldBase(name) => match self.lookup_var(name) {
+                Some(info) if info.kind.is_staged() => format!("{}.base()", info.rust_name),
+                _ => self.emit_place_expr(&VirExpr::Var(name.clone()), indent),
+            },
             VirExpr::FieldAccess { base, field } => {
                 let inner = self.emit_place_expr(base, indent);
                 format!("{inner}.{}", rust_ident(field))
@@ -1081,6 +1291,15 @@ impl<'a> RustEmitter<'a> {
             | VirBinOp::Le
             | VirBinOp::Gt
             | VirBinOp::Ge => {
+                if matches!(op, VirBinOp::Eq | VirBinOp::Ne)
+                    && let Some(stage_rname) = self.staged_equals_base_var(lhs, rhs)
+                {
+                    return if op == VirBinOp::Eq {
+                        format!("{stage_rname}.equals_base()")
+                    } else {
+                        format!("(!({stage_rname}.equals_base()))")
+                    };
+                }
                 let sym = match op {
                     VirBinOp::Eq => "==",
                     VirBinOp::Ne => "!=",
@@ -1175,7 +1394,7 @@ impl<'a> RustEmitter<'a> {
         let cname = rust_ident(callee);
         let has_inout = args
             .iter()
-            .any(|a| a.is_inout || a.pass_mode == VirPassMode::InOutMut);
+            .any(|a| a.is_inout || a.pass_mode.is_mut_inout());
 
         if !has_inout {
             let rendered: Vec<String> = args
@@ -1183,7 +1402,9 @@ impl<'a> RustEmitter<'a> {
                 .map(|arg| match arg.pass_mode {
                     VirPassMode::ByVal => self.emit_expr_owned(&arg.expr, indent),
                     VirPassMode::ByRef => self.emit_expr_ref(&arg.expr, indent),
-                    VirPassMode::InOutMut => unreachable!(),
+                    VirPassMode::InOutMut | VirPassMode::DeltaMapMut | VirPassMode::CowStageMut => {
+                        unreachable!()
+                    }
                 })
                 .collect();
             return format!("{cname}({})", rendered.join(", "));
@@ -1197,13 +1418,18 @@ impl<'a> RustEmitter<'a> {
         let mut call_args = Vec::with_capacity(args.len());
 
         for arg in args {
-            if arg.is_inout || arg.pass_mode == VirPassMode::InOutMut {
+            if arg.is_inout || arg.pass_mode.is_mut_inout() {
                 match &arg.expr {
                     VirExpr::Var(name) => {
-                        let rname = rust_ident(name);
-                        let is_mut_ref = self
-                            .lookup_var(name)
-                            .is_some_and(|v| v.kind == VarBindingKind::MutRef);
+                        let rname = self.var_rust_name(name);
+                        let is_mut_ref = self.lookup_var(name).is_some_and(|v| {
+                            matches!(
+                                v.kind,
+                                VarBindingKind::MutRef
+                                    | VarBindingKind::DeltaMapMutRef
+                                    | VarBindingKind::CowStageMutRef
+                            )
+                        });
                         if is_mut_ref {
                             call_args.push(format!("&mut *{rname}"));
                         } else {
@@ -1224,7 +1450,9 @@ impl<'a> RustEmitter<'a> {
                 match arg.pass_mode {
                     VirPassMode::ByVal => call_args.push(tmp),
                     VirPassMode::ByRef => call_args.push(format!("&{tmp}")),
-                    VirPassMode::InOutMut => unreachable!(),
+                    VirPassMode::InOutMut | VirPassMode::DeltaMapMut | VirPassMode::CowStageMut => {
+                        unreachable!()
+                    }
                 }
             }
         }
@@ -1502,41 +1730,73 @@ impl<'a> RustEmitter<'a> {
                 )
             }
             VirContainerOp::MapLen(map) => {
-                let m = self.emit_expr_ref(map, indent);
-                format!("vouch_rt::map_len({m})")
+                if let Some(dm) = self.delta_map_ref_expr(map) {
+                    format!("vouch_rt::delta_map_len({dm})")
+                } else {
+                    let m = self.emit_expr_ref(map, indent);
+                    format!("vouch_rt::map_len({m})")
+                }
             }
             VirContainerOp::MapIsEmpty(map) => {
-                let m = self.emit_expr_ref(map, indent);
-                format!("vouch_rt::map_is_empty({m})")
+                if let Some(dm) = self.delta_map_ref_expr(map) {
+                    format!("vouch_rt::delta_map_is_empty({dm})")
+                } else {
+                    let m = self.emit_expr_ref(map, indent);
+                    format!("vouch_rt::map_is_empty({m})")
+                }
             }
             VirContainerOp::MapContains { map, key } => {
-                let m = self.emit_expr_ref(map, indent);
                 let k = self.emit_expr_ref(key, indent);
-                format!("vouch_rt::map_contains({m}, {k})")
+                if let Some(dm) = self.delta_map_ref_expr(map) {
+                    format!("vouch_rt::delta_map_contains({dm}, {k})")
+                } else {
+                    let m = self.emit_expr_ref(map, indent);
+                    format!("vouch_rt::map_contains({m}, {k})")
+                }
             }
             VirContainerOp::MapGet { map, key } => {
-                let m = self.emit_expr_ref(map, indent);
                 let k = self.emit_expr_ref(key, indent);
-                format!("vouch_rt::map_get({m}, {k})")
+                if let Some(dm) = self.delta_map_ref_expr(map) {
+                    format!("vouch_rt::delta_map_get({dm}, {k})")
+                } else {
+                    let m = self.emit_expr_ref(map, indent);
+                    format!("vouch_rt::map_get({m}, {k})")
+                }
             }
             VirContainerOp::MapInsert { map, key, val } => {
-                let m = self.emit_expr_ref(map, indent);
                 let k = self.emit_expr_owned(key, indent);
                 let v = self.emit_expr_owned(val, indent);
-                format!("vouch_rt::map_insert({m}, {k}, {v})")
+                if let Some(dm) = self.delta_map_ref_expr(map) {
+                    format!("vouch_rt::delta_map_insert({dm}, {k}, {v})")
+                } else {
+                    let m = self.emit_expr_ref(map, indent);
+                    format!("vouch_rt::map_insert({m}, {k}, {v})")
+                }
             }
             VirContainerOp::MapRemove { map, key } => {
-                let m = self.emit_expr_ref(map, indent);
                 let k = self.emit_expr_ref(key, indent);
-                format!("vouch_rt::map_remove({m}, {k})")
+                if let Some(dm) = self.delta_map_ref_expr(map) {
+                    format!("vouch_rt::delta_map_remove({dm}, {k})")
+                } else {
+                    let m = self.emit_expr_ref(map, indent);
+                    format!("vouch_rt::map_remove({m}, {k})")
+                }
             }
             VirContainerOp::MapKeys(map) => {
-                let m = self.emit_expr_ref(map, indent);
-                format!("vouch_rt::map_keys({m})")
+                if let Some(dm) = self.delta_map_ref_expr(map) {
+                    format!("vouch_rt::delta_map_keys({dm})")
+                } else {
+                    let m = self.emit_expr_ref(map, indent);
+                    format!("vouch_rt::map_keys({m})")
+                }
             }
             VirContainerOp::MapValues(map) => {
-                let m = self.emit_expr_ref(map, indent);
-                format!("vouch_rt::map_values({m})")
+                if let Some(dm) = self.delta_map_ref_expr(map) {
+                    format!("vouch_rt::delta_map_values({dm})")
+                } else {
+                    let m = self.emit_expr_ref(map, indent);
+                    format!("vouch_rt::map_values({m})")
+                }
             }
             VirContainerOp::MapMapValues {
                 map,
@@ -1546,7 +1806,12 @@ impl<'a> RustEmitter<'a> {
                 val_ty,
                 body,
             } => {
-                let m = self.emit_expr_ref(map, indent);
+                let dm_opt = self.delta_map_ref_expr(map);
+                let m = if dm_opt.is_none() {
+                    Some(self.emit_expr_ref(map, indent))
+                } else {
+                    None
+                };
                 let kname = rust_ident(key_name);
                 let kty = format_type(key_ty);
                 let vname = rust_ident(val_name);
@@ -1556,11 +1821,588 @@ impl<'a> RustEmitter<'a> {
                 self.bind_var(val_name, VarBindingKind::SharedRef, Some(val_ty.clone()));
                 let body_code = self.emit_expr_owned(body, indent);
                 self.pop_scope();
-                format!(
-                    "vouch_rt::map_map_values({m}, |{kname}: &{kty}, {vname}: &{vty}| {body_code})"
-                )
+                if let Some(dm) = dm_opt {
+                    format!(
+                        "vouch_rt::delta_map_map_values({dm}, |{kname}: &{kty}, {vname}: &{vty}| {body_code})"
+                    )
+                } else {
+                    let m = m.unwrap();
+                    format!(
+                        "vouch_rt::map_map_values({m}, |{kname}: &{kty}, {vname}: &{vty}| {body_code})"
+                    )
+                }
             }
         }
+    }
+
+    fn emit_witness_wrapper(&mut self, w: &VirWitnessWrapper) {
+        self.fresh_counter = 0;
+
+        let vis = if w.is_pub { "pub " } else { "" };
+        let fn_name = rust_ident(&w.name);
+        let checked_name = rust_ident(&format!("{}_checked", w.name));
+        let with_obs_name = rust_ident(&format!("{}_with_observer", w.name));
+        let obs_param = if w.params.iter().any(|p| p.name == "observer") {
+            "__vouch_observer"
+        } else {
+            "observer"
+        };
+        let ret_ty_str = format_type(&w.ret_ty);
+
+        let params_sig = format_wrapper_params(&w.params);
+        let params_sig_with_obs = if params_sig.is_empty() {
+            format!("{obs_param}: &mut __VouchObs")
+        } else {
+            format!("{params_sig}, {obs_param}: &mut __VouchObs")
+        };
+
+        let forward_args: Vec<String> = w.params.iter().map(|p| rust_ident(&p.name)).collect();
+        let forward_args_str = forward_args.join(", ");
+        let forward_with_obs = if forward_args_str.is_empty() {
+            obs_param.to_string()
+        } else {
+            format!("{forward_args_str}, {obs_param}")
+        };
+        let forward_with_noop = if forward_args_str.is_empty() {
+            "&mut vouch_rt::NoopObserver".to_string()
+        } else {
+            format!("{forward_args_str}, &mut vouch_rt::NoopObserver")
+        };
+
+        let cand_lit = format!("{:?}", w.name);
+        let fb_lit = format!("{:?}", w.fallback_fn_name);
+        let has_staged = !w.staged_params.is_empty();
+
+        // 1. `<name>_checked<__VouchObs: vouch_rt::WitnessObserver>(...) -> Result<R, WitnessRuntimeError>`
+        let _ = writeln!(
+            self.out,
+            "{vis}fn {checked_name}<__VouchObs: vouch_rt::WitnessObserver>({params_sig_with_obs}) -> Result<{ret_ty_str}, vouch_rt::WitnessRuntimeError> {{"
+        );
+
+        let cand_block =
+            self.emit_wrapper_attempt_block(w, &w.raw_fn_name, w.candidate_via.as_ref(), true, 2);
+        let _ = writeln!(
+            self.out,
+            "    let __vouch_cand_res: Result<_, (vouch_rt::WitnessFailureReason, usize)> = {{\n{cand_block}    }};"
+        );
+
+        if has_staged {
+            let patch_pats: Vec<String> = (0..w.staged_params.len())
+                .map(|i| format!("__vouch_patch_{i}"))
+                .collect();
+            let commit_pats: Vec<String> = (0..w.staged_params.len())
+                .map(|i| format!("__vouch_commit_{i}"))
+                .collect();
+            let _ = writeln!(self.out, "    match __vouch_cand_res {{");
+            let _ = writeln!(
+                self.out,
+                "        Ok((__vouch_ret, {}, {}, __vouch_touched)) => {{",
+                format_tuple_str(&patch_pats),
+                format_tuple_str(&commit_pats),
+            );
+            for (i, sp) in w.staged_params.iter().enumerate() {
+                let pname = rust_ident(&sp.param_name);
+                let _ = writeln!(self.out, "            if __vouch_commit_{i} {{");
+                let _ = writeln!(
+                    self.out,
+                    "                __vouch_patch_{i}.apply_to({pname});"
+                );
+                let _ = writeln!(self.out, "            }}");
+            }
+            let _ = writeln!(
+                self.out,
+                "            {obs_param}.on_event(vouch_rt::WitnessEvent::CandidateAccepted {{"
+            );
+            let _ = writeln!(self.out, "                candidate: {cand_lit},");
+            let _ = writeln!(self.out, "                touched_keys: __vouch_touched,");
+            let _ = writeln!(self.out, "            }});");
+            let _ = writeln!(self.out, "            return Ok(__vouch_ret);");
+            let _ = writeln!(self.out, "        }}");
+            let _ = writeln!(
+                self.out,
+                "        Err((__vouch_reason, __vouch_touched)) => {{"
+            );
+            let _ = writeln!(
+                self.out,
+                "            {obs_param}.on_event(vouch_rt::WitnessEvent::CandidateFailed {{"
+            );
+            let _ = writeln!(self.out, "                candidate: {cand_lit},");
+            let _ = writeln!(self.out, "                reason: __vouch_reason,");
+            let _ = writeln!(self.out, "                touched_keys: __vouch_touched,");
+            let _ = writeln!(self.out, "            }});");
+            let _ = writeln!(self.out, "        }}");
+            let _ = writeln!(self.out, "    }}");
+        } else {
+            let _ = writeln!(self.out, "    match __vouch_cand_res {{");
+            let _ = writeln!(self.out, "        Ok(__vouch_ret) => {{");
+            let _ = writeln!(
+                self.out,
+                "            {obs_param}.on_event(vouch_rt::WitnessEvent::CandidateAccepted {{"
+            );
+            let _ = writeln!(self.out, "                candidate: {cand_lit},");
+            let _ = writeln!(self.out, "                touched_keys: 0usize,");
+            let _ = writeln!(self.out, "            }});");
+            let _ = writeln!(self.out, "            return Ok(__vouch_ret);");
+            let _ = writeln!(self.out, "        }}");
+            let _ = writeln!(
+                self.out,
+                "        Err((__vouch_reason, __vouch_touched)) => {{"
+            );
+            let _ = writeln!(
+                self.out,
+                "            {obs_param}.on_event(vouch_rt::WitnessEvent::CandidateFailed {{"
+            );
+            let _ = writeln!(self.out, "                candidate: {cand_lit},");
+            let _ = writeln!(self.out, "                reason: __vouch_reason,");
+            let _ = writeln!(self.out, "                touched_keys: __vouch_touched,");
+            let _ = writeln!(self.out, "            }});");
+            let _ = writeln!(self.out, "        }}");
+            let _ = writeln!(self.out, "    }}");
+        }
+
+        // Fallback attempt in a completely fresh isolated scope on untouched caller state.
+        let fb_callee = w
+            .fallback_staged_fn_name
+            .as_deref()
+            .unwrap_or(&w.fallback_fn_name);
+        let fb_block =
+            self.emit_wrapper_attempt_block(w, fb_callee, w.fallback_via.as_ref(), false, 2);
+        let _ = writeln!(
+            self.out,
+            "    let __vouch_fb_res: Result<_, vouch_rt::WitnessFailureReason> = {{\n{fb_block}    }};"
+        );
+
+        if has_staged {
+            let patch_pats: Vec<String> = (0..w.staged_params.len())
+                .map(|i| format!("__vouch_patch_{i}"))
+                .collect();
+            let commit_pats: Vec<String> = (0..w.staged_params.len())
+                .map(|i| format!("__vouch_commit_{i}"))
+                .collect();
+            let _ = writeln!(self.out, "    match __vouch_fb_res {{");
+            let _ = writeln!(
+                self.out,
+                "        Ok((__vouch_ret, {}, {}, __vouch_touched)) => {{",
+                format_tuple_str(&patch_pats),
+                format_tuple_str(&commit_pats),
+            );
+            for (i, sp) in w.staged_params.iter().enumerate() {
+                let pname = rust_ident(&sp.param_name);
+                let _ = writeln!(self.out, "            if __vouch_commit_{i} {{");
+                let _ = writeln!(
+                    self.out,
+                    "                __vouch_patch_{i}.apply_to({pname});"
+                );
+                let _ = writeln!(self.out, "            }}");
+            }
+            let _ = writeln!(
+                self.out,
+                "            {obs_param}.on_event(vouch_rt::WitnessEvent::FallbackSucceeded {{"
+            );
+            let _ = writeln!(self.out, "                candidate: {cand_lit},");
+            let _ = writeln!(self.out, "                fallback: {fb_lit},");
+            let _ = writeln!(self.out, "                touched_keys: __vouch_touched,");
+            let _ = writeln!(self.out, "            }});");
+            let _ = writeln!(self.out, "            Ok(__vouch_ret)");
+            let _ = writeln!(self.out, "        }}");
+            let _ = writeln!(self.out, "        Err(__vouch_fb_reason) => {{");
+            let _ = writeln!(
+                self.out,
+                "            {obs_param}.on_event(vouch_rt::WitnessEvent::FallbackFailed {{"
+            );
+            let _ = writeln!(self.out, "                candidate: {cand_lit},");
+            let _ = writeln!(self.out, "                fallback: {fb_lit},");
+            let _ = writeln!(self.out, "                reason: __vouch_fb_reason,");
+            let _ = writeln!(self.out, "            }});");
+            let _ = writeln!(
+                self.out,
+                "            Err(vouch_rt::WitnessRuntimeError::new({cand_lit}, {fb_lit}, __vouch_fb_reason))"
+            );
+            let _ = writeln!(self.out, "        }}");
+            let _ = writeln!(self.out, "    }}");
+        } else {
+            let _ = writeln!(self.out, "    match __vouch_fb_res {{");
+            let _ = writeln!(self.out, "        Ok(__vouch_ret) => {{");
+            let _ = writeln!(
+                self.out,
+                "            {obs_param}.on_event(vouch_rt::WitnessEvent::FallbackSucceeded {{"
+            );
+            let _ = writeln!(self.out, "                candidate: {cand_lit},");
+            let _ = writeln!(self.out, "                fallback: {fb_lit},");
+            let _ = writeln!(self.out, "                touched_keys: 0usize,");
+            let _ = writeln!(self.out, "            }});");
+            let _ = writeln!(self.out, "            Ok(__vouch_ret)");
+            let _ = writeln!(self.out, "        }}");
+            let _ = writeln!(self.out, "        Err(__vouch_fb_reason) => {{");
+            let _ = writeln!(
+                self.out,
+                "            {obs_param}.on_event(vouch_rt::WitnessEvent::FallbackFailed {{"
+            );
+            let _ = writeln!(self.out, "                candidate: {cand_lit},");
+            let _ = writeln!(self.out, "                fallback: {fb_lit},");
+            let _ = writeln!(self.out, "                reason: __vouch_fb_reason,");
+            let _ = writeln!(self.out, "            }});");
+            let _ = writeln!(
+                self.out,
+                "            Err(vouch_rt::WitnessRuntimeError::new({cand_lit}, {fb_lit}, __vouch_fb_reason))"
+            );
+            let _ = writeln!(self.out, "        }}");
+            let _ = writeln!(self.out, "    }}");
+        }
+        self.out.push_str("}\n\n");
+
+        // 2. `<name>_with_observer<__VouchObs: vouch_rt::WitnessObserver>(...) -> R`
+        if w.ret_ty == VirType::Unit {
+            let _ = writeln!(
+                self.out,
+                "{vis}fn {with_obs_name}<__VouchObs: vouch_rt::WitnessObserver>({params_sig_with_obs}) {{"
+            );
+        } else {
+            let _ = writeln!(
+                self.out,
+                "{vis}fn {with_obs_name}<__VouchObs: vouch_rt::WitnessObserver>({params_sig_with_obs}) -> {ret_ty_str} {{"
+            );
+        }
+        let _ = writeln!(self.out, "    match {checked_name}({forward_with_obs}) {{");
+        let _ = writeln!(self.out, "        Ok(__vouch_ok) => __vouch_ok,");
+        let _ = writeln!(
+            self.out,
+            "        Err(__vouch_err) => panic!(\"{{__vouch_err}}\"),"
+        );
+        let _ = writeln!(self.out, "    }}");
+        self.out.push_str("}\n\n");
+
+        // 3. `<name>(...) -> R` delegating to `<name>_with_observer(..., &mut vouch_rt::NoopObserver)`
+        if w.ret_ty == VirType::Unit {
+            let _ = writeln!(self.out, "{vis}fn {fn_name}({params_sig}) {{");
+        } else {
+            let _ = writeln!(
+                self.out,
+                "{vis}fn {fn_name}({params_sig}) -> {ret_ty_str} {{"
+            );
+        }
+        let _ = writeln!(self.out, "    {with_obs_name}({forward_with_noop})");
+        self.out.push_str("}\n");
+    }
+
+    fn emit_wrapper_attempt_block(
+        &mut self,
+        w: &VirWitnessWrapper,
+        callee_name: &str,
+        via_opt: Option<&VirViaSpec>,
+        is_candidate: bool,
+        indent: usize,
+    ) -> String {
+        let pad = indent_str(indent);
+        let mut buf = String::new();
+        let has_staged = !w.staged_params.is_empty();
+        let staged_by_name: BTreeMap<&str, VirIsolationMode> = w
+            .staged_params
+            .iter()
+            .map(|sp| (sp.param_name.as_str(), sp.isolation))
+            .collect();
+
+        // 1. Open fresh read-only-borrowed isolation stages for every `inout` param.
+        for sp in &w.staged_params {
+            let sname = stage_var_name(&sp.param_name);
+            let pname = rust_ident(&sp.param_name);
+            match sp.isolation {
+                VirIsolationMode::DeltaMap => {
+                    let _ = writeln!(
+                        buf,
+                        "{pad}let mut {sname} = vouch_rt::DeltaMap::new(&*{pname});"
+                    );
+                }
+                VirIsolationMode::CowStage => {
+                    let _ = writeln!(
+                        buf,
+                        "{pad}let mut {sname} = vouch_rt::CowStage::new(&*{pname});"
+                    );
+                }
+            }
+        }
+
+        // 2. Call candidate `__raw` or fallback (`__staged` / bare).
+        let call_args: Vec<String> = w
+            .params
+            .iter()
+            .map(|p| {
+                if staged_by_name.contains_key(p.name.as_str()) {
+                    format!("&mut {}", stage_var_name(&p.name))
+                } else {
+                    rust_ident(&p.name)
+                }
+            })
+            .collect();
+        let _ = writeln!(
+            buf,
+            "{pad}let __vouch_ret = {}({});",
+            rust_ident(callee_name),
+            call_args.join(", ")
+        );
+
+        // 3. Record `touched_keys` before consuming stages.
+        if has_staged || is_candidate {
+            if has_staged {
+                let terms: Vec<String> = w
+                    .staged_params
+                    .iter()
+                    .map(|sp| {
+                        let sname = stage_var_name(&sp.param_name);
+                        match sp.isolation {
+                            VirIsolationMode::DeltaMap => format!("{sname}.touched_keys()"),
+                            VirIsolationMode::CowStage => {
+                                format!("usize::from({sname}.is_modified())")
+                            }
+                        }
+                    })
+                    .collect();
+                let _ = writeln!(
+                    buf,
+                    "{pad}let __vouch_touched: usize = {};",
+                    terms.join(" + ")
+                );
+            } else {
+                let _ = writeln!(buf, "{pad}let __vouch_touched: usize = 0usize;");
+            }
+        }
+
+        // Helper closures for Ok / Err expressions inside this attempt block.
+        let err_expr = |reason: &str| {
+            if is_candidate {
+                format!("Err((vouch_rt::WitnessFailureReason::{reason}, __vouch_touched))")
+            } else {
+                format!("Err(vouch_rt::WitnessFailureReason::{reason})")
+            }
+        };
+        let patches_tuple = if has_staged {
+            let patches: Vec<String> = w
+                .staged_params
+                .iter()
+                .map(|sp| format!("{}.into_patch()", stage_var_name(&sp.param_name)))
+                .collect();
+            format_tuple_str(&patches)
+        } else {
+            String::new()
+        };
+        let ok_expr = |commit_flags_expr: &str| {
+            if has_staged {
+                format!("Ok((__vouch_ret, {patches_tuple}, {commit_flags_expr}, __vouch_touched))")
+            } else {
+                "Ok(__vouch_ret)".to_string()
+            }
+        };
+
+        // 4. Compute witness argument list in contract parameter order.
+        let param_order: Vec<usize> = match via_opt {
+            Some(via) => via.contract_param_order.clone(),
+            None => (0..w.params.len()).collect(),
+        };
+        let mut witness_args = Vec::with_capacity(param_order.len() + 1);
+        for (c_idx, &p_idx) in param_order.iter().enumerate() {
+            let p = &w.params[p_idx];
+            let w_mode = w
+                .witness_param_modes
+                .get(c_idx)
+                .copied()
+                .unwrap_or_else(|| p.ty.default_read_pass_mode());
+            if staged_by_name.contains_key(p.name.as_str()) {
+                let sname = stage_var_name(&p.name);
+                if w_mode == VirPassMode::ByVal {
+                    if p.ty.is_copy_scalar() {
+                        witness_args.push(format!("(*{sname}.base())"));
+                    } else {
+                        witness_args.push(format!("{sname}.base().clone()"));
+                    }
+                } else {
+                    // Pass `&base` directly with zero cloning.
+                    witness_args.push(format!("{sname}.base()"));
+                }
+            } else {
+                let pname = rust_ident(&p.name);
+                match (p.mode, w_mode) {
+                    (VirPassMode::ByVal, VirPassMode::ByVal) => witness_args.push(pname),
+                    (VirPassMode::ByVal, VirPassMode::ByRef) => {
+                        witness_args.push(format!("&{pname}"))
+                    }
+                    (VirPassMode::ByRef, VirPassMode::ByRef) => witness_args.push(pname),
+                    (VirPassMode::ByRef, VirPassMode::ByVal) => {
+                        if p.ty.is_copy_scalar() {
+                            witness_args.push(format!("(*{pname})"));
+                        } else {
+                            witness_args.push(format!("(*{pname}).clone()"));
+                        }
+                    }
+                    _ => witness_args.push(pname),
+                }
+            }
+        }
+        let obs_mode = w
+            .witness_param_modes
+            .get(param_order.len())
+            .copied()
+            .unwrap_or(VirPassMode::ByRef);
+        if via_opt.is_some() {
+            if obs_mode == VirPassMode::ByVal {
+                witness_args.push("__vouch_obs".to_string());
+            } else {
+                witness_args.push("&__vouch_obs".to_string());
+            }
+        } else if obs_mode == VirPassMode::ByVal {
+            if w.ret_ty.is_copy_scalar() {
+                witness_args.push("__vouch_ret".to_string());
+            } else {
+                witness_args.push("__vouch_ret.clone()".to_string());
+            }
+        } else {
+            witness_args.push("&__vouch_ret".to_string());
+        }
+        let witness_call = format!(
+            "{}({})",
+            rust_ident(&w.witness_fn_name),
+            witness_args.join(", ")
+        );
+
+        // 5. Emit AdapterOk (if `via` present) + witness check.
+        if let Some(via) = via_opt {
+            self.push_scope();
+            for p in &w.params {
+                if let Some(&iso) = staged_by_name.get(p.name.as_str()) {
+                    let kind = match iso {
+                        VirIsolationMode::DeltaMap => VarBindingKind::DeltaMapOwned,
+                        VirIsolationMode::CowStage => VarBindingKind::CowStageOwned,
+                    };
+                    self.bind_var_aliased(
+                        &p.name,
+                        stage_var_name(&p.name),
+                        kind,
+                        Some(p.ty.clone()),
+                    );
+                } else {
+                    let kind = match p.mode {
+                        VirPassMode::ByVal => VarBindingKind::Owned,
+                        VirPassMode::ByRef => VarBindingKind::SharedRef,
+                        VirPassMode::InOutMut => VarBindingKind::MutRef,
+                        VirPassMode::DeltaMapMut => VarBindingKind::DeltaMapMutRef,
+                        VirPassMode::CowStageMut => VarBindingKind::CowStageMutRef,
+                    };
+                    self.bind_var(&p.name, kind, Some(p.ty.clone()));
+                }
+            }
+            if via.ret_binder != "_" {
+                self.bind_var_aliased(
+                    &via.ret_binder,
+                    "__vouch_ret".to_string(),
+                    VarBindingKind::Owned,
+                    Some(w.ret_ty.clone()),
+                );
+            }
+
+            let scrut = if w.ret_ty.is_copy_scalar() {
+                "__vouch_ret".to_string()
+            } else {
+                "__vouch_ret.clone()".to_string()
+            };
+            let arm_pad = indent_str(indent + 1);
+            let body_pad = indent_str(indent + 2);
+            let inner_pad = indent_str(indent + 3);
+
+            let _ = writeln!(buf, "{pad}let __vouch_via_opt = match {scrut} {{");
+            for arm in &via.arms {
+                self.push_scope();
+                let mut extra_guards = Vec::new();
+                let pat_code = self.emit_pattern(&arm.pattern, Some(&w.ret_ty), &mut extra_guards);
+                let pat_guard = if extra_guards.is_empty() {
+                    String::new()
+                } else {
+                    format!(" if {}", extra_guards.join(" && "))
+                };
+
+                let mut checks = Vec::new();
+                for fp in &arm.frame_preserved_params {
+                    if staged_by_name.contains_key(fp.as_str()) {
+                        checks.push(format!("{}.equals_base()", stage_var_name(fp)));
+                    }
+                }
+                if let Some(g) = &arm.guard {
+                    let gcode = self.emit_expr_owned(g, indent + 2);
+                    checks.push(format!("({gcode})"));
+                }
+
+                let obs_code = self.emit_expr_owned(&arm.obs_expr, indent + 3);
+                let some_val = if has_staged {
+                    let flags: Vec<String> = w
+                        .staged_params
+                        .iter()
+                        .map(|sp| {
+                            if arm
+                                .exposed_inout_params
+                                .iter()
+                                .any(|ep| ep == &sp.param_name)
+                            {
+                                "true".to_string()
+                            } else {
+                                "false".to_string()
+                            }
+                        })
+                        .collect();
+                    format!("Some(({obs_code}, {}))", format_tuple_str(&flags))
+                } else {
+                    format!("Some({obs_code})")
+                };
+
+                if checks.is_empty() {
+                    let _ = writeln!(buf, "{arm_pad}{pat_code}{pat_guard} => {some_val},");
+                } else {
+                    let cond = checks.join(" && ");
+                    let _ = writeln!(buf, "{arm_pad}{pat_code}{pat_guard} => {{");
+                    let _ = writeln!(buf, "{body_pad}if {cond} {{");
+                    let _ = writeln!(buf, "{inner_pad}{some_val}");
+                    let _ = writeln!(buf, "{body_pad}}} else {{");
+                    let _ = writeln!(buf, "{inner_pad}None");
+                    let _ = writeln!(buf, "{body_pad}}}");
+                    let _ = writeln!(buf, "{arm_pad}}},");
+                }
+                self.pop_scope();
+            }
+            let _ = writeln!(buf, "{arm_pad}#[allow(unreachable_patterns)]");
+            let _ = writeln!(buf, "{arm_pad}_ => None,");
+            let _ = writeln!(buf, "{pad}}};");
+            self.pop_scope();
+
+            let _ = writeln!(buf, "{pad}match __vouch_via_opt {{");
+            let _ = writeln!(buf, "{arm_pad}None => {},", err_expr("AdapterOkFailed"));
+            if has_staged {
+                let _ = writeln!(
+                    buf,
+                    "{arm_pad}Some((__vouch_obs, __vouch_commit_flags)) => {{"
+                );
+            } else {
+                let _ = writeln!(buf, "{arm_pad}Some(__vouch_obs) => {{");
+            }
+            let _ = writeln!(buf, "{body_pad}if {witness_call} {{");
+            let _ = writeln!(buf, "{inner_pad}{}", ok_expr("__vouch_commit_flags"));
+            let _ = writeln!(buf, "{body_pad}}} else {{");
+            let _ = writeln!(buf, "{inner_pad}{}", err_expr("WitnessRejected"));
+            let _ = writeln!(buf, "{body_pad}}}");
+            let _ = writeln!(buf, "{arm_pad}}}");
+            let _ = writeln!(buf, "{pad}}}");
+        } else {
+            let all_true = if has_staged {
+                let flags = vec!["true".to_string(); w.staged_params.len()];
+                format_tuple_str(&flags)
+            } else {
+                String::new()
+            };
+            let arm_pad = indent_str(indent + 1);
+            let _ = writeln!(buf, "{pad}if {witness_call} {{");
+            let _ = writeln!(buf, "{arm_pad}{}", ok_expr(&all_true));
+            let _ = writeln!(buf, "{pad}}} else {{");
+            let _ = writeln!(buf, "{arm_pad}{}", err_expr("WitnessRejected"));
+            let _ = writeln!(buf, "{pad}}}");
+        }
+
+        buf
     }
 
     /// Best-effort type inference from VIR annotations + module declarations.
@@ -1573,7 +2415,9 @@ impl<'a> RustEmitter<'a> {
             VirExpr::U64Lit(_) => Some(VirType::u64()),
             VirExpr::I64Lit(_) => Some(VirType::i64()),
             VirExpr::I128Lit(_) => Some(VirType::i128()),
-            VirExpr::Var(name) => self.lookup_var(name).and_then(|v| v.ty.clone()),
+            VirExpr::Var(name) | VirExpr::OldBase(name) => {
+                self.lookup_var(name).and_then(|v| v.ty.clone())
+            }
             VirExpr::Unary { op, operand_ty, .. } => match op {
                 VirUnaryOp::Not => Some(VirType::Bool),
                 VirUnaryOp::Neg => Some(operand_ty.clone()),
@@ -1624,9 +2468,11 @@ impl<'a> RustEmitter<'a> {
                     .map(|(_, fty)| fty.clone())
             }
             VirExpr::EnumVariant { enum_name, .. } => Some(VirType::Enum(enum_name.clone())),
-            VirExpr::Call { callee, .. } => {
-                self.module.find_function(callee).map(|f| f.ret_ty.clone())
-            }
+            VirExpr::Call { callee, .. } => self
+                .module
+                .find_function(callee)
+                .map(|f| f.ret_ty.clone())
+                .or_else(|| self.module.find_wrapper(callee).map(|w| w.ret_ty.clone())),
             VirExpr::If {
                 then_branch,
                 else_branch,
@@ -1677,6 +2523,48 @@ impl<'a> RustEmitter<'a> {
             },
         }
     }
+}
+
+fn stage_var_name(param_name: &str) -> String {
+    format!("__vouch_stage_{param_name}")
+}
+
+fn format_tuple_str(items: &[String]) -> String {
+    if items.is_empty() {
+        "()".to_string()
+    } else if items.len() == 1 {
+        format!("({},)", items[0])
+    } else {
+        format!("({})", items.join(", "))
+    }
+}
+
+fn format_wrapper_params(params: &[vouch_vir::VirParam]) -> String {
+    let mut parts = Vec::with_capacity(params.len());
+    for p in params {
+        let pname = rust_ident(&p.name);
+        let pty = format_type(&p.ty);
+        match p.mode {
+            VirPassMode::ByVal => parts.push(format!("{pname}: {pty}")),
+            VirPassMode::ByRef => parts.push(format!("{pname}: &{pty}")),
+            VirPassMode::InOutMut => parts.push(format!("{pname}: &mut {pty}")),
+            VirPassMode::DeltaMapMut => {
+                if let VirType::Map(k, v) = &p.ty {
+                    parts.push(format!(
+                        "{pname}: &mut vouch_rt::DeltaMap<'_, {}, {}>",
+                        format_type(k),
+                        format_type(v)
+                    ));
+                } else {
+                    parts.push(format!("{pname}: &mut {pty}"));
+                }
+            }
+            VirPassMode::CowStageMut => {
+                parts.push(format!("{pname}: &mut vouch_rt::CowStage<'_, {pty}>"));
+            }
+        }
+    }
+    parts.join(", ")
 }
 
 fn format_type(ty: &VirType) -> String {
@@ -1740,6 +2628,7 @@ fn collect_mutated_vars_expr(expr: &VirExpr, out: &mut BTreeSet<String>) {
         | VirExpr::I64Lit(_)
         | VirExpr::I128Lit(_)
         | VirExpr::Var(_)
+        | VirExpr::OldBase(_)
         | VirExpr::OptionNone { .. } => {}
         VirExpr::Unary { expr: inner, .. }
         | VirExpr::TupleProj { tuple: inner, .. }
@@ -1773,7 +2662,7 @@ fn collect_mutated_vars_expr(expr: &VirExpr, out: &mut BTreeSet<String>) {
         }
         VirExpr::Call { args, .. } => {
             for arg in args {
-                if (arg.is_inout || arg.pass_mode == VirPassMode::InOutMut)
+                if (arg.is_inout || arg.pass_mode.is_mut_inout())
                     && let VirExpr::Var(name) = &arg.expr
                 {
                     out.insert(name.clone());
@@ -1901,7 +2790,7 @@ fn expr_mentions_var(expr: &VirExpr, var: &str) -> bool {
         | VirExpr::I64Lit(_)
         | VirExpr::I128Lit(_)
         | VirExpr::OptionNone { .. } => false,
-        VirExpr::Var(name) => name == var,
+        VirExpr::Var(name) | VirExpr::OldBase(name) => name == var,
         VirExpr::Unary { expr: inner, .. }
         | VirExpr::TupleProj { tuple: inner, .. }
         | VirExpr::OptionSome(inner)
@@ -3223,5 +4112,1701 @@ fn main() {
         let run = compile_and_run_rust_harness(&rust_src, harness)
             .unwrap_or_else(|e| panic!("failed:\n{e}\n--- Source ---\n{rust_src}"));
         assert_eq!(run.exit_code, 0, "stderr:\n{}", run.stderr);
+    }
+
+    fn build_settle_batch_staged_fn(name: &str, with_rollback: bool) -> VirFn {
+        let mut f = build_settle_batch_fn(name, with_rollback);
+        f.is_pub = false;
+        f.params[0].mode = VirPassMode::DeltaMapMut;
+        f
+    }
+
+    fn settle_via_spec(ret_binder: &str) -> VirViaSpec {
+        VirViaSpec {
+            ret_binder: ret_binder.to_string(),
+            contract_param_order: vec![0, 1],
+            arms: vec![
+                vouch_vir::VirViaArmSpec {
+                    pattern: VirPattern::EnumVariant {
+                        enum_name: "Status".to_string(),
+                        variant_name: "Committed".to_string(),
+                        payload: None,
+                    },
+                    guard: None,
+                    frame_preserved_params: vec![],
+                    exposed_inout_params: vec!["ledger".to_string()],
+                    obs_expr: VirExpr::EnumVariant {
+                        enum_name: "Outcome".to_string(),
+                        variant_name: "Commit".to_string(),
+                        payload: Some(Box::new(var("ledger"))),
+                    },
+                },
+                vouch_vir::VirViaArmSpec {
+                    pattern: VirPattern::EnumVariant {
+                        enum_name: "Status".to_string(),
+                        variant_name: "Rejected".to_string(),
+                        payload: None,
+                    },
+                    guard: None,
+                    frame_preserved_params: vec!["ledger".to_string()],
+                    exposed_inout_params: vec![],
+                    obs_expr: VirExpr::EnumVariant {
+                        enum_name: "Outcome".to_string(),
+                        variant_name: "Reject".to_string(),
+                        payload: None,
+                    },
+                },
+            ],
+        }
+    }
+
+    fn build_settle_witness_fn() -> VirFn {
+        VirFn {
+            is_pub: true,
+            name: "settle_witness_via_model".to_string(),
+            params: vec![
+                VirParam {
+                    name: "before".to_string(),
+                    ty: ledger_ty(),
+                    mode: VirPassMode::ByRef,
+                },
+                VirParam {
+                    name: "txs".to_string(),
+                    ty: VirType::List(Box::new(transfer_ty())),
+                    mode: VirPassMode::ByRef,
+                },
+                VirParam {
+                    name: "out".to_string(),
+                    ty: outcome_ty(),
+                    mode: VirPassMode::ByRef,
+                },
+            ],
+            ret_ty: VirType::Bool,
+            body: VirExpr::Binary {
+                op: VirBinOp::Eq,
+                operand_ty: outcome_ty(),
+                lhs: Box::new(var("out")),
+                rhs: Box::new(VirExpr::Call {
+                    callee: "settle_model".to_string(),
+                    args: vec![
+                        VirCallArg::by_ref(var("before")),
+                        VirCallArg::by_ref(var("txs")),
+                    ],
+                }),
+            },
+        }
+    }
+
+    fn build_settle_guarded_module() -> VirModule {
+        let base = build_full_test_module();
+        let mut fns = base.functions;
+        fns.push(build_settle_witness_fn());
+        fns.push(build_settle_batch_staged_fn("settle_batch__staged", true));
+        fns.push(build_settle_batch_staged_fn(
+            "settle_batch_no_rollback__staged",
+            false,
+        ));
+        // `settle_batch_guarded__raw` delegates to `settle_batch_no_rollback__staged`
+        fns.push(VirFn {
+            is_pub: false,
+            name: "settle_batch_guarded__raw".to_string(),
+            params: vec![
+                VirParam {
+                    name: "ledger".to_string(),
+                    ty: ledger_ty(),
+                    mode: VirPassMode::DeltaMapMut,
+                },
+                VirParam {
+                    name: "txs".to_string(),
+                    ty: VirType::List(Box::new(transfer_ty())),
+                    mode: VirPassMode::ByRef,
+                },
+            ],
+            ret_ty: status_ty(),
+            body: VirExpr::Call {
+                callee: "settle_batch_no_rollback__staged".to_string(),
+                args: vec![
+                    VirCallArg::delta_map_mut(var("ledger")),
+                    VirCallArg::by_ref(var("txs")),
+                ],
+            },
+        });
+
+        let wrapper = VirWitnessWrapper {
+            is_pub: true,
+            name: "settle_batch_guarded".to_string(),
+            params: vec![
+                VirParam {
+                    name: "ledger".to_string(),
+                    ty: ledger_ty(),
+                    mode: VirPassMode::InOutMut,
+                },
+                VirParam {
+                    name: "txs".to_string(),
+                    ty: VirType::List(Box::new(transfer_ty())),
+                    mode: VirPassMode::ByRef,
+                },
+            ],
+            ret_ty: status_ty(),
+            raw_fn_name: "settle_batch_guarded__raw".to_string(),
+            fallback_fn_name: "settle_batch".to_string(),
+            fallback_staged_fn_name: Some("settle_batch__staged".to_string()),
+            witness_fn_name: "settle_witness_via_model".to_string(),
+            witness_param_modes: vec![VirPassMode::ByRef, VirPassMode::ByRef, VirPassMode::ByRef],
+            staged_params: vec![vouch_vir::VirStagedParam {
+                param_name: "ledger".to_string(),
+                ty: ledger_ty(),
+                isolation: VirIsolationMode::DeltaMap,
+            }],
+            candidate_via: Some(settle_via_spec("status")),
+            fallback_via: Some(settle_via_spec("status")),
+        };
+
+        VirModule::with_wrappers(base.structs, base.enums, fns, vec![wrapper])
+    }
+
+    #[test]
+    fn t53_settle_batch_guarded_and_bare_no_rollback_e2e() {
+        assert_eq!(vouch_rt::int(0), vouch_rt::Int::from(0));
+
+        let module = build_settle_guarded_module();
+        let rust_src = emit_rust(&module);
+
+        assert!(rust_src.starts_with("#![forbid(unsafe_code)]"));
+        assert!(!rust_src.contains("HashMap"));
+        assert!(rust_src.contains("vouch_rt::DeltaMap::new(&*ledger)"));
+        assert!(rust_src.contains("__vouch_stage_ledger.equals_base()"));
+        assert!(rust_src.contains("__vouch_stage_ledger.base()"));
+        // Verify Status::Rejected branch never materializes `to_btree_map()`
+        let rejected_pos = rust_src
+            .find("Status::Rejected =>")
+            .expect("Status::Rejected arm in wrapper");
+        let rejected_slice = &rust_src[rejected_pos..rejected_pos + 220];
+        assert!(rejected_slice.contains("equals_base()"));
+        assert!(rejected_slice.contains("Outcome::Reject"));
+        assert!(!rejected_slice.contains("to_btree_map"));
+
+        let harness = r#"
+#![forbid(unsafe_code)]
+
+use vouch_gen::*;
+use vouch_rt::*;
+
+fn mk_ledger(entries: &[(u64, i64)]) -> BTreeMap<u64, Int> {
+    let mut m = BTreeMap::new();
+    for &(k, v) in entries {
+        m.insert(k, int(v));
+    }
+    m
+}
+
+fn tx(from: u64, to: u64, amount: i64) -> Transfer {
+    Transfer { from, to, amount: int(amount) }
+}
+
+fn main() {
+    // DEC-001: Committed -> CandidateAccepted, ledger updated
+    let dec1_txs = vec![tx(2, 3, 1), tx(1, 2, 1)];
+    let mut l1 = mk_ledger(&[(1, 1), (2, 0), (3, 0)]);
+    let expected1 = mk_ledger(&[(1, 0), (2, 0), (3, 1)]);
+    let mut obs = RecordingObserver::new();
+    let st1 = settle_batch_guarded_with_observer(&mut l1, &dec1_txs, &mut obs);
+    assert_eq!(st1, Status::Committed);
+    assert_eq!(l1, expected1);
+    assert_eq!(
+        obs.events(),
+        &[WitnessEvent::CandidateAccepted {
+            candidate: "settle_batch_guarded",
+            touched_keys: 3,
+        }]
+    );
+
+    // DEC-002: Committed -> CandidateAccepted, ledger stays {1:0, 2:0}
+    let dec2_txs = vec![tx(1, 2, 1), tx(2, 1, 1)];
+    let mut l2 = mk_ledger(&[(1, 0), (2, 0)]);
+    obs.clear();
+    let st2 = settle_batch_guarded_with_observer(&mut l2, &dec2_txs, &mut obs);
+    assert_eq!(st2, Status::Committed);
+    assert_eq!(l2, mk_ledger(&[(1, 0), (2, 0)]));
+    assert_eq!(
+        obs.events(),
+        &[WitnessEvent::CandidateAccepted {
+            candidate: "settle_batch_guarded",
+            touched_keys: 2,
+        }]
+    );
+
+    // DEC-003: Candidate leaves dirty overlay on Rejected -> AdapterOkFailed + FallbackSucceeded,
+    // original caller ledger is NEVER mutated!
+    let dec3_txs = vec![tx(1, 2, 1), tx(1, 1, 1)];
+    let dec3_init = mk_ledger(&[(1, 1), (2, 0)]);
+    let mut l3 = dec3_init.clone();
+    obs.clear();
+    let res3 = settle_batch_guarded_checked(&mut l3, &dec3_txs, &mut obs);
+    assert_eq!(res3, Ok(Status::Rejected));
+    assert_eq!(l3, dec3_init);
+    assert_eq!(
+        obs.events(),
+        &[
+            WitnessEvent::CandidateFailed {
+                candidate: "settle_batch_guarded",
+                reason: WitnessFailureReason::AdapterOkFailed,
+                touched_keys: 2,
+            },
+            WitnessEvent::FallbackSucceeded {
+                candidate: "settle_batch_guarded",
+                fallback: "settle_batch",
+                touched_keys: 2,
+            },
+        ]
+    );
+
+    // Default NoopObserver wrapper also succeeds cleanly on DEC-003
+    let mut l3_noop = dec3_init.clone();
+    assert_eq!(settle_batch_guarded(&mut l3_noop, &dec3_txs), Status::Rejected);
+    assert_eq!(l3_noop, dec3_init);
+
+    // Unwrapped `settle_batch_no_rollback` STILL reproduces dirty ledger faithfully on DEC-003!
+    let mut l3_dirty = dec3_init.clone();
+    assert_eq!(settle_batch_no_rollback(&mut l3_dirty, &dec3_txs), Status::Rejected);
+    assert_eq!(l3_dirty, mk_ledger(&[(1, 0), (2, 1)]));
+
+    println!("T53_PASSED");
+}
+"#;
+
+        let run = compile_and_run_rust_harness(&rust_src, harness)
+            .unwrap_or_else(|e| panic!("T53 failed:\n{e}\n--- Source ---\n{rust_src}"));
+        assert_eq!(run.exit_code, 0, "stderr:\n{}", run.stderr);
+        assert!(run.stdout.contains("T53_PASSED"));
+    }
+
+    #[test]
+    fn t54_double_failure_leaves_caller_state_untouched_e2e() {
+        assert_eq!(vouch_rt::int(0), vouch_rt::Int::from(0));
+
+        let mut base = build_settle_guarded_module();
+
+        // Double-failure A: BOTH candidate AND fallback fail `AdapterOk` (both forget rollback!)
+        base.functions.push(VirFn {
+            is_pub: false,
+            name: "double_adapter_fail__raw".to_string(),
+            params: vec![
+                VirParam {
+                    name: "ledger".to_string(),
+                    ty: ledger_ty(),
+                    mode: VirPassMode::DeltaMapMut,
+                },
+                VirParam {
+                    name: "txs".to_string(),
+                    ty: VirType::List(Box::new(transfer_ty())),
+                    mode: VirPassMode::ByRef,
+                },
+            ],
+            ret_ty: status_ty(),
+            body: VirExpr::Call {
+                callee: "settle_batch_no_rollback__staged".to_string(),
+                args: vec![
+                    VirCallArg::delta_map_mut(var("ledger")),
+                    VirCallArg::by_ref(var("txs")),
+                ],
+            },
+        });
+        base.wrappers.push(VirWitnessWrapper {
+            is_pub: true,
+            name: "double_adapter_fail".to_string(),
+            params: vec![
+                VirParam {
+                    name: "ledger".to_string(),
+                    ty: ledger_ty(),
+                    mode: VirPassMode::InOutMut,
+                },
+                VirParam {
+                    name: "txs".to_string(),
+                    ty: VirType::List(Box::new(transfer_ty())),
+                    mode: VirPassMode::ByRef,
+                },
+            ],
+            ret_ty: status_ty(),
+            raw_fn_name: "double_adapter_fail__raw".to_string(),
+            fallback_fn_name: "settle_batch_no_rollback".to_string(),
+            fallback_staged_fn_name: Some("settle_batch_no_rollback__staged".to_string()),
+            witness_fn_name: "settle_witness_via_model".to_string(),
+            witness_param_modes: vec![VirPassMode::ByRef, VirPassMode::ByRef, VirPassMode::ByRef],
+            staged_params: vec![vouch_vir::VirStagedParam {
+                param_name: "ledger".to_string(),
+                ty: ledger_ty(),
+                isolation: VirIsolationMode::DeltaMap,
+            }],
+            candidate_via: Some(settle_via_spec("status")),
+            fallback_via: Some(settle_via_spec("status")),
+        });
+
+        // Double-failure B: BOTH candidate AND fallback pass `AdapterOk` (Committed)
+        // but corrupt account 1 to 999 -> rejected by `witness` (`WitnessRejected`)!
+        let bad_commit_body = VirExpr::Block {
+            stmts: vec![VirStmt::MapSet {
+                target: "ledger".to_string(),
+                key: VirExpr::U64Lit(1),
+                val: VirExpr::IntLit("999".to_string()),
+            }],
+            tail: Some(Box::new(status_lit("Committed"))),
+        };
+        base.functions.push(VirFn {
+            is_pub: false,
+            name: "bad_commit_fb__staged".to_string(),
+            params: vec![
+                VirParam {
+                    name: "ledger".to_string(),
+                    ty: ledger_ty(),
+                    mode: VirPassMode::DeltaMapMut,
+                },
+                VirParam {
+                    name: "txs".to_string(),
+                    ty: VirType::List(Box::new(transfer_ty())),
+                    mode: VirPassMode::ByRef,
+                },
+            ],
+            ret_ty: status_ty(),
+            body: bad_commit_body.clone(),
+        });
+        base.functions.push(VirFn {
+            is_pub: false,
+            name: "double_witness_fail__raw".to_string(),
+            params: vec![
+                VirParam {
+                    name: "ledger".to_string(),
+                    ty: ledger_ty(),
+                    mode: VirPassMode::DeltaMapMut,
+                },
+                VirParam {
+                    name: "txs".to_string(),
+                    ty: VirType::List(Box::new(transfer_ty())),
+                    mode: VirPassMode::ByRef,
+                },
+            ],
+            ret_ty: status_ty(),
+            body: bad_commit_body,
+        });
+        base.wrappers.push(VirWitnessWrapper {
+            is_pub: true,
+            name: "double_witness_fail".to_string(),
+            params: vec![
+                VirParam {
+                    name: "ledger".to_string(),
+                    ty: ledger_ty(),
+                    mode: VirPassMode::InOutMut,
+                },
+                VirParam {
+                    name: "txs".to_string(),
+                    ty: VirType::List(Box::new(transfer_ty())),
+                    mode: VirPassMode::ByRef,
+                },
+            ],
+            ret_ty: status_ty(),
+            raw_fn_name: "double_witness_fail__raw".to_string(),
+            fallback_fn_name: "bad_commit_fb".to_string(),
+            fallback_staged_fn_name: Some("bad_commit_fb__staged".to_string()),
+            witness_fn_name: "settle_witness_via_model".to_string(),
+            witness_param_modes: vec![VirPassMode::ByRef, VirPassMode::ByRef, VirPassMode::ByRef],
+            staged_params: vec![vouch_vir::VirStagedParam {
+                param_name: "ledger".to_string(),
+                ty: ledger_ty(),
+                isolation: VirIsolationMode::DeltaMap,
+            }],
+            candidate_via: Some(settle_via_spec("status")),
+            fallback_via: Some(settle_via_spec("status")),
+        });
+
+        let rust_src = emit_rust(&base);
+        let harness = r#"
+#![forbid(unsafe_code)]
+
+use vouch_gen::*;
+use vouch_rt::*;
+
+fn mk_ledger(entries: &[(u64, i64)]) -> BTreeMap<u64, Int> {
+    let mut m = BTreeMap::new();
+    for &(k, v) in entries {
+        m.insert(k, int(v));
+    }
+    m
+}
+
+fn tx(from: u64, to: u64, amount: i64) -> Transfer {
+    Transfer { from, to, amount: int(amount) }
+}
+
+fn main() {
+    let dec3_txs = vec![tx(1, 2, 1), tx(1, 1, 1)];
+    let init = mk_ledger(&[(1, 1), (2, 0)]);
+
+    // Case A: double AdapterOkFailed
+    let mut l_a = init.clone();
+    let mut obs = RecordingObserver::new();
+    let res_a = double_adapter_fail_checked(&mut l_a, &dec3_txs, &mut obs);
+    assert_eq!(
+        res_a,
+        Err(WitnessRuntimeError::new(
+            "double_adapter_fail",
+            "settle_batch_no_rollback",
+            WitnessFailureReason::AdapterOkFailed,
+        ))
+    );
+    assert_eq!(l_a, init, "caller ledger must remain byte-for-byte unchanged on double AdapterOkFailed");
+    assert_eq!(
+        obs.events(),
+        &[
+            WitnessEvent::CandidateFailed {
+                candidate: "double_adapter_fail",
+                reason: WitnessFailureReason::AdapterOkFailed,
+                touched_keys: 2,
+            },
+            WitnessEvent::FallbackFailed {
+                candidate: "double_adapter_fail",
+                fallback: "settle_batch_no_rollback",
+                reason: WitnessFailureReason::AdapterOkFailed,
+            },
+        ]
+    );
+
+    // Non-checked wrapper panics explicitly and still leaves ledger untouched
+    let mut l_panic = init.clone();
+    let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = double_adapter_fail(&mut l_panic, &dec3_txs);
+    }));
+    assert!(panic_res.is_err());
+    assert_eq!(l_panic, init);
+
+    // Case B: double WitnessRejected
+    let dec1_txs = vec![tx(1, 2, 1)];
+    let mut l_b = init.clone();
+    obs.clear();
+    let res_b = double_witness_fail_checked(&mut l_b, &dec1_txs, &mut obs);
+    assert_eq!(
+        res_b,
+        Err(WitnessRuntimeError::new(
+            "double_witness_fail",
+            "bad_commit_fb",
+            WitnessFailureReason::WitnessRejected,
+        ))
+    );
+    assert_eq!(l_b, init, "caller ledger must remain byte-for-byte unchanged on double WitnessRejected");
+    assert_eq!(
+        obs.events(),
+        &[
+            WitnessEvent::CandidateFailed {
+                candidate: "double_witness_fail",
+                reason: WitnessFailureReason::WitnessRejected,
+                touched_keys: 1,
+            },
+            WitnessEvent::FallbackFailed {
+                candidate: "double_witness_fail",
+                fallback: "bad_commit_fb",
+                reason: WitnessFailureReason::WitnessRejected,
+            },
+        ]
+    );
+
+    println!("T54_PASSED");
+}
+"#;
+
+        let run = compile_and_run_rust_harness(&rust_src, harness)
+            .unwrap_or_else(|e| panic!("T54 failed:\n{e}\n--- Source ---\n{rust_src}"));
+        assert_eq!(run.exit_code, 0, "stderr:\n{}", run.stderr);
+        assert!(run.stdout.contains("T54_PASSED"));
+    }
+
+    #[test]
+    fn t56_plan_buggy_overdraft_nondet_wrapper_e2e() {
+        assert_eq!(vouch_rt::int(0), vouch_rt::Int::from(0));
+
+        let tx_list_ty = VirType::List(Box::new(transfer_ty()));
+
+        let mk_tx = |from: u64, to: u64, amt: &str| VirExpr::StructLit {
+            struct_name: "Transfer".to_string(),
+            fields: vec![
+                ("from".to_string(), VirExpr::U64Lit(from)),
+                ("to".to_string(), VirExpr::U64Lit(to)),
+                ("amount".to_string(), VirExpr::IntLit(amt.to_string())),
+            ],
+        };
+
+        // `executes_to(before: Ledger, target: Ledger, steps: List<Transfer>) -> bool`
+        let executes_to_fn = VirFn {
+            is_pub: true,
+            name: "executes_to".to_string(),
+            params: vec![
+                VirParam {
+                    name: "before".to_string(),
+                    ty: ledger_ty(),
+                    mode: VirPassMode::ByRef,
+                },
+                VirParam {
+                    name: "target".to_string(),
+                    ty: ledger_ty(),
+                    mode: VirPassMode::ByRef,
+                },
+                VirParam {
+                    name: "steps".to_string(),
+                    ty: tx_list_ty.clone(),
+                    mode: VirPassMode::ByRef,
+                },
+            ],
+            ret_ty: VirType::Bool,
+            body: VirExpr::Block {
+                stmts: vec![
+                    VirStmt::Let {
+                        name: "cur".to_string(),
+                        mutable: true,
+                        ty: ledger_ty(),
+                        value: var("before"),
+                    },
+                    VirStmt::ForList {
+                        elem_pat: VirPattern::Bind("t".to_string()),
+                        list: var("steps"),
+                        body: vec![
+                            VirStmt::Expr(VirExpr::If {
+                                cond: Box::new(VirExpr::Binary {
+                                    op: VirBinOp::Or,
+                                    operand_ty: VirType::Bool,
+                                    lhs: Box::new(VirExpr::Binary {
+                                        op: VirBinOp::Le,
+                                        operand_ty: VirType::big_int(),
+                                        lhs: Box::new(field(var("t"), "amount")),
+                                        rhs: Box::new(VirExpr::IntLit("0".to_string())),
+                                    }),
+                                    rhs: Box::new(VirExpr::Binary {
+                                        op: VirBinOp::Eq,
+                                        operand_ty: VirType::u64(),
+                                        lhs: Box::new(field(var("t"), "from")),
+                                        rhs: Box::new(field(var("t"), "to")),
+                                    }),
+                                }),
+                                then_branch: Box::new(VirExpr::Return(Box::new(VirExpr::BoolLit(
+                                    false,
+                                )))),
+                                else_branch: None,
+                            }),
+                            VirStmt::Expr(VirExpr::Match {
+                                scrutinee: Box::new(VirExpr::TupleLit(vec![
+                                    VirExpr::ContainerOp(VirContainerOp::MapGet {
+                                        map: Box::new(var("cur")),
+                                        key: Box::new(field(var("t"), "from")),
+                                    }),
+                                    VirExpr::ContainerOp(VirContainerOp::MapGet {
+                                        map: Box::new(var("cur")),
+                                        key: Box::new(field(var("t"), "to")),
+                                    }),
+                                ])),
+                                arms: vec![
+                                    VirMatchArm {
+                                        pattern: VirPattern::Tuple(vec![
+                                            VirPattern::OptionSome(Box::new(VirPattern::Bind(
+                                                "avail".to_string(),
+                                            ))),
+                                            VirPattern::OptionSome(Box::new(VirPattern::Bind(
+                                                "recv".to_string(),
+                                            ))),
+                                        ]),
+                                        guard: Some(VirExpr::Binary {
+                                            op: VirBinOp::Ge,
+                                            operand_ty: VirType::big_int(),
+                                            lhs: Box::new(var("avail")),
+                                            rhs: Box::new(field(var("t"), "amount")),
+                                        }),
+                                        body: VirExpr::Block {
+                                            stmts: vec![
+                                                VirStmt::MapSet {
+                                                    target: "cur".to_string(),
+                                                    key: field(var("t"), "from"),
+                                                    val: VirExpr::Binary {
+                                                        op: VirBinOp::Sub,
+                                                        operand_ty: VirType::big_int(),
+                                                        lhs: Box::new(var("avail")),
+                                                        rhs: Box::new(field(var("t"), "amount")),
+                                                    },
+                                                },
+                                                VirStmt::MapSet {
+                                                    target: "cur".to_string(),
+                                                    key: field(var("t"), "to"),
+                                                    val: VirExpr::Binary {
+                                                        op: VirBinOp::Add,
+                                                        operand_ty: VirType::big_int(),
+                                                        lhs: Box::new(var("recv")),
+                                                        rhs: Box::new(field(var("t"), "amount")),
+                                                    },
+                                                },
+                                            ],
+                                            tail: None,
+                                        },
+                                    },
+                                    VirMatchArm {
+                                        pattern: VirPattern::Wildcard,
+                                        guard: None,
+                                        body: VirExpr::Return(Box::new(VirExpr::BoolLit(false))),
+                                    },
+                                ],
+                            }),
+                        ],
+                    },
+                ],
+                tail: Some(Box::new(VirExpr::Binary {
+                    op: VirBinOp::Eq,
+                    operand_ty: ledger_ty(),
+                    lhs: Box::new(var("cur")),
+                    rhs: Box::new(var("target")),
+                })),
+            },
+        };
+
+        // `plan_canonical(before: Ledger, target: Ledger) -> List<Transfer>`
+        let plan_canonical_fn = VirFn {
+            is_pub: true,
+            name: "plan_canonical".to_string(),
+            params: vec![
+                VirParam {
+                    name: "before".to_string(),
+                    ty: ledger_ty(),
+                    mode: VirPassMode::ByRef,
+                },
+                VirParam {
+                    name: "target".to_string(),
+                    ty: ledger_ty(),
+                    mode: VirPassMode::ByRef,
+                },
+            ],
+            ret_ty: tx_list_ty.clone(),
+            body: VirExpr::Block {
+                stmts: vec![
+                    VirStmt::Let {
+                        name: "cur".to_string(),
+                        mutable: true,
+                        ty: ledger_ty(),
+                        value: var("before"),
+                    },
+                    VirStmt::Let {
+                        name: "steps".to_string(),
+                        mutable: true,
+                        ty: tx_list_ty.clone(),
+                        value: VirExpr::ListLit {
+                            elem_ty: transfer_ty(),
+                            items: vec![],
+                        },
+                    },
+                    VirStmt::ForList {
+                        elem_pat: VirPattern::Bind("p".to_string()),
+                        list: VirExpr::ContainerOp(VirContainerOp::MapKeys(Box::new(var(
+                            "before",
+                        )))),
+                        body: vec![VirStmt::ForList {
+                            elem_pat: VirPattern::Bind("r".to_string()),
+                            list: VirExpr::ContainerOp(VirContainerOp::MapKeys(Box::new(var(
+                                "before",
+                            )))),
+                            body: vec![VirStmt::Expr(VirExpr::Match {
+                                scrutinee: Box::new(VirExpr::TupleLit(vec![
+                                    VirExpr::ContainerOp(VirContainerOp::MapGet {
+                                        map: Box::new(var("cur")),
+                                        key: Box::new(var("p")),
+                                    }),
+                                    VirExpr::ContainerOp(VirContainerOp::MapGet {
+                                        map: Box::new(var("target")),
+                                        key: Box::new(var("p")),
+                                    }),
+                                    VirExpr::ContainerOp(VirContainerOp::MapGet {
+                                        map: Box::new(var("cur")),
+                                        key: Box::new(var("r")),
+                                    }),
+                                    VirExpr::ContainerOp(VirContainerOp::MapGet {
+                                        map: Box::new(var("target")),
+                                        key: Box::new(var("r")),
+                                    }),
+                                ])),
+                                arms: vec![
+                                    VirMatchArm {
+                                        pattern: VirPattern::Tuple(vec![
+                                            VirPattern::OptionSome(Box::new(VirPattern::Bind(
+                                                "cp".to_string(),
+                                            ))),
+                                            VirPattern::OptionSome(Box::new(VirPattern::Bind(
+                                                "tp".to_string(),
+                                            ))),
+                                            VirPattern::OptionSome(Box::new(VirPattern::Bind(
+                                                "cr".to_string(),
+                                            ))),
+                                            VirPattern::OptionSome(Box::new(VirPattern::Bind(
+                                                "tr".to_string(),
+                                            ))),
+                                        ]),
+                                        guard: Some(VirExpr::Binary {
+                                            op: VirBinOp::And,
+                                            operand_ty: VirType::Bool,
+                                            lhs: Box::new(VirExpr::Binary {
+                                                op: VirBinOp::Gt,
+                                                operand_ty: VirType::big_int(),
+                                                lhs: Box::new(var("cp")),
+                                                rhs: Box::new(var("tp")),
+                                            }),
+                                            rhs: Box::new(VirExpr::Binary {
+                                                op: VirBinOp::Lt,
+                                                operand_ty: VirType::big_int(),
+                                                lhs: Box::new(var("cr")),
+                                                rhs: Box::new(var("tr")),
+                                            }),
+                                        }),
+                                        body: VirExpr::Block {
+                                            stmts: vec![
+                                                VirStmt::Let {
+                                                    name: "surplus".to_string(),
+                                                    mutable: false,
+                                                    ty: VirType::big_int(),
+                                                    value: VirExpr::Binary {
+                                                        op: VirBinOp::Sub,
+                                                        operand_ty: VirType::big_int(),
+                                                        lhs: Box::new(var("cp")),
+                                                        rhs: Box::new(var("tp")),
+                                                    },
+                                                },
+                                                VirStmt::Let {
+                                                    name: "deficit".to_string(),
+                                                    mutable: false,
+                                                    ty: VirType::big_int(),
+                                                    value: VirExpr::Binary {
+                                                        op: VirBinOp::Sub,
+                                                        operand_ty: VirType::big_int(),
+                                                        lhs: Box::new(var("tr")),
+                                                        rhs: Box::new(var("cr")),
+                                                    },
+                                                },
+                                                VirStmt::Let {
+                                                    name: "amt".to_string(),
+                                                    mutable: false,
+                                                    ty: VirType::big_int(),
+                                                    value: VirExpr::If {
+                                                        cond: Box::new(VirExpr::Binary {
+                                                            op: VirBinOp::Le,
+                                                            operand_ty: VirType::big_int(),
+                                                            lhs: Box::new(var("surplus")),
+                                                            rhs: Box::new(var("deficit")),
+                                                        }),
+                                                        then_branch: Box::new(var("surplus")),
+                                                        else_branch: Some(Box::new(var("deficit"))),
+                                                    },
+                                                },
+                                                VirStmt::MapSet {
+                                                    target: "cur".to_string(),
+                                                    key: var("p"),
+                                                    val: VirExpr::Binary {
+                                                        op: VirBinOp::Sub,
+                                                        operand_ty: VirType::big_int(),
+                                                        lhs: Box::new(var("cp")),
+                                                        rhs: Box::new(var("amt")),
+                                                    },
+                                                },
+                                                VirStmt::MapSet {
+                                                    target: "cur".to_string(),
+                                                    key: var("r"),
+                                                    val: VirExpr::Binary {
+                                                        op: VirBinOp::Add,
+                                                        operand_ty: VirType::big_int(),
+                                                        lhs: Box::new(var("cr")),
+                                                        rhs: Box::new(var("amt")),
+                                                    },
+                                                },
+                                                VirStmt::ListPush {
+                                                    target: "steps".to_string(),
+                                                    elem: VirExpr::StructLit {
+                                                        struct_name: "Transfer".to_string(),
+                                                        fields: vec![
+                                                            ("from".to_string(), var("p")),
+                                                            ("to".to_string(), var("r")),
+                                                            ("amount".to_string(), var("amt")),
+                                                        ],
+                                                    },
+                                                },
+                                            ],
+                                            tail: None,
+                                        },
+                                    },
+                                    VirMatchArm {
+                                        pattern: VirPattern::Wildcard,
+                                        guard: None,
+                                        body: VirExpr::Unit,
+                                    },
+                                ],
+                            })],
+                        }],
+                    },
+                ],
+                tail: Some(Box::new(var("steps"))),
+            },
+        };
+
+        // `plan_buggy_overdraft__raw`: returns `[]` if before == target, else returns an
+        // overdrafting plan `[1->3: 80, 1->4: 21, 2->4: 49, 2->1: 1]` (step 2 overdrafts account 1!).
+        let plan_buggy_raw = VirFn {
+            is_pub: false,
+            name: "plan_buggy_overdraft__raw".to_string(),
+            params: vec![
+                VirParam {
+                    name: "before".to_string(),
+                    ty: ledger_ty(),
+                    mode: VirPassMode::ByRef,
+                },
+                VirParam {
+                    name: "target".to_string(),
+                    ty: ledger_ty(),
+                    mode: VirPassMode::ByRef,
+                },
+            ],
+            ret_ty: tx_list_ty.clone(),
+            body: VirExpr::If {
+                cond: Box::new(VirExpr::Binary {
+                    op: VirBinOp::Eq,
+                    operand_ty: ledger_ty(),
+                    lhs: Box::new(var("before")),
+                    rhs: Box::new(var("target")),
+                }),
+                then_branch: Box::new(VirExpr::ListLit {
+                    elem_ty: transfer_ty(),
+                    items: vec![],
+                }),
+                else_branch: Some(Box::new(VirExpr::ListLit {
+                    elem_ty: transfer_ty(),
+                    items: vec![
+                        mk_tx(1, 3, "80"),
+                        mk_tx(1, 4, "21"),
+                        mk_tx(2, 4, "49"),
+                        mk_tx(2, 1, "1"),
+                    ],
+                })),
+            },
+        };
+
+        let wrapper = VirWitnessWrapper {
+            is_pub: true,
+            name: "plan_buggy_overdraft".to_string(),
+            params: vec![
+                VirParam {
+                    name: "before".to_string(),
+                    ty: ledger_ty(),
+                    mode: VirPassMode::ByRef,
+                },
+                VirParam {
+                    name: "target".to_string(),
+                    ty: ledger_ty(),
+                    mode: VirPassMode::ByRef,
+                },
+            ],
+            ret_ty: tx_list_ty,
+            raw_fn_name: "plan_buggy_overdraft__raw".to_string(),
+            fallback_fn_name: "plan_canonical".to_string(),
+            fallback_staged_fn_name: None,
+            witness_fn_name: "executes_to".to_string(),
+            witness_param_modes: vec![VirPassMode::ByRef, VirPassMode::ByRef, VirPassMode::ByRef],
+            staged_params: vec![],
+            candidate_via: None,
+            fallback_via: None,
+        };
+
+        let module = VirModule::with_wrappers(
+            vec![VirStructDecl {
+                is_pub: true,
+                name: "Transfer".to_string(),
+                fields: vec![
+                    ("from".to_string(), VirType::u64()),
+                    ("to".to_string(), VirType::u64()),
+                    ("amount".to_string(), VirType::big_int()),
+                ],
+            }],
+            vec![],
+            vec![executes_to_fn, plan_canonical_fn, plan_buggy_raw],
+            vec![wrapper],
+        );
+
+        let rust_src = emit_rust(&module);
+        let harness = r#"
+#![forbid(unsafe_code)]
+
+use vouch_gen::*;
+use vouch_rt::*;
+
+fn mk_ledger(entries: &[(u64, i64)]) -> BTreeMap<u64, Int> {
+    let mut m = BTreeMap::new();
+    for &(k, v) in entries {
+        m.insert(k, int(v));
+    }
+    m
+}
+
+fn main() {
+    let before = mk_ledger(&[(1, 100), (2, 50), (3, 0), (4, 0)]);
+    let target = mk_ledger(&[(1, 0), (2, 0), (3, 80), (4, 70)]);
+    let mut obs = RecordingObserver::new();
+
+    // Overdraft caught by `executes_to`, falls back to `plan_canonical`, re-verified!
+    let plan = plan_buggy_overdraft_with_observer(&before, &target, &mut obs);
+    assert!(executes_to(&before, &target, &plan));
+    assert_eq!(plan, plan_canonical(&before, &target));
+    assert_eq!(plan.len(), 3);
+    assert_eq!(
+        obs.events(),
+        &[
+            WitnessEvent::CandidateFailed {
+                candidate: "plan_buggy_overdraft",
+                reason: WitnessFailureReason::WitnessRejected,
+                touched_keys: 0,
+            },
+            WitnessEvent::FallbackSucceeded {
+                candidate: "plan_buggy_overdraft",
+                fallback: "plan_canonical",
+                touched_keys: 0,
+            },
+        ]
+    );
+
+    // Trivial case accepted directly by candidate
+    let same = mk_ledger(&[(1, 50), (2, 50)]);
+    obs.clear();
+    let empty_plan = plan_buggy_overdraft_checked(&same, &same, &mut obs).unwrap();
+    assert!(empty_plan.is_empty());
+    assert!(executes_to(&same, &same, &empty_plan));
+    assert_eq!(
+        obs.events(),
+        &[WitnessEvent::CandidateAccepted {
+            candidate: "plan_buggy_overdraft",
+            touched_keys: 0,
+        }]
+    );
+
+    println!("T56_PASSED");
+}
+"#;
+
+        let run = compile_and_run_rust_harness(&rust_src, harness)
+            .unwrap_or_else(|e| panic!("T56 failed:\n{e}\n--- Source ---\n{rust_src}"));
+        assert_eq!(run.exit_code, 0, "stderr:\n{}", run.stderr);
+        assert!(run.stdout.contains("T56_PASSED"));
+    }
+
+    #[test]
+    fn scale_test_settle_batch_guarded_10000_accounts_10_transfers() {
+        assert_eq!(vouch_rt::int(0), vouch_rt::Int::from(0));
+
+        let module = build_settle_guarded_module();
+        let rust_src = emit_rust(&module);
+
+        let harness = r#"
+#![forbid(unsafe_code)]
+
+use vouch_gen::*;
+use vouch_rt::*;
+
+fn tx(from: u64, to: u64, amount: i64) -> Transfer {
+    Transfer { from, to, amount: int(amount) }
+}
+
+fn main() {
+    let mut base = BTreeMap::new();
+    for id in 1u64..=10_000u64 {
+        base.insert(id, int(1000));
+    }
+
+    // 1. Commit path: 10 valid transfers touching 20 distinct accounts out of 10,000
+    let mut commit_txs = Vec::new();
+    for i in 0u64..10u64 {
+        commit_txs.push(tx(1 + i * 2, 2 + i * 2, 25));
+    }
+    let mut l_commit = base.clone();
+    let mut obs = RecordingObserver::new();
+    let res = settle_batch_guarded_checked(&mut l_commit, &commit_txs, &mut obs);
+    assert_eq!(res, Ok(Status::Committed));
+    assert_eq!(obs.events().len(), 1);
+    match &obs.events()[0] {
+        WitnessEvent::CandidateAccepted { candidate, touched_keys } => {
+            assert_eq!(*candidate, "settle_batch_guarded");
+            assert!(*touched_keys <= 20, "expected touched_keys <= 20, got {touched_keys}");
+            assert_eq!(*touched_keys, 20);
+        }
+        other => panic!("expected CandidateAccepted, got {other:?}"),
+    }
+    for i in 0u64..10u64 {
+        assert_eq!(l_commit.get(&(1 + i * 2)), Some(&int(975)));
+        assert_eq!(l_commit.get(&(2 + i * 2)), Some(&int(1025)));
+    }
+    assert_eq!(l_commit.get(&5000), Some(&int(1000)));
+    assert_eq!(l_commit.len(), 10_000);
+
+    // 2. DEC-003 reject path: 9 valid transfers + 1 invalid self-transfer on N = 10,000
+    let mut reject_txs = Vec::new();
+    for i in 0u64..9u64 {
+        reject_txs.push(tx(100 + i * 2, 101 + i * 2, 10));
+    }
+    reject_txs.push(tx(100, 100, 1));
+    let mut l_reject = base.clone();
+    obs.clear();
+    let res_rej = settle_batch_guarded_checked(&mut l_reject, &reject_txs, &mut obs);
+    assert_eq!(res_rej, Ok(Status::Rejected));
+    assert_eq!(l_reject, base, "10,000-account ledger must be completely untouched on reject");
+    assert_eq!(obs.events().len(), 2);
+    match (&obs.events()[0], &obs.events()[1]) {
+        (
+            WitnessEvent::CandidateFailed {
+                candidate,
+                reason: WitnessFailureReason::AdapterOkFailed,
+                touched_keys: cand_touched,
+            },
+            WitnessEvent::FallbackSucceeded {
+                candidate: fb_cand,
+                fallback,
+                touched_keys: fb_touched,
+            },
+        ) => {
+            assert_eq!(*candidate, "settle_batch_guarded");
+            assert_eq!(*fb_cand, "settle_batch_guarded");
+            assert_eq!(*fallback, "settle_batch");
+            assert!(*cand_touched <= 20, "expected cand_touched <= 20, got {cand_touched}");
+            assert!(*fb_touched <= 20, "expected fb_touched <= 20, got {fb_touched}");
+        }
+        other => panic!("unexpected events: {other:?}"),
+    }
+
+    println!("SCALE_TEST_PASSED");
+}
+"#;
+
+        let run = compile_and_run_rust_harness(&rust_src, harness)
+            .unwrap_or_else(|e| panic!("scale test failed:\n{e}\n--- Source ---\n{rust_src}"));
+        assert_eq!(run.exit_code, 0, "stderr:\n{}", run.stderr);
+        assert!(run.stdout.contains("SCALE_TEST_PASSED"));
+    }
+
+    #[test]
+    fn cow_stage_reordered_params_and_old_base_guard_e2e() {
+        assert_eq!(vouch_rt::int(0), vouch_rt::Int::from(0));
+
+        // Exercises:
+        // - `CowStage` (`inout xs: List<Int>`) + `DeltaMap` (`inout m: Ledger`) together
+        // - Reordered `contract_param_order: [1, 0]` (`witness(m, xs, obs)`)
+        // - Explicit `OldBase` guard (`xs == old(xs)`) optimized to `equals_base()`
+        // - Partial commit: arm 1 commits `m` (Exposed) and preserves `xs` (PreservedByFrame)
+        // - Whole-map `Assign` on `DeltaMapMut` and `ListPush` + `Assign` on `CowStageMut`
+        let int_list_ty = VirType::List(Box::new(VirType::big_int()));
+        let obs_ty = VirType::Option(Box::new(ledger_ty()));
+
+        let witness_fn = VirFn {
+            is_pub: true,
+            name: "check_update".to_string(),
+            params: vec![
+                VirParam {
+                    name: "m".to_string(),
+                    ty: ledger_ty(),
+                    mode: VirPassMode::ByRef,
+                },
+                VirParam {
+                    name: "xs".to_string(),
+                    ty: int_list_ty.clone(),
+                    mode: VirPassMode::ByRef,
+                },
+                VirParam {
+                    name: "obs".to_string(),
+                    ty: obs_ty.clone(),
+                    mode: VirPassMode::ByRef,
+                },
+            ],
+            ret_ty: VirType::Bool,
+            body: VirExpr::Match {
+                scrutinee: Box::new(var("obs")),
+                arms: vec![
+                    VirMatchArm {
+                        pattern: VirPattern::OptionSome(Box::new(VirPattern::Bind(
+                            "after".to_string(),
+                        ))),
+                        guard: None,
+                        body: VirExpr::Binary {
+                            op: VirBinOp::Eq,
+                            operand_ty: VirType::Option(Box::new(VirType::big_int())),
+                            lhs: Box::new(VirExpr::ContainerOp(VirContainerOp::MapGet {
+                                map: Box::new(var("after")),
+                                key: Box::new(VirExpr::U64Lit(1)),
+                            })),
+                            rhs: Box::new(VirExpr::OptionSome(Box::new(VirExpr::ContainerOp(
+                                VirContainerOp::ListSumInt(Box::new(var("xs"))),
+                            )))),
+                        },
+                    },
+                    VirMatchArm {
+                        pattern: VirPattern::OptionNone,
+                        guard: None,
+                        body: VirExpr::ContainerOp(VirContainerOp::MapIsEmpty(Box::new(var("m")))),
+                    },
+                ],
+            },
+        };
+
+        // Buggy candidate mutates `xs` via `ListPush` even though `xs` is `PreservedByFrame`!
+        let cand_raw = VirFn {
+            is_pub: false,
+            name: "update_guarded__raw".to_string(),
+            params: vec![
+                VirParam {
+                    name: "xs".to_string(),
+                    ty: int_list_ty.clone(),
+                    mode: VirPassMode::CowStageMut,
+                },
+                VirParam {
+                    name: "m".to_string(),
+                    ty: ledger_ty(),
+                    mode: VirPassMode::DeltaMapMut,
+                },
+            ],
+            ret_ty: VirType::Bool,
+            body: VirExpr::Block {
+                stmts: vec![
+                    VirStmt::ListPush {
+                        target: "xs".to_string(),
+                        elem: VirExpr::IntLit("999".to_string()),
+                    },
+                    VirStmt::MapSet {
+                        target: "m".to_string(),
+                        key: VirExpr::U64Lit(1),
+                        val: VirExpr::ContainerOp(VirContainerOp::ListSumInt(Box::new(var("xs")))),
+                    },
+                ],
+                tail: Some(Box::new(VirExpr::BoolLit(true))),
+            },
+        };
+
+        // Clean fallback does NOT mutate `xs`, sets `m[1] = xs.sum()` (or assigns empty map if empty)
+        let fb_staged = VirFn {
+            is_pub: false,
+            name: "update_clean__staged".to_string(),
+            params: vec![
+                VirParam {
+                    name: "xs".to_string(),
+                    ty: int_list_ty.clone(),
+                    mode: VirPassMode::CowStageMut,
+                },
+                VirParam {
+                    name: "m".to_string(),
+                    ty: ledger_ty(),
+                    mode: VirPassMode::DeltaMapMut,
+                },
+            ],
+            ret_ty: VirType::Bool,
+            body: VirExpr::If {
+                cond: Box::new(VirExpr::ContainerOp(VirContainerOp::MapIsEmpty(Box::new(
+                    var("m"),
+                )))),
+                then_branch: Box::new(VirExpr::BoolLit(false)),
+                else_branch: Some(Box::new(VirExpr::Block {
+                    stmts: vec![VirStmt::MapSet {
+                        target: "m".to_string(),
+                        key: VirExpr::U64Lit(1),
+                        val: VirExpr::ContainerOp(VirContainerOp::ListSumInt(Box::new(var("xs")))),
+                    }],
+                    tail: Some(Box::new(VirExpr::BoolLit(true))),
+                })),
+            },
+        };
+
+        let via_spec = VirViaSpec {
+            ret_binder: "ok".to_string(),
+            contract_param_order: vec![1, 0],
+            arms: vec![
+                vouch_vir::VirViaArmSpec {
+                    pattern: VirPattern::BoolLit(true),
+                    guard: Some(VirExpr::Binary {
+                        op: VirBinOp::Eq,
+                        operand_ty: int_list_ty.clone(),
+                        lhs: Box::new(var("xs")),
+                        rhs: Box::new(VirExpr::OldBase("xs".to_string())),
+                    }),
+                    frame_preserved_params: vec!["xs".to_string()],
+                    exposed_inout_params: vec!["m".to_string()],
+                    obs_expr: VirExpr::OptionSome(Box::new(var("m"))),
+                },
+                vouch_vir::VirViaArmSpec {
+                    pattern: VirPattern::BoolLit(false),
+                    guard: None,
+                    frame_preserved_params: vec!["xs".to_string(), "m".to_string()],
+                    exposed_inout_params: vec![],
+                    obs_expr: VirExpr::OptionNone {
+                        elem_ty: ledger_ty(),
+                    },
+                },
+            ],
+        };
+
+        let wrapper = VirWitnessWrapper {
+            is_pub: true,
+            name: "update_guarded".to_string(),
+            params: vec![
+                VirParam {
+                    name: "xs".to_string(),
+                    ty: int_list_ty,
+                    mode: VirPassMode::InOutMut,
+                },
+                VirParam {
+                    name: "m".to_string(),
+                    ty: ledger_ty(),
+                    mode: VirPassMode::InOutMut,
+                },
+            ],
+            ret_ty: VirType::Bool,
+            raw_fn_name: "update_guarded__raw".to_string(),
+            fallback_fn_name: "update_clean".to_string(),
+            fallback_staged_fn_name: Some("update_clean__staged".to_string()),
+            witness_fn_name: "check_update".to_string(),
+            witness_param_modes: vec![VirPassMode::ByRef, VirPassMode::ByRef, VirPassMode::ByRef],
+            staged_params: vec![
+                vouch_vir::VirStagedParam {
+                    param_name: "xs".to_string(),
+                    ty: VirType::List(Box::new(VirType::big_int())),
+                    isolation: VirIsolationMode::CowStage,
+                },
+                vouch_vir::VirStagedParam {
+                    param_name: "m".to_string(),
+                    ty: ledger_ty(),
+                    isolation: VirIsolationMode::DeltaMap,
+                },
+            ],
+            candidate_via: Some(via_spec.clone()),
+            fallback_via: Some(via_spec),
+        };
+
+        let module = VirModule::with_wrappers(
+            vec![],
+            vec![],
+            vec![witness_fn, cand_raw, fb_staged],
+            vec![wrapper],
+        );
+
+        let rust_src = emit_rust(&module);
+        assert!(rust_src.contains("vouch_rt::CowStage::new(&*xs)"));
+        assert!(rust_src.contains("vouch_rt::DeltaMap::new(&*m)"));
+        assert!(rust_src.contains("__vouch_stage_xs.equals_base()"));
+
+        let harness = r#"
+#![forbid(unsafe_code)]
+
+use vouch_gen::*;
+use vouch_rt::*;
+
+fn main() {
+    let mut xs = vec![int(10), int(20), int(12)];
+    let mut m = BTreeMap::new();
+    m.insert(1u64, int(0));
+    let mut obs = RecordingObserver::new();
+
+    let ok = update_guarded_with_observer(&mut xs, &mut m, &mut obs);
+    assert!(ok);
+    assert_eq!(xs, vec![int(10), int(20), int(12)], "xs must not be mutated");
+    assert_eq!(m.get(&1), Some(&int(42)), "m must commit fallback update");
+    assert_eq!(
+        obs.events(),
+        &[
+            WitnessEvent::CandidateFailed {
+                candidate: "update_guarded",
+                reason: WitnessFailureReason::AdapterOkFailed,
+                touched_keys: 2, // 1 CowStage modified + 1 DeltaMap touched key
+            },
+            WitnessEvent::FallbackSucceeded {
+                candidate: "update_guarded",
+                fallback: "update_clean",
+                touched_keys: 1, // 0 CowStage modified + 1 DeltaMap touched key
+            },
+        ]
+    );
+
+    println!("COW_STAGE_PASSED");
+}
+"#;
+
+        let run = compile_and_run_rust_harness(&rust_src, harness)
+            .unwrap_or_else(|e| panic!("CowStage test failed:\n{e}\n--- Source ---\n{rust_src}"));
+        assert_eq!(run.exit_code, 0, "stderr:\n{}", run.stderr);
+        assert!(run.stdout.contains("COW_STAGE_PASSED"));
+    }
+
+    #[test]
+    fn staged_delta_map_all_ops_and_cow_scalar_e2e() {
+        assert_eq!(vouch_rt::int(0), vouch_rt::Int::from(0));
+
+        // Exercises every remaining staged op:
+        // - `DeltaMapMut`: `MapSet`, `MapRemove` stmt, whole-map `Assign`, `ForMap`,
+        //   `MapLen`, `MapIsEmpty`, `MapContains`, `MapGet`, `MapInsert`/`MapRemove` exprs,
+        //   `MapKeys`, `MapValues`, `MapMapValues`, E0502-safe staged helper call
+        // - `CowStageMut` on a `Copy` scalar (`u64`) with self-referencing `Assign`
+        // - `via` arm with payload pattern binding, `ret_binder` reference, and `OldBase` read
+        let res_enum = VirEnumDecl {
+            is_pub: true,
+            name: "OpRes".to_string(),
+            variants: vec![
+                ("Applied".to_string(), Some(VirType::big_int())),
+                ("Skipped".to_string(), None),
+            ],
+        };
+
+        let staged_helper = VirFn {
+            is_pub: false,
+            name: "tag_delta__staged".to_string(),
+            params: vec![
+                VirParam {
+                    name: "m".to_string(),
+                    ty: ledger_ty(),
+                    mode: VirPassMode::DeltaMapMut,
+                },
+                VirParam {
+                    name: "n".to_string(),
+                    ty: VirType::big_int(),
+                    mode: VirPassMode::ByRef,
+                },
+            ],
+            ret_ty: VirType::Unit,
+            body: VirExpr::Block {
+                stmts: vec![VirStmt::MapSet {
+                    target: "m".to_string(),
+                    key: VirExpr::U64Lit(99),
+                    val: var("n"),
+                }],
+                tail: None,
+            },
+        };
+
+        let witness_fn = VirFn {
+            is_pub: true,
+            name: "op_witness".to_string(),
+            params: vec![
+                VirParam {
+                    name: "m0".to_string(),
+                    ty: ledger_ty(),
+                    mode: VirPassMode::ByRef,
+                },
+                VirParam {
+                    name: "c0".to_string(),
+                    ty: VirType::u64(),
+                    mode: VirPassMode::ByVal,
+                },
+                VirParam {
+                    name: "obs".to_string(),
+                    ty: VirType::Tuple(vec![ledger_ty(), VirType::u64(), VirType::big_int()]),
+                    mode: VirPassMode::ByRef,
+                },
+            ],
+            ret_ty: VirType::Bool,
+            body: VirExpr::Binary {
+                op: VirBinOp::And,
+                operand_ty: VirType::Bool,
+                lhs: Box::new(VirExpr::Binary {
+                    op: VirBinOp::Eq,
+                    operand_ty: VirType::u64(),
+                    lhs: Box::new(VirExpr::TupleProj {
+                        tuple: Box::new(var("obs")),
+                        index: 1,
+                    }),
+                    rhs: Box::new(VirExpr::Binary {
+                        op: VirBinOp::Add,
+                        operand_ty: VirType::u64(),
+                        lhs: Box::new(var("c0")),
+                        rhs: Box::new(VirExpr::U64Lit(1)),
+                    }),
+                }),
+                rhs: Box::new(VirExpr::Binary {
+                    op: VirBinOp::Ge,
+                    operand_ty: VirType::big_int(),
+                    lhs: Box::new(VirExpr::ContainerOp(VirContainerOp::MapLen(Box::new(
+                        VirExpr::TupleProj {
+                            tuple: Box::new(var("obs")),
+                            index: 0,
+                        },
+                    )))),
+                    rhs: Box::new(VirExpr::ContainerOp(VirContainerOp::MapLen(Box::new(var(
+                        "m0",
+                    ))))),
+                }),
+            },
+        };
+
+        let cand_body = VirExpr::Block {
+            stmts: vec![
+                // E0502-safe staged helper call passing `m` AND `m.len()`
+                VirStmt::Expr(VirExpr::Call {
+                    callee: "tag_delta__staged".to_string(),
+                    args: vec![
+                        VirCallArg::delta_map_mut(var("m")),
+                        VirCallArg::by_ref(VirExpr::ContainerOp(VirContainerOp::MapLen(Box::new(
+                            var("m"),
+                        )))),
+                    ],
+                }),
+                // DeltaMapMapValues + MapInsert + MapRemove exprs + whole-map Assign
+                VirStmt::Let {
+                    name: "doubled".to_string(),
+                    mutable: false,
+                    ty: ledger_ty(),
+                    value: VirExpr::ContainerOp(VirContainerOp::MapMapValues {
+                        map: Box::new(var("m")),
+                        key_name: "k".to_string(),
+                        key_ty: VirType::u64(),
+                        val_name: "v".to_string(),
+                        val_ty: VirType::big_int(),
+                        body: Box::new(VirExpr::Binary {
+                            op: VirBinOp::Mul,
+                            operand_ty: VirType::big_int(),
+                            lhs: Box::new(var("v")),
+                            rhs: Box::new(VirExpr::IntLit("2".to_string())),
+                        }),
+                    }),
+                },
+                VirStmt::Assign {
+                    target: "m".to_string(),
+                    value: var("doubled"),
+                },
+                VirStmt::MapRemove {
+                    target: "m".to_string(),
+                    key: VirExpr::U64Lit(99),
+                },
+                // Exercise MapKeys, MapValues, MapInsert expr, MapRemove expr, ForMap on DeltaMap
+                VirStmt::Let {
+                    name: "acc".to_string(),
+                    mutable: true,
+                    ty: VirType::big_int(),
+                    value: VirExpr::Binary {
+                        op: VirBinOp::Add,
+                        operand_ty: VirType::big_int(),
+                        lhs: Box::new(VirExpr::ContainerOp(VirContainerOp::ListLen(Box::new(
+                            VirExpr::ContainerOp(VirContainerOp::MapKeys(Box::new(var("m")))),
+                        )))),
+                        rhs: Box::new(VirExpr::ContainerOp(VirContainerOp::ListSumInt(Box::new(
+                            VirExpr::ContainerOp(VirContainerOp::MapValues(Box::new(var("m")))),
+                        )))),
+                    },
+                },
+                VirStmt::Let {
+                    name: "tmp_ins".to_string(),
+                    mutable: false,
+                    ty: ledger_ty(),
+                    value: VirExpr::ContainerOp(VirContainerOp::MapRemove {
+                        map: Box::new(VirExpr::ContainerOp(VirContainerOp::MapInsert {
+                            map: Box::new(var("m")),
+                            key: VirExpr::U64Lit(77).into(),
+                            val: VirExpr::IntLit("5".to_string()).into(),
+                        })),
+                        key: Box::new(VirExpr::U64Lit(77)),
+                    }),
+                },
+                VirStmt::ForMap {
+                    key_pat: VirPattern::Wildcard,
+                    val_pat: VirPattern::Bind("val".to_string()),
+                    map: var("m"),
+                    body: vec![VirStmt::Assign {
+                        target: "acc".to_string(),
+                        value: VirExpr::Binary {
+                            op: VirBinOp::Add,
+                            operand_ty: VirType::big_int(),
+                            lhs: Box::new(var("acc")),
+                            rhs: Box::new(var("val")),
+                        },
+                    }],
+                },
+                // CowStage scalar self-referencing Assign
+                VirStmt::Assign {
+                    target: "c".to_string(),
+                    value: VirExpr::Binary {
+                        op: VirBinOp::Add,
+                        operand_ty: VirType::u64(),
+                        lhs: Box::new(var("c")),
+                        rhs: Box::new(VirExpr::U64Lit(1)),
+                    },
+                },
+            ],
+            tail: Some(Box::new(VirExpr::EnumVariant {
+                enum_name: "OpRes".to_string(),
+                variant_name: "Applied".to_string(),
+                payload: Some(Box::new(VirExpr::Binary {
+                    op: VirBinOp::Add,
+                    operand_ty: VirType::big_int(),
+                    lhs: Box::new(var("acc")),
+                    rhs: Box::new(VirExpr::ContainerOp(VirContainerOp::MapLen(Box::new(var(
+                        "tmp_ins",
+                    ))))),
+                })),
+            })),
+        };
+
+        let cand_raw = VirFn {
+            is_pub: false,
+            name: "run_ops__raw".to_string(),
+            params: vec![
+                VirParam {
+                    name: "m".to_string(),
+                    ty: ledger_ty(),
+                    mode: VirPassMode::DeltaMapMut,
+                },
+                VirParam {
+                    name: "c".to_string(),
+                    ty: VirType::u64(),
+                    mode: VirPassMode::CowStageMut,
+                },
+            ],
+            ret_ty: VirType::Enum("OpRes".to_string()),
+            body: cand_body.clone(),
+        };
+
+        let fb_staged = VirFn {
+            is_pub: false,
+            name: "run_ops_fb__staged".to_string(),
+            params: cand_raw.params.clone(),
+            ret_ty: VirType::Enum("OpRes".to_string()),
+            body: cand_body,
+        };
+
+        let via_spec = VirViaSpec {
+            ret_binder: "ret_val".to_string(),
+            contract_param_order: vec![0, 1],
+            arms: vec![
+                vouch_vir::VirViaArmSpec {
+                    pattern: VirPattern::EnumVariant {
+                        enum_name: "OpRes".to_string(),
+                        variant_name: "Applied".to_string(),
+                        payload: Some(Box::new(VirPattern::Bind("total".to_string()))),
+                    },
+                    // Guard references payload binding `total`, `ret_binder`, and `OldBase("m")`!
+                    guard: Some(VirExpr::Binary {
+                        op: VirBinOp::And,
+                        operand_ty: VirType::Bool,
+                        lhs: Box::new(VirExpr::Binary {
+                            op: VirBinOp::Gt,
+                            operand_ty: VirType::big_int(),
+                            lhs: Box::new(var("total")),
+                            rhs: Box::new(VirExpr::IntLit("0".to_string())),
+                        }),
+                        rhs: Box::new(VirExpr::Binary {
+                            op: VirBinOp::And,
+                            operand_ty: VirType::Bool,
+                            lhs: Box::new(VirExpr::ContainerOp(VirContainerOp::MapContains {
+                                map: Box::new(VirExpr::OldBase("m".to_string())),
+                                key: Box::new(VirExpr::U64Lit(1)),
+                            })),
+                            rhs: Box::new(VirExpr::Binary {
+                                op: VirBinOp::Ne,
+                                operand_ty: VirType::Enum("OpRes".to_string()),
+                                lhs: Box::new(var("ret_val")),
+                                rhs: Box::new(VirExpr::EnumVariant {
+                                    enum_name: "OpRes".to_string(),
+                                    variant_name: "Skipped".to_string(),
+                                    payload: None,
+                                }),
+                            }),
+                        }),
+                    }),
+                    frame_preserved_params: vec![],
+                    exposed_inout_params: vec!["m".to_string(), "c".to_string()],
+                    obs_expr: VirExpr::TupleLit(vec![var("m"), var("c"), var("total")]),
+                },
+                vouch_vir::VirViaArmSpec {
+                    pattern: VirPattern::EnumVariant {
+                        enum_name: "OpRes".to_string(),
+                        variant_name: "Skipped".to_string(),
+                        payload: None,
+                    },
+                    guard: None,
+                    frame_preserved_params: vec!["m".to_string(), "c".to_string()],
+                    exposed_inout_params: vec![],
+                    obs_expr: VirExpr::TupleLit(vec![
+                        VirExpr::OldBase("m".to_string()),
+                        VirExpr::OldBase("c".to_string()),
+                        VirExpr::IntLit("0".to_string()),
+                    ]),
+                },
+            ],
+        };
+
+        let wrapper = VirWitnessWrapper {
+            is_pub: true,
+            name: "run_ops".to_string(),
+            params: vec![
+                VirParam {
+                    name: "m".to_string(),
+                    ty: ledger_ty(),
+                    mode: VirPassMode::InOutMut,
+                },
+                VirParam {
+                    name: "c".to_string(),
+                    ty: VirType::u64(),
+                    mode: VirPassMode::InOutMut,
+                },
+            ],
+            ret_ty: VirType::Enum("OpRes".to_string()),
+            raw_fn_name: "run_ops__raw".to_string(),
+            fallback_fn_name: "run_ops_fb".to_string(),
+            fallback_staged_fn_name: Some("run_ops_fb__staged".to_string()),
+            witness_fn_name: "op_witness".to_string(),
+            witness_param_modes: vec![VirPassMode::ByRef, VirPassMode::ByVal, VirPassMode::ByRef],
+            staged_params: vec![
+                vouch_vir::VirStagedParam {
+                    param_name: "m".to_string(),
+                    ty: ledger_ty(),
+                    isolation: VirIsolationMode::DeltaMap,
+                },
+                vouch_vir::VirStagedParam {
+                    param_name: "c".to_string(),
+                    ty: VirType::u64(),
+                    isolation: VirIsolationMode::CowStage,
+                },
+            ],
+            candidate_via: Some(via_spec.clone()),
+            fallback_via: Some(via_spec),
+        };
+
+        let module = VirModule::with_wrappers(
+            vec![],
+            vec![res_enum],
+            vec![staged_helper, witness_fn, cand_raw, fb_staged],
+            vec![wrapper],
+        );
+
+        let rust_src = emit_rust(&module);
+        let harness = r#"
+#![forbid(unsafe_code)]
+
+use vouch_gen::*;
+use vouch_rt::*;
+
+fn main() {
+    let mut m = BTreeMap::new();
+    m.insert(1u64, int(10));
+    m.insert(2u64, int(20));
+    let mut c = 7u64;
+    let mut obs = RecordingObserver::new();
+
+    // After doubling: {1: 20, 2: 40}; keys.len() = 2; sum(vals) = 60;
+    // ForMap adds 60 -> acc = 122; tmp_ins.len() = 2 -> Applied(124); c becomes 8.
+    let res = run_ops_checked(&mut m, &mut c, &mut obs);
+    assert_eq!(res, Ok(OpRes::Applied(int(124))));
+    assert_eq!(c, 8u64);
+    assert_eq!(m.len(), 2);
+    assert_eq!(m.get(&1), Some(&int(20)));
+    assert_eq!(m.get(&2), Some(&int(40)));
+    assert_eq!(
+        obs.events(),
+        &[WitnessEvent::CandidateAccepted {
+            candidate: "run_ops",
+            touched_keys: 3, // 2 DeltaMap keys (key 99 was absent from base and removed) + 1 CowStage
+        }]
+    );
+
+    println!("STAGED_ALL_OPS_PASSED");
+}
+"#;
+
+        let run = compile_and_run_rust_harness(&rust_src, harness).unwrap_or_else(|e| {
+            panic!("staged all ops test failed:\n{e}\n--- Source ---\n{rust_src}")
+        });
+        assert_eq!(run.exit_code, 0, "stderr:\n{}", run.stderr);
+        assert!(run.stdout.contains("STAGED_ALL_OPS_PASSED"));
     }
 }

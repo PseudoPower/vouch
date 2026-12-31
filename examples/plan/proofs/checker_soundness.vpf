@@ -1,0 +1,16 @@
+proof_module plan_checker_soundness for plan_buggy_overdraft {
+    type Ledger = Map<u64, Int>;
+
+    theorem soundness for plan_buggy_overdraft::checker_soundness::ensures_0
+        (before: Ledger, target: Ledger, steps: List<Transfer>):
+        bool_true(if nonnegative(before) then nonnegative(target) else false)
+        ==> (before.keys() == target.keys())
+        ==> (before.values().sum() == target.values().sum())
+        ==> bool_true(plan_witness(before, target, steps))
+        ==> bool_true(executes_to(before, steps, target))
+    by {
+        intro h_nn, h_keys, h_sum, h_w;
+        unfold plan_witness(before, target, steps) in h_w;
+        assume h_w;
+    }
+}

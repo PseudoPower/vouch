@@ -96,6 +96,42 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn expect_path_segment(&mut self) -> Result<String, VpfError> {
+        let seg = match &self.peek().kind {
+            TokenKind::Ident(s) => s.clone(),
+            TokenKind::Type => "type".to_string(),
+            TokenKind::Helper => "helper".to_string(),
+            TokenKind::Def => "def".to_string(),
+            TokenKind::Lemma => "lemma".to_string(),
+            TokenKind::Theorem => "theorem".to_string(),
+            TokenKind::For => "for".to_string(),
+            TokenKind::By => "by".to_string(),
+            TokenKind::As => "as".to_string(),
+            TokenKind::In => "in".to_string(),
+            TokenKind::If => "if".to_string(),
+            TokenKind::Then => "then".to_string(),
+            TokenKind::Else => "else".to_string(),
+            TokenKind::Let => "let".to_string(),
+            TokenKind::Match => "match".to_string(),
+            TokenKind::Forall => "forall".to_string(),
+            TokenKind::True => "true".to_string(),
+            TokenKind::False => "false".to_string(),
+            TokenKind::BoolTrue => "bool_true".to_string(),
+            TokenKind::Map => "Map".to_string(),
+            TokenKind::Some => "Some".to_string(),
+            TokenKind::None => "None".to_string(),
+            TokenKind::Continue => "Continue".to_string(),
+            TokenKind::Return => "Return".to_string(),
+            other => {
+                return Err(
+                    self.err_here(format!("expected theorem path segment, found {other:?}"))
+                );
+            }
+        };
+        self.bump();
+        Ok(seg)
+    }
+
     fn expect_ident_word(&mut self, word: &str) -> Result<(), VpfError> {
         if self.at_ident(word) {
             self.bump();
@@ -222,10 +258,10 @@ impl<'a> Parser<'a> {
         let name = self.expect_ident()?;
         let theorem_id = if self.at(&TokenKind::For) {
             self.bump();
-            let mut parts = vec![self.expect_ident()?];
+            let mut parts = vec![self.expect_path_segment()?];
             while self.at(&TokenKind::ColonColon) {
                 self.bump();
-                parts.push(self.expect_ident()?);
+                parts.push(self.expect_path_segment()?);
             }
             parts.join("::")
         } else {

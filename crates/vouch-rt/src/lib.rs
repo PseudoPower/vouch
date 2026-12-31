@@ -9,9 +9,21 @@
 //!   and panic explicitly on overflow, underflow, or division/remainder by zero.
 //! - Maps use `BTreeMap` exclusively for deterministic canonical key ordering.
 
+pub mod delta;
+pub mod witness;
+
+pub use delta::{
+    CowPatch, CowStage, DeltaMap, DeltaPatch, delta_map_contains, delta_map_entries, delta_map_get,
+    delta_map_insert, delta_map_is_empty, delta_map_keys, delta_map_len, delta_map_map_values,
+    delta_map_remove, delta_map_to_btree, delta_map_values,
+};
 pub use num_bigint::BigInt as Int;
 pub use num_traits::{Signed, ToPrimitive, Zero};
 pub use std::collections::BTreeMap;
+pub use witness::{
+    NoopObserver, RecordingObserver, WitnessEvent, WitnessFailureReason, WitnessObserver,
+    WitnessRuntimeError,
+};
 
 // ---------------------------------------------------------------------------
 // Arbitrary-precision integer helpers (matching VCL semantics)

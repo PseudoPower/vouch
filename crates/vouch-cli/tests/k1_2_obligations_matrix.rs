@@ -224,7 +224,10 @@ fn k1_2_alpha_renaming_positive_and_legacy_v1_cert_negative() {
         &cert_path,
     ]);
     assert_eq!(c_p, 0, "conservation prove failed: {j_p}");
-    assert_eq!(j_p["certificates"][0]["vcl_version"], "vcl-k1-v2");
+    assert_eq!(
+        j_p["certificates"][0]["vcl_version"],
+        vouch_kernel::VCL_VERSION
+    );
     assert_eq!(j_p["certificates"][0]["property_kind"], "ContractLaw");
 
     // Verify original audit discharges ONLY `conservation` and keeps the other 3 laws pending.
@@ -302,7 +305,7 @@ fn k1_2_alpha_renaming_positive_and_legacy_v1_cert_negative() {
     assert_eq!(c_leg, 4, "legacy vcl-k1-v1 cert must exit 4: {j_leg}");
     let reason = j_leg["reason"].as_str().unwrap_or("");
     assert!(
-        reason.contains("vcl-k1-v1") && reason.contains("vcl-k1-v2"),
+        reason.contains("vcl-k1-v1") && reason.contains(vouch_kernel::VCL_VERSION),
         "expected legacy migration explanation, got: {reason}"
     );
 }

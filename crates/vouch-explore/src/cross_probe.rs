@@ -4,18 +4,18 @@ use num_bigint::BigInt;
 use num_traits::Zero;
 use serde::{Deserialize, Serialize};
 
-use vouch_front::ast::{BinOp, ValType};
+use vouch_front::ast::{BinOp, Determinism, ValType};
 use vouch_front::sema::{
     CallEventId, CallTarget, ContractId, LocalId, TypedContainerOp, TypedExprKind,
 };
-use vouch_sir::{SirContract, SirExpr, SirLaw, SirModule};
+use vouch_sir::{DecisionExpect, SirContract, SirExpr, SirLaw, SirModule};
 use vouch_smt::{
     BehaviorTableProblem, CrossConstraint, SolverBackend, SolverBudget, SolverStats,
     TableSolveResult, emit_smt2 as smt_emit_smt2, solve_behavior_table,
 };
 
 use crate::{
-    InputDomainSpec, OutputDomainSpec, SearchBudget, SirEvalError, SirValue,
+    InputDomainSpec, OutputDomainSpec, PreDecision, SearchBudget, SirEvalError, SirValue,
     eval_pointwise_relation, evaluate_expr_with_call_events, evaluate_expr_with_locals,
 };
 
@@ -26,6 +26,7 @@ const MAX_GROUND_INSTANCES_PER_LAW: usize = 50_000;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CrossProbeFinding {
     BoundedGlobalUnique,
+    BoundedGlobalFeasibleNondet,
     GlobalAmbiguous,
     GlobalInfeasible,
     Infeasible,
@@ -41,7 +42,8 @@ pub enum CrossProbeFinding {
 impl CrossProbeFinding {
     pub fn exit_code(&self) -> i32 {
         match self {
-            CrossProbeFinding::BoundedGlobalUnique => 0,
+            CrossProbeFinding::BoundedGlobalUnique
+            | CrossProbeFinding::BoundedGlobalFeasibleNondet => 0,
             CrossProbeFinding::GlobalAmbiguous
             | CrossProbeFinding::GlobalInfeasible
             | CrossProbeFinding::Infeasible
@@ -175,7 +177,7 @@ pub fn probe_contract_cross_laws(
     };
 
     // 1. Pre-evaluate closed DecisionCases attached to `contract`.
-    let mut pre_decisions: Vec<(Vec<SirValue>, SirValue)> = Vec::new();
+    let mut pre_decisions: Vec<PreDecision<'_>> = Vec::new();
     let empty_locals = BTreeMap::new();
     for &did in &contract.decisions {
         if let Some(dec) = module.decision(did) {
@@ -225,48 +227,61 @@ pub fn probe_contract_cross_laws(
                     }
                 }
             }
-            match evaluate_expr_with_locals(
-                module,
-                &dec.expect,
-                &empty_locals,
-                budget.fuel_per_eval,
-                None,
-            ) {
-                Ok(exp_v) => pre_decisions.push((dinps, exp_v)),
-                Err(SirEvalError::BudgetExhausted { .. }) => {
-                    return make_report(
-                        CrossProbeFinding::BudgetExhausted,
-                        0,
-                        0,
-                        vec![],
-                        vec![],
-                        0,
+            match &dec.expect {
+                DecisionExpect::Exact(exp_expr) => {
+                    match evaluate_expr_with_locals(
+                        module,
+                        exp_expr,
+                        &empty_locals,
+                        budget.fuel_per_eval,
                         None,
-                        vec![],
-                        vec![],
-                        vec![],
-                        None,
-                        None,
-                        None,
-                    );
+                    ) {
+                        Ok(exp_v) => pre_decisions.push(PreDecision::Exact(dinps, exp_v)),
+                        Err(SirEvalError::BudgetExhausted { .. }) => {
+                            return make_report(
+                                CrossProbeFinding::BudgetExhausted,
+                                0,
+                                0,
+                                vec![],
+                                vec![],
+                                0,
+                                None,
+                                vec![],
+                                vec![],
+                                vec![],
+                                None,
+                                None,
+                                None,
+                            );
+                        }
+                        Err(e) => {
+                            return make_report(
+                                CrossProbeFinding::EvalError,
+                                0,
+                                0,
+                                vec![],
+                                vec![],
+                                0,
+                                None,
+                                vec![],
+                                vec![],
+                                vec![],
+                                None,
+                                None,
+                                Some(e.to_string()),
+                            );
+                        }
+                    }
                 }
-                Err(e) => {
-                    return make_report(
-                        CrossProbeFinding::EvalError,
-                        0,
-                        0,
-                        vec![],
-                        vec![],
-                        0,
-                        None,
-                        vec![],
-                        vec![],
-                        vec![],
-                        None,
-                        None,
-                        Some(e.to_string()),
-                    );
-                }
+                DecisionExpect::Where {
+                    binder_id,
+                    predicate,
+                    ..
+                } => pre_decisions.push(PreDecision::Where {
+                    inputs: dinps,
+                    binder_id: *binder_id,
+                    predicate,
+                }),
             }
         }
     }
@@ -816,8 +831,13 @@ pub fn probe_contract_cross_laws(
         ),
         TableSolveResult::BoundedGlobalUnique { table, stats, smt2 } => {
             let table_a = decode_behavior_table(contract, &valid_xs, &ys, &table);
+            let finding = if contract.determinism == Determinism::Nondet {
+                CrossProbeFinding::BoundedGlobalFeasibleNondet
+            } else {
+                CrossProbeFinding::BoundedGlobalUnique
+            };
             make_report(
-                CrossProbeFinding::BoundedGlobalUnique,
+                finding,
                 valid_inputs,
                 outputs_per_input,
                 grounded_laws,
@@ -846,8 +866,13 @@ pub fn probe_contract_cross_laws(
             ];
             let dec_a = decode_behavior_table(contract, &valid_xs, &ys, &table_a);
             let dec_b = decode_behavior_table(contract, &valid_xs, &ys, &table_b);
+            let finding = if contract.determinism == Determinism::Nondet {
+                CrossProbeFinding::BoundedGlobalFeasibleNondet
+            } else {
+                CrossProbeFinding::GlobalAmbiguous
+            };
             make_report(
-                CrossProbeFinding::GlobalAmbiguous,
+                finding,
                 valid_inputs,
                 outputs_per_input,
                 grounded_laws,

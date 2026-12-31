@@ -4,7 +4,7 @@ use std::fmt;
 use num_bigint::BigInt;
 use serde::{Deserialize, Serialize};
 
-pub const VCL_VERSION: &str = "vcl-k1-v2";
+pub const VCL_VERSION: &str = "vcl-k2-v1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct VarId(pub u32);
@@ -1725,6 +1725,17 @@ pub struct VclGoal {
     pub expected_target_digest: Option<String>,
     pub lhs: VclTerm,
     pub rhs: VclTerm,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VclPredGoal {
+    pub goal_id: String,
+    pub target_def: DefId,
+    pub expected_target_version: Option<String>,
+    pub expected_target_digest: Option<String>,
+    pub lhs: VclTerm,
+    pub result_var: VarId,
+    pub predicate: VclTerm,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

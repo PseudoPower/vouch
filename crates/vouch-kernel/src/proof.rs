@@ -273,6 +273,9 @@ pub struct ProofModule {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum PropertyKind {
     ContractLaw,
+    ContractEnsures,
+    AdapterOk,
+    CheckerSoundness,
     UserTheorem,
 }
 
@@ -280,6 +283,9 @@ impl fmt::Display for PropertyKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             PropertyKind::ContractLaw => write!(f, "ContractLaw"),
+            PropertyKind::ContractEnsures => write!(f, "ContractEnsures"),
+            PropertyKind::AdapterOk => write!(f, "AdapterOk"),
+            PropertyKind::CheckerSoundness => write!(f, "CheckerSoundness"),
             PropertyKind::UserTheorem => write!(f, "UserTheorem"),
         }
     }
@@ -296,15 +302,30 @@ pub struct ObligationId {
 }
 
 impl ObligationId {
-    /// Short theorem identifier (`"<target_name>::<law_name>"`) matching legacy `.vpf` theorem headers.
+    /// Short collision-free theorem identifier matching `.vpf` theorem headers
+    /// while preserving backwards-compatible `<target_name>::<law_name>` for `ContractLaw`.
     pub fn theorem_key(&self) -> String {
-        format!("{}::{}", self.target_name, self.law_name)
+        match self.property_kind {
+            PropertyKind::ContractLaw | PropertyKind::UserTheorem => {
+                format!("{}::{}", self.target_name, self.law_name)
+            }
+            PropertyKind::ContractEnsures => {
+                format!("{}::ensures::{}", self.target_name, self.law_name)
+            }
+            PropertyKind::AdapterOk => format!("{}::adapter_ok", self.target_name),
+            PropertyKind::CheckerSoundness => {
+                format!("{}::checker_soundness::{}", self.target_name, self.law_name)
+            }
+        }
     }
 
     /// Canonical qualified obligation identifier distinguishing kind, contract version, law, and target.
     pub fn display_id(&self) -> String {
         let mut s = match self.property_kind {
             PropertyKind::ContractLaw => "law:".to_string(),
+            PropertyKind::ContractEnsures => "ensures:".to_string(),
+            PropertyKind::AdapterOk => "adapter_ok:".to_string(),
+            PropertyKind::CheckerSoundness => "checker_soundness:".to_string(),
             PropertyKind::UserTheorem => "theorem:".to_string(),
         };
         s.push_str(&self.contract_name);
@@ -312,8 +333,10 @@ impl ObligationId {
             s.push('@');
             s.push_str(cv);
         }
-        s.push('/');
-        s.push_str(&self.law_name);
+        if !self.law_name.is_empty() {
+            s.push('/');
+            s.push_str(&self.law_name);
+        }
         s.push('@');
         s.push_str(&self.target_name);
         if let Some(tv) = &self.target_version {
@@ -356,6 +379,8 @@ pub struct UniversalCertificate {
     pub scope: String,
     pub assumptions: Vec<String>,
     pub rules_used: Vec<String>,
+    #[serde(default)]
+    pub proof_source: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -2577,11 +2602,11 @@ pub fn check_proof_against_obligations(
 
     for ob in obligations {
         let ob_label = ob.id.display_id();
-        if ob.id.property_kind != PropertyKind::ContractLaw {
+        if ob.id.property_kind == PropertyKind::UserTheorem {
             return Err(KernelError::ProofRejected {
                 theorem: ob_label,
                 reason: format!(
-                    "ProofObligation must have kind ContractLaw, got {}",
+                    "ProofObligation must be a source obligation kind (ContractLaw, ContractEnsures, AdapterOk, or CheckerSoundness), got {}",
                     ob.id.property_kind
                 ),
             });
@@ -2831,15 +2856,16 @@ pub fn check_proof_against_obligations(
             if let Some(&(ob, ob_digest)) = matching_obs.first() {
                 if !props_alpha_eq(&closed_proved, &ob.goal) {
                     return Err(checker.reject(format!(
-                        "theorem '{}' proved proposition does not match contract law obligation '{}': expected {}, proved {}",
+                        "theorem '{}' proved proposition does not match {} obligation '{}': expected {}, proved {}",
                         thm.theorem_id,
+                        ob.id.property_kind,
                         ob.id.display_id(),
                         format_prop(&ob.goal, &base_pretty_env, &BTreeMap::new()),
                         format_prop(&closed_proved, &ext_pretty_env, &var_names),
                     )));
                 }
                 (
-                    PropertyKind::ContractLaw,
+                    ob.id.property_kind,
                     Some(ob.id.clone()),
                     Some(ob_digest.clone()),
                     format_prop(&closed_proved, &base_pretty_env, &var_names),
@@ -2879,6 +2905,7 @@ pub fn check_proof_against_obligations(
             scope: "UniversalProved".to_string(),
             assumptions,
             rules_used: checker.rules_used.into_iter().collect(),
+            proof_source: Some("vpf".to_string()),
         });
     }
 
@@ -7097,6 +7124,9 @@ pub fn compute_obligation_digest(env: &AdmittedEnv, obligation: &ProofObligation
     buf.push(match obligation.id.property_kind {
         PropertyKind::ContractLaw => 0,
         PropertyKind::UserTheorem => 1,
+        PropertyKind::ContractEnsures => 2,
+        PropertyKind::AdapterOk => 3,
+        PropertyKind::CheckerSoundness => 4,
     });
     push_bytes(&mut buf, obligation.id.target_name.as_bytes());
     match &obligation.id.target_version {

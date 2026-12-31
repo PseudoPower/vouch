@@ -7,7 +7,9 @@ use num_traits::{Signed, ToPrimitive, Zero};
 use serde::{Deserialize, Serialize};
 
 use vouch_front::sema::{ContractId, FnRole, LawId};
-use vouch_sir::{DecisionCase, SirContract, SirFunction, SirLaw, SirModule, SirParam};
+use vouch_sir::{
+    DecisionCase, DecisionExpect, SirContract, SirFunction, SirLaw, SirModule, SirParam,
+};
 
 use crate::{
     CheckFinding, CheckReport, FailureDetail, InputDomainSpec, SamplingProfile, SearchBudget,
@@ -1117,21 +1119,58 @@ fn test_contract_or_fn_reproduction(
             if dec_args != contract_args {
                 continue;
             }
-            let exp_val =
-                evaluate_expr_with_locals(module, &dec.expect, &empty, fuel_per_eval, None).ok()?;
-            if actual != exp_val {
-                return Some(FailureDetail {
-                    kind: "DecisionMismatch",
-                    condition: format!("decision {}", dec.name),
-                    input: input_map,
-                    actual_output: Some(actual.clone()),
-                    expected_output: Some(exp_val),
-                    raw_return: is_via.then_some(via_out.raw_return),
-                    inout_after: is_via.then_some(via_out.inout_after),
-                    adapter_ok: is_via.then_some(true),
-                    projected_output: is_via.then_some(actual),
-                    span: dec.span,
-                });
+            match &dec.expect {
+                DecisionExpect::Exact(exp_expr) => {
+                    let exp_val =
+                        evaluate_expr_with_locals(module, exp_expr, &empty, fuel_per_eval, None)
+                            .ok()?;
+                    if actual != exp_val {
+                        return Some(FailureDetail {
+                            kind: "DecisionMismatch",
+                            condition: format!("decision {}", dec.name),
+                            input: input_map,
+                            actual_output: Some(actual.clone()),
+                            expected_output: Some(exp_val),
+                            raw_return: is_via.then_some(via_out.raw_return),
+                            inout_after: is_via.then_some(via_out.inout_after),
+                            adapter_ok: is_via.then_some(true),
+                            projected_output: is_via.then_some(actual),
+                            span: dec.span,
+                        });
+                    }
+                }
+                DecisionExpect::Where {
+                    binder_id,
+                    predicate,
+                    ..
+                } => {
+                    let mut pred_locals = BTreeMap::new();
+                    pred_locals.insert(*binder_id, actual.clone());
+                    let passed = matches!(
+                        evaluate_expr_with_locals(
+                            module,
+                            predicate,
+                            &pred_locals,
+                            fuel_per_eval,
+                            None,
+                        ),
+                        Ok(SirValue::Bool(true))
+                    );
+                    if !passed {
+                        return Some(FailureDetail {
+                            kind: "DecisionMismatch",
+                            condition: format!("decision {}", dec.name),
+                            input: input_map,
+                            actual_output: Some(actual.clone()),
+                            expected_output: None,
+                            raw_return: is_via.then_some(via_out.raw_return),
+                            inout_after: is_via.then_some(via_out.inout_after),
+                            adapter_ok: is_via.then_some(true),
+                            projected_output: is_via.then_some(actual),
+                            span: dec.span,
+                        });
+                    }
+                }
             }
         }
         return None;
@@ -1678,21 +1717,57 @@ pub(crate) fn replay_corpus_case(
             }
         }
         if ok && dec_args == contract_args {
-            let exp_val =
-                evaluate_expr_with_locals(module, &dec.expect, &empty, fuel_per_eval, None)?;
-            if actual != exp_val {
-                return Ok(Some(FailureDetail {
-                    kind: "DecisionMismatch",
-                    condition: format!("decision {}", dec.name),
-                    input: input_map,
-                    actual_output: Some(actual.clone()),
-                    expected_output: Some(exp_val),
-                    raw_return: is_via.then_some(via_out.raw_return),
-                    inout_after: is_via.then_some(via_out.inout_after),
-                    adapter_ok: is_via.then_some(true),
-                    projected_output: is_via.then_some(actual),
-                    span: dec.span,
-                }));
+            match &dec.expect {
+                DecisionExpect::Exact(exp_expr) => {
+                    let exp_val =
+                        evaluate_expr_with_locals(module, exp_expr, &empty, fuel_per_eval, None)?;
+                    if actual != exp_val {
+                        return Ok(Some(FailureDetail {
+                            kind: "DecisionMismatch",
+                            condition: format!("decision {}", dec.name),
+                            input: input_map,
+                            actual_output: Some(actual.clone()),
+                            expected_output: Some(exp_val),
+                            raw_return: is_via.then_some(via_out.raw_return),
+                            inout_after: is_via.then_some(via_out.inout_after),
+                            adapter_ok: is_via.then_some(true),
+                            projected_output: is_via.then_some(actual),
+                            span: dec.span,
+                        }));
+                    }
+                }
+                DecisionExpect::Where {
+                    binder_id,
+                    predicate,
+                    ..
+                } => {
+                    let mut pred_locals = BTreeMap::new();
+                    pred_locals.insert(*binder_id, actual.clone());
+                    let passed = matches!(
+                        evaluate_expr_with_locals(
+                            module,
+                            predicate,
+                            &pred_locals,
+                            fuel_per_eval,
+                            None,
+                        ),
+                        Ok(SirValue::Bool(true))
+                    );
+                    if !passed {
+                        return Ok(Some(FailureDetail {
+                            kind: "DecisionMismatch",
+                            condition: format!("decision {}", dec.name),
+                            input: input_map,
+                            actual_output: Some(actual.clone()),
+                            expected_output: None,
+                            raw_return: is_via.then_some(via_out.raw_return),
+                            inout_after: is_via.then_some(via_out.inout_after),
+                            adapter_ok: is_via.then_some(true),
+                            projected_output: is_via.then_some(actual),
+                            span: dec.span,
+                        }));
+                    }
+                }
             }
         }
     }

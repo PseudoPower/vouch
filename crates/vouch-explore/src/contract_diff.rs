@@ -2,10 +2,10 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use vouch_sir::{SirContract, SirModule};
+use vouch_sir::{DecisionExpect, SirContract, SirModule};
 
 use crate::{
-    InputDomainSpec, OutputDomainSpec, SearchBudget, SirEvalError, SirValue,
+    InputDomainSpec, OutputDomainSpec, PreDecision, SearchBudget, SirEvalError, SirValue,
     eval_pointwise_relation, evaluate_expr_with_locals, remap_sir_value_for_module,
 };
 
@@ -63,11 +63,11 @@ pub struct ContractDiffReport {
     pub omitted_cross_laws_new: Vec<String>,
 }
 
-fn eval_contract_decisions(
-    module: &SirModule,
+fn eval_contract_decisions<'a>(
+    module: &'a SirModule,
     contract: &SirContract,
     fuel_per_eval: u64,
-) -> Result<Vec<(Vec<SirValue>, SirValue)>, SirEvalError> {
+) -> Result<Vec<PreDecision<'a>>, SirEvalError> {
     let mut out = Vec::new();
     let empty = BTreeMap::new();
     for &did in &contract.decisions {
@@ -82,8 +82,24 @@ fn eval_contract_decisions(
                     None,
                 )?);
             }
-            let dexp = evaluate_expr_with_locals(module, &dec.expect, &empty, fuel_per_eval, None)?;
-            out.push((dinps, dexp));
+            match &dec.expect {
+                DecisionExpect::Exact(exp_expr) => {
+                    let dexp =
+                        evaluate_expr_with_locals(module, exp_expr, &empty, fuel_per_eval, None)?;
+                    out.push(PreDecision::Exact(dinps, dexp));
+                }
+                DecisionExpect::Where {
+                    binder_id,
+                    predicate,
+                    ..
+                } => {
+                    out.push(PreDecision::Where {
+                        inputs: dinps,
+                        binder_id: *binder_id,
+                        predicate,
+                    });
+                }
+            }
         }
     }
     Ok(out)

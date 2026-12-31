@@ -5,7 +5,7 @@ pub mod proof;
 pub mod types;
 
 pub use admit::admit_env;
-pub use eval::{check_eval_eq, eval_closed};
+pub use eval::{check_eval_eq, check_eval_pred, eval_closed};
 pub use pretty::{format_def, format_prop, format_term};
 pub use proof::*;
 pub use types::*;
@@ -377,7 +377,7 @@ mod tests {
     fn map_remove_semantics_pretty_serde_and_admit() {
         use std::collections::BTreeMap;
 
-        assert_eq!(VCL_VERSION, "vcl-k1-v2");
+        assert_eq!(VCL_VERSION, "vcl-k2-v1");
 
         let ledger_ty = VclType::Map(Box::new(VclType::U64), Box::new(VclType::Int));
         let remove_def = VclDef {
@@ -1321,7 +1321,7 @@ mod tests {
             rhs: expected_rhs.clone(),
         };
         let cert = check_eval_eq(&env, &ok_goal, 500).expect("batch_ok passes DEC-003");
-        assert_eq!(cert.vcl_version, "vcl-k1-v2");
+        assert_eq!(cert.vcl_version, "vcl-k2-v1");
         assert_eq!(
             cert.canonical_value,
             VclValue::Tuple(vec![VclValue::Bool(true), outcome_reject_val.clone()])
@@ -1653,7 +1653,7 @@ mod tests {
         let certs = check_proof(&env, &proof_mod, 1000).expect("abs_ok proof must verify");
         assert_eq!(certs.len(), 1);
         let cert = &certs[0];
-        assert_eq!(cert.vcl_version, "vcl-k1-v2");
+        assert_eq!(cert.vcl_version, "vcl-k2-v1");
         assert_eq!(cert.theorem_id, "abs_ok::nonneg");
         assert_eq!(cert.target_def, DefId(0));
         assert_eq!(cert.target_name, "abs_ok");
@@ -6074,7 +6074,7 @@ mod tests {
             check_proof_against_obligations(&env, std::slice::from_ref(&ob_x), &good_pm, 1000)
                 .expect("matching ContractLaw proof must verify");
         assert_eq!(certs.len(), 1);
-        assert_eq!(certs[0].vcl_version, "vcl-k1-v2");
+        assert_eq!(certs[0].vcl_version, "vcl-k2-v1");
         assert_eq!(certs[0].property_kind, PropertyKind::ContractLaw);
         assert_eq!(certs[0].obligation_id.as_ref(), Some(&ob_id));
         assert_eq!(
@@ -7393,5 +7393,1276 @@ mod tests {
         )
         .unwrap();
         assert_eq!(v_norm, VclValue::Int(BigInt::from(DEPTH)));
+    }
+
+    #[test]
+    fn k2_0_eval_pred_and_t47_transitive_ban() {
+        let x = VarId(0);
+        let res = VarId(100);
+
+        let target = VclDef {
+            id: DefId(0),
+            name: "target".into(),
+            version: Some("v1".into()),
+            origin: None,
+            params: vec![(x, "x".into(), VclType::Int)],
+            ret_ty: VclType::Int,
+            requires: None,
+            body: bin(VclBinOp::Add, VclTerm::var(x), VclTerm::int_lit(3)),
+        };
+        let helper_calls_target = VclDef {
+            id: DefId(1),
+            name: "helper_calls_target".into(),
+            version: None,
+            origin: None,
+            params: vec![(x, "x".into(), VclType::Int)],
+            ret_ty: VclType::Int,
+            requires: None,
+            body: VclTerm::Call {
+                callee: DefId(0),
+                args: vec![VclTerm::var(x)],
+                origin: None,
+            },
+        };
+        let wrapper_calls_helper = VclDef {
+            id: DefId(2),
+            name: "wrapper_calls_helper".into(),
+            version: None,
+            origin: None,
+            params: vec![(x, "x".into(), VclType::Int)],
+            ret_ty: VclType::Int,
+            requires: None,
+            body: VclTerm::Call {
+                callee: DefId(1),
+                args: vec![VclTerm::var(x)],
+                origin: None,
+            },
+        };
+        let req_refs_target = VclDef {
+            id: DefId(3),
+            name: "req_refs_target".into(),
+            version: None,
+            origin: None,
+            params: vec![(x, "x".into(), VclType::Int)],
+            ret_ty: VclType::Int,
+            requires: Some(bin(
+                VclBinOp::Eq,
+                VclTerm::Call {
+                    callee: DefId(0),
+                    args: vec![VclTerm::var(x)],
+                    origin: None,
+                },
+                VclTerm::int_lit(4),
+            )),
+            body: VclTerm::int_lit(4),
+        };
+        let indep_check = VclDef {
+            id: DefId(4),
+            name: "indep_check".into(),
+            version: None,
+            origin: None,
+            params: vec![(x, "x".into(), VclType::Int)],
+            ret_ty: VclType::Bool,
+            requires: None,
+            body: bin(VclBinOp::Eq, VclTerm::var(x), VclTerm::int_lit(4)),
+        };
+        let target_adapter_ok = VclDef {
+            id: DefId(5),
+            name: "target$adapter_ok".into(),
+            version: None,
+            origin: None,
+            params: vec![(x, "x".into(), VclType::Int)],
+            ret_ty: VclType::Bool,
+            requires: None,
+            body: VclTerm::bool_lit(true),
+        };
+        let target_obs = VclDef {
+            id: DefId(6),
+            name: "target$obs".into(),
+            version: None,
+            origin: None,
+            params: vec![(x, "x".into(), VclType::Int)],
+            ret_ty: VclType::Int,
+            requires: None,
+            body: VclTerm::Call {
+                callee: DefId(0),
+                args: vec![VclTerm::var(x)],
+                origin: None,
+            },
+        };
+        let target_dec_eval = VclDef {
+            id: DefId(7),
+            name: "target$dec_eval".into(),
+            version: Some("v1".into()),
+            origin: None,
+            params: vec![(x, "x".into(), VclType::Int)],
+            ret_ty: VclType::Tuple(vec![VclType::Bool, VclType::Int]),
+            requires: None,
+            body: VclTerm::TupleLit {
+                items: vec![
+                    VclTerm::Call {
+                        callee: DefId(5),
+                        args: vec![VclTerm::var(x)],
+                        origin: None,
+                    },
+                    VclTerm::Call {
+                        callee: DefId(6),
+                        args: vec![VclTerm::var(x)],
+                        origin: None,
+                    },
+                ],
+                origin: None,
+            },
+        };
+
+        let env = admit_env(&VclEnv {
+            defs: vec![
+                target,
+                helper_calls_target,
+                wrapper_calls_helper,
+                req_refs_target,
+                indep_check,
+                target_adapter_ok,
+                target_obs,
+                target_dec_eval,
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+
+        let mk_pred_goal = |target_def: DefId, predicate: VclTerm| VclPredGoal {
+            goal_id: "pred_goal".into(),
+            target_def,
+            expected_target_version: Some("v1".into()),
+            expected_target_digest: Some(env.get(target_def).unwrap().digest.clone()),
+            lhs: VclTerm::Call {
+                callee: target_def,
+                args: vec![VclTerm::int_lit(1)],
+                origin: None,
+            },
+            result_var: res,
+            predicate,
+        };
+
+        // 1. Positive predicate goal passes and records target's canonical value.
+        let ok_pred = VclTerm::and_short_circuit(
+            bin(VclBinOp::Gt, VclTerm::var(res), VclTerm::int_lit(0)),
+            VclTerm::Call {
+                callee: DefId(4),
+                args: vec![VclTerm::var(res)],
+                origin: None,
+            },
+            None,
+        );
+        let cert = check_eval_pred(&env, &mk_pred_goal(DefId(0), ok_pred.clone()), 1_000)
+            .expect("valid expect_where predicate must verify");
+        assert_eq!(cert.vcl_version, VCL_VERSION);
+        assert_eq!(cert.vcl_version, "vcl-k2-v1");
+        assert_eq!(cert.target_def, DefId(0));
+        assert_eq!(cert.target_name, "target");
+        assert_eq!(cert.target_version.as_deref(), Some("v1"));
+        assert_eq!(cert.target_digest, env.get(DefId(0)).unwrap().digest);
+        assert_eq!(cert.env_digest, env.env_digest());
+        assert_eq!(cert.canonical_value, VclValue::Int(BigInt::from(4)));
+        assert!(cert.lhs_steps > 0);
+        assert!(cert.rhs_steps > 0);
+
+        // 2. Predicate evaluating to false is rejected with EvalNotEqual(false, true).
+        let false_pred = bin(VclBinOp::Gt, VclTerm::var(res), VclTerm::int_lit(10));
+        let err = check_eval_pred(&env, &mk_pred_goal(DefId(0), false_pred), 1_000).unwrap_err();
+        assert_eq!(
+            err,
+            KernelError::EvalNotEqual {
+                goal_id: "pred_goal".into(),
+                lhs_value: Box::new(VclValue::Bool(false)),
+                rhs_value: Box::new(VclValue::Bool(true)),
+            }
+        );
+
+        // 3. Non-Bool predicate is rejected with TypeMismatch.
+        assert!(matches!(
+            check_eval_pred(&env, &mk_pred_goal(DefId(0), VclTerm::var(res)), 1_000),
+            Err(KernelError::TypeMismatch { .. })
+        ));
+
+        // 4. Version/digest mismatch and non-direct lhs are rejected with GoalBindingMismatch.
+        let mut bad_ver = mk_pred_goal(DefId(0), ok_pred.clone());
+        bad_ver.expected_target_version = Some("v2".into());
+        assert!(matches!(
+            check_eval_pred(&env, &bad_ver, 1_000),
+            Err(KernelError::GoalBindingMismatch { .. })
+        ));
+        let mut bad_digest = mk_pred_goal(DefId(0), ok_pred.clone());
+        bad_digest.expected_target_digest = Some("deadbeef".into());
+        assert!(matches!(
+            check_eval_pred(&env, &bad_digest, 1_000),
+            Err(KernelError::GoalBindingMismatch { .. })
+        ));
+        let mut bad_lhs = mk_pred_goal(DefId(0), ok_pred);
+        bad_lhs.lhs = VclTerm::int_lit(4);
+        assert!(matches!(
+            check_eval_pred(&env, &bad_lhs, 1_000),
+            Err(KernelError::GoalBindingMismatch { .. })
+        ));
+
+        // 5. T47 self-reference ban on predicate: direct, transitive, combinator callback, requires.
+        let direct_self = bin(
+            VclBinOp::Eq,
+            VclTerm::var(res),
+            VclTerm::Call {
+                callee: DefId(0),
+                args: vec![VclTerm::int_lit(1)],
+                origin: None,
+            },
+        );
+        let transitive_self = bin(
+            VclBinOp::Eq,
+            VclTerm::var(res),
+            VclTerm::Call {
+                callee: DefId(2),
+                args: vec![VclTerm::int_lit(1)],
+                origin: None,
+            },
+        );
+        let callback_self = bin(
+            VclBinOp::Eq,
+            VclTerm::var(res),
+            VclTerm::Container {
+                op: VclContainerOp::ListSumInt {
+                    list: Box::new(VclTerm::ListMap {
+                        list: Box::new(VclTerm::ListLit {
+                            elem_ty: VclType::Int,
+                            items: vec![VclTerm::int_lit(1)],
+                            origin: None,
+                        }),
+                        map_def: DefId(1),
+                        env_args: vec![],
+                        origin: None,
+                    }),
+                },
+                origin: None,
+            },
+        );
+        let requires_self = bin(
+            VclBinOp::Eq,
+            VclTerm::var(res),
+            VclTerm::Call {
+                callee: DefId(3),
+                args: vec![VclTerm::int_lit(1)],
+                origin: None,
+            },
+        );
+        for bad_pred in [direct_self, transitive_self, callback_self, requires_self] {
+            assert!(matches!(
+                check_eval_pred(&env, &mk_pred_goal(DefId(0), bad_pred), 1_000),
+                Err(KernelError::GoalBindingMismatch { .. })
+            ));
+        }
+
+        // 6. Via wrapper (`target$dec_eval`) forbids `target`, `target$adapter_ok`, `target$obs`.
+        for via_bad_pred in [
+            bin(
+                VclBinOp::Eq,
+                VclTerm::TupleProj {
+                    tuple: Box::new(VclTerm::var(res)),
+                    index: 1,
+                    origin: None,
+                },
+                VclTerm::Call {
+                    callee: DefId(0),
+                    args: vec![VclTerm::int_lit(1)],
+                    origin: None,
+                },
+            ),
+            bin(
+                VclBinOp::Eq,
+                VclTerm::TupleProj {
+                    tuple: Box::new(VclTerm::var(res)),
+                    index: 0,
+                    origin: None,
+                },
+                VclTerm::Call {
+                    callee: DefId(5),
+                    args: vec![VclTerm::int_lit(1)],
+                    origin: None,
+                },
+            ),
+            bin(
+                VclBinOp::Eq,
+                VclTerm::TupleProj {
+                    tuple: Box::new(VclTerm::var(res)),
+                    index: 1,
+                    origin: None,
+                },
+                VclTerm::Call {
+                    callee: DefId(6),
+                    args: vec![VclTerm::int_lit(1)],
+                    origin: None,
+                },
+            ),
+        ] {
+            assert!(matches!(
+                check_eval_pred(&env, &mk_pred_goal(DefId(7), via_bad_pred), 1_000),
+                Err(KernelError::GoalBindingMismatch { .. })
+            ));
+        }
+
+        // Independent predicate on via wrapper verifies and binds `(true, 4)`.
+        let ok_via_pred = VclTerm::and_short_circuit(
+            VclTerm::TupleProj {
+                tuple: Box::new(VclTerm::var(res)),
+                index: 0,
+                origin: None,
+            },
+            VclTerm::Call {
+                callee: DefId(4),
+                args: vec![VclTerm::TupleProj {
+                    tuple: Box::new(VclTerm::var(res)),
+                    index: 1,
+                    origin: None,
+                }],
+                origin: None,
+            },
+            None,
+        );
+        let via_cert = check_eval_pred(&env, &mk_pred_goal(DefId(7), ok_via_pred), 1_000)
+            .expect("independent via predicate must verify");
+        assert_eq!(
+            via_cert.canonical_value,
+            VclValue::Tuple(vec![VclValue::Bool(true), VclValue::Int(BigInt::from(4))])
+        );
+    }
+
+    #[test]
+    fn k2_0_property_kinds_and_obligation_binding() {
+        let x = VarId(1);
+        let y = VarId(2);
+        let z = VarId(3);
+
+        // DefId(0): cand(x: Int) -> Int := x
+        let cand_def = VclDef {
+            id: DefId(0),
+            name: "cand".into(),
+            version: Some("v1".into()),
+            origin: None,
+            params: vec![(x, "x".into(), VclType::Int)],
+            ret_ty: VclType::Int,
+            requires: None,
+            body: VclTerm::var(x),
+        };
+        // DefId(1): cand$adapter_ok(x: Int) -> Bool := true
+        let adapter_ok_def = VclDef {
+            id: DefId(1),
+            name: "cand$adapter_ok".into(),
+            version: None,
+            origin: None,
+            params: vec![(x, "x".into(), VclType::Int)],
+            ret_ty: VclType::Bool,
+            requires: None,
+            body: VclTerm::bool_lit(true),
+        };
+        // DefId(2): witness(x: Int, y: Int) -> Bool := y == x
+        let witness_def = VclDef {
+            id: DefId(2),
+            name: "witness".into(),
+            version: None,
+            origin: None,
+            params: vec![(x, "x".into(), VclType::Int), (y, "y".into(), VclType::Int)],
+            ret_ty: VclType::Bool,
+            requires: None,
+            body: bin(VclBinOp::Eq, VclTerm::var(y), VclTerm::var(x)),
+        };
+
+        let env = admit_env(&VclEnv {
+            defs: vec![cand_def, adapter_ok_def, witness_def],
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Check Display for every PropertyKind variant.
+        assert_eq!(PropertyKind::ContractLaw.to_string(), "ContractLaw");
+        assert_eq!(PropertyKind::ContractEnsures.to_string(), "ContractEnsures");
+        assert_eq!(PropertyKind::AdapterOk.to_string(), "AdapterOk");
+        assert_eq!(
+            PropertyKind::CheckerSoundness.to_string(),
+            "CheckerSoundness"
+        );
+        assert_eq!(PropertyKind::UserTheorem.to_string(), "UserTheorem");
+
+        let law_id = ObligationId {
+            property_kind: PropertyKind::ContractLaw,
+            target_name: "cand".into(),
+            target_version: Some("v1".into()),
+            contract_name: "id_c".into(),
+            contract_version: Some("v1".into()),
+            law_name: "ensures_0".into(),
+        };
+        let ensures_id = ObligationId {
+            property_kind: PropertyKind::ContractEnsures,
+            target_name: "cand".into(),
+            target_version: Some("v1".into()),
+            contract_name: "id_c".into(),
+            contract_version: Some("v1".into()),
+            law_name: "ensures_0".into(),
+        };
+        let adapter_id = ObligationId {
+            property_kind: PropertyKind::AdapterOk,
+            target_name: "cand".into(),
+            target_version: Some("v1".into()),
+            contract_name: "id_c".into(),
+            contract_version: Some("v1".into()),
+            law_name: String::new(),
+        };
+        let checker_id = ObligationId {
+            property_kind: PropertyKind::CheckerSoundness,
+            target_name: "cand".into(),
+            target_version: Some("v1".into()),
+            contract_name: "id_c".into(),
+            contract_version: Some("v1".into()),
+            law_name: "ensures_0".into(),
+        };
+        let user_id = ObligationId {
+            property_kind: PropertyKind::UserTheorem,
+            target_name: "cand".into(),
+            target_version: Some("v1".into()),
+            contract_name: "id_c".into(),
+            contract_version: Some("v1".into()),
+            law_name: "ensures_0".into(),
+        };
+
+        assert_eq!(law_id.display_id(), "law:id_c@v1/ensures_0@cand@v1");
+        assert_eq!(ensures_id.display_id(), "ensures:id_c@v1/ensures_0@cand@v1");
+        assert_eq!(adapter_id.display_id(), "adapter_ok:id_c@v1@cand@v1");
+        assert_eq!(
+            checker_id.display_id(),
+            "checker_soundness:id_c@v1/ensures_0@cand@v1"
+        );
+        assert_eq!(user_id.display_id(), "theorem:id_c@v1/ensures_0@cand@v1");
+
+        assert_eq!(law_id.theorem_key(), "cand::ensures_0");
+        assert_eq!(ensures_id.theorem_key(), "cand::ensures::ensures_0");
+        assert_eq!(adapter_id.theorem_key(), "cand::adapter_ok");
+        assert_eq!(
+            checker_id.theorem_key(),
+            "cand::checker_soundness::ensures_0"
+        );
+        assert_eq!(user_id.theorem_key(), "cand::ensures_0");
+
+        let ensures_goal = VclProp::Forall {
+            var: x,
+            ty: VclType::Int,
+            body: Box::new(VclProp::Eq(
+                VclTerm::Call {
+                    callee: DefId(0),
+                    args: vec![VclTerm::var(x)],
+                    origin: None,
+                },
+                VclTerm::var(x),
+            )),
+        };
+        let adapter_goal = VclProp::Forall {
+            var: x,
+            ty: VclType::Int,
+            body: Box::new(VclProp::BoolTrue(VclTerm::Call {
+                callee: DefId(1),
+                args: vec![VclTerm::var(x)],
+                origin: None,
+            })),
+        };
+        let checker_goal = VclProp::Forall {
+            var: x,
+            ty: VclType::Int,
+            body: Box::new(VclProp::Forall {
+                var: y,
+                ty: VclType::Int,
+                body: Box::new(VclProp::Implies(
+                    Box::new(VclProp::BoolTrue(VclTerm::Call {
+                        callee: DefId(2),
+                        args: vec![VclTerm::var(x), VclTerm::var(y)],
+                        origin: None,
+                    })),
+                    Box::new(VclProp::BoolTrue(VclTerm::Call {
+                        callee: DefId(2),
+                        args: vec![VclTerm::var(x), VclTerm::var(y)],
+                        origin: None,
+                    })),
+                )),
+            }),
+        };
+
+        let ob_law_same_goal = ProofObligation {
+            id: law_id.clone(),
+            target_def: DefId(0),
+            goal: ensures_goal.clone(),
+        };
+        let ob_ensures = ProofObligation {
+            id: ensures_id.clone(),
+            target_def: DefId(0),
+            goal: ensures_goal,
+        };
+        let ob_adapter = ProofObligation {
+            id: adapter_id.clone(),
+            target_def: DefId(0),
+            goal: adapter_goal,
+        };
+        let ob_checker = ProofObligation {
+            id: checker_id.clone(),
+            target_def: DefId(0),
+            goal: checker_goal,
+        };
+
+        // Even with identical goal and law_name, distinct PropertyKind yields distinct digest!
+        let d_law = compute_obligation_digest(&env, &ob_law_same_goal);
+        let d_ensures = compute_obligation_digest(&env, &ob_ensures);
+        let d_adapter = compute_obligation_digest(&env, &ob_adapter);
+        let d_checker = compute_obligation_digest(&env, &ob_checker);
+        assert_ne!(d_law, d_ensures);
+        assert_ne!(d_ensures, d_adapter);
+        assert_ne!(d_ensures, d_checker);
+        assert_ne!(d_adapter, d_checker);
+
+        // UserTheorem is rejected as a ProofObligation input.
+        let bad_user_ob = ProofObligation {
+            id: user_id,
+            target_def: DefId(0),
+            goal: ob_ensures.goal.clone(),
+        };
+        let empty_pm = ProofModule {
+            module_name: "empty".into(),
+            helper_defs: vec![],
+            lemmas: vec![],
+            theorems: vec![],
+        };
+        assert!(matches!(
+            check_proof_against_obligations(&env, &[bad_user_ob], &empty_pm, 1_000),
+            Err(KernelError::ProofRejected { .. })
+        ));
+
+        // Prove ContractEnsures (via theorem_key), AdapterOk (via theorem_key),
+        // and CheckerSoundness (via display_id) simultaneously!
+        let obligations = vec![ob_ensures.clone(), ob_adapter.clone(), ob_checker.clone()];
+        let pm = ProofModule {
+            module_name: "k2_obligations".into(),
+            helper_defs: vec![],
+            lemmas: vec![],
+            theorems: vec![
+                TheoremDecl {
+                    theorem_id: ensures_id.theorem_key(),
+                    target_def: DefId(0),
+                    expected_target_digest: None,
+                    params: vec![(z, "z".into(), VclType::Int)],
+                    statement: VclProp::Eq(
+                        VclTerm::Call {
+                            callee: DefId(0),
+                            args: vec![VclTerm::var(z)],
+                            origin: None,
+                        },
+                        VclTerm::var(z),
+                    ),
+                    proof: ProofStep::DefUnfold {
+                        callee: DefId(0),
+                        args: vec![VclTerm::var(z)],
+                        precond_proofs: vec![],
+                    },
+                },
+                TheoremDecl {
+                    theorem_id: adapter_id.theorem_key(),
+                    target_def: DefId(0),
+                    expected_target_digest: None,
+                    params: vec![(z, "z".into(), VclType::Int)],
+                    statement: VclProp::BoolTrue(VclTerm::Call {
+                        callee: DefId(1),
+                        args: vec![VclTerm::var(z)],
+                        origin: None,
+                    }),
+                    proof: ProofStep::BoolTrueIntro(Box::new(ProofStep::DefUnfold {
+                        callee: DefId(1),
+                        args: vec![VclTerm::var(z)],
+                        precond_proofs: vec![],
+                    })),
+                },
+                TheoremDecl {
+                    theorem_id: checker_id.display_id(),
+                    target_def: DefId(0),
+                    expected_target_digest: None,
+                    params: vec![(x, "x".into(), VclType::Int), (y, "y".into(), VclType::Int)],
+                    statement: VclProp::Implies(
+                        Box::new(VclProp::BoolTrue(VclTerm::Call {
+                            callee: DefId(2),
+                            args: vec![VclTerm::var(x), VclTerm::var(y)],
+                            origin: None,
+                        })),
+                        Box::new(VclProp::BoolTrue(VclTerm::Call {
+                            callee: DefId(2),
+                            args: vec![VclTerm::var(x), VclTerm::var(y)],
+                            origin: None,
+                        })),
+                    ),
+                    proof: ProofStep::ImplIntro {
+                        hyp_name: "h_w".into(),
+                        antecedent: VclProp::BoolTrue(VclTerm::Call {
+                            callee: DefId(2),
+                            args: vec![VclTerm::var(x), VclTerm::var(y)],
+                            origin: None,
+                        }),
+                        body: Box::new(ProofStep::Assume("h_w".into())),
+                    },
+                },
+            ],
+        };
+
+        let certs = check_proof_against_obligations(&env, &obligations, &pm, 1_000)
+            .expect("ContractEnsures, AdapterOk, and CheckerSoundness must all verify");
+        assert_eq!(certs.len(), 3);
+
+        assert_eq!(certs[0].vcl_version, "vcl-k2-v1");
+        assert_eq!(certs[0].property_kind, PropertyKind::ContractEnsures);
+        assert_eq!(certs[0].obligation_id.as_ref(), Some(&ensures_id));
+        assert_eq!(
+            certs[0].obligation_digest.as_deref(),
+            Some(d_ensures.as_str())
+        );
+        assert_eq!(certs[0].proof_source.as_deref(), Some("vpf"));
+
+        assert_eq!(certs[1].property_kind, PropertyKind::AdapterOk);
+        assert_eq!(certs[1].obligation_id.as_ref(), Some(&adapter_id));
+        assert_eq!(
+            certs[1].obligation_digest.as_deref(),
+            Some(d_adapter.as_str())
+        );
+        assert_eq!(certs[1].proof_source.as_deref(), Some("vpf"));
+
+        assert_eq!(certs[2].property_kind, PropertyKind::CheckerSoundness);
+        assert_eq!(certs[2].obligation_id.as_ref(), Some(&checker_id));
+        assert_eq!(
+            certs[2].obligation_digest.as_deref(),
+            Some(d_checker.as_str())
+        );
+        assert_eq!(certs[2].proof_source.as_deref(), Some("vpf"));
+
+        // Verify serde roundtrip AND #[serde(default)] when proof_source is absent.
+        let mut cert_json: serde_json::Value = serde_json::to_value(&certs[0]).unwrap();
+        assert_eq!(cert_json["proof_source"], "vpf");
+        cert_json.as_object_mut().unwrap().remove("proof_source");
+        let decoded_without_source: UniversalCertificate =
+            serde_json::from_value(cert_json).unwrap();
+        assert_eq!(decoded_without_source.proof_source, None);
+
+        // Anti-spoofing (T28): reflexive/mismatched proof claiming ANY non-UserTheorem
+        // obligation key or display_id MUST be rejected.
+        for spoof_id in [
+            ensures_id.theorem_key(),
+            ensures_id.display_id(),
+            adapter_id.theorem_key(),
+            adapter_id.display_id(),
+            checker_id.theorem_key(),
+            checker_id.display_id(),
+        ] {
+            let spoof_pm = ProofModule {
+                module_name: "spoof".into(),
+                helper_defs: vec![],
+                lemmas: vec![],
+                theorems: vec![TheoremDecl {
+                    theorem_id: spoof_id.clone(),
+                    target_def: DefId(0),
+                    expected_target_digest: None,
+                    params: vec![(x, "x".into(), VclType::Int)],
+                    statement: VclProp::Eq(VclTerm::var(x), VclTerm::var(x)),
+                    proof: ProofStep::Refl(VclTerm::var(x)),
+                }],
+            };
+            assert!(
+                matches!(
+                    check_proof_against_obligations(&env, &obligations, &spoof_pm, 1_000),
+                    Err(KernelError::ProofRejected { .. })
+                ),
+                "spoofed theorem '{spoof_id}' must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn k2_0_l1_path_witness_positive_and_invalidation() {
+        let xs = VarId(1);
+        let ys = VarId(2);
+        let v = VarId(3);
+        let xs2 = VarId(4);
+        let p_ret = VarId(10);
+        let p_cont = VarId(11);
+        let p_ret2 = VarId(12);
+        let p_cont2 = VarId(13);
+        let ok_var = VarId(14);
+        let b = VarId(15);
+
+        let list_int = VclType::List(Box::new(VclType::Int));
+
+        // DefId(0): pred_p(xs: List<Int>) -> Bool := list_len(xs) >= 1
+        let pred_p = VclDef {
+            id: DefId(0),
+            name: "pred_p".into(),
+            version: None,
+            origin: None,
+            params: vec![(xs, "xs".into(), list_int.clone())],
+            ret_ty: VclType::Bool,
+            requires: None,
+            body: bin(
+                VclBinOp::Ge,
+                VclTerm::Container {
+                    op: VclContainerOp::ListLen {
+                        list: Box::new(VclTerm::var(xs)),
+                    },
+                    origin: None,
+                },
+                VclTerm::int_lit(1),
+            ),
+        };
+        // DefId(1): pred_q(ys: List<Int>) -> Bool := list_len(ys) >= 2
+        let pred_q = VclDef {
+            id: DefId(1),
+            name: "pred_q".into(),
+            version: None,
+            origin: None,
+            params: vec![(ys, "ys".into(), list_int.clone())],
+            ret_ty: VclType::Bool,
+            requires: None,
+            body: bin(
+                VclBinOp::Ge,
+                VclTerm::Container {
+                    op: VclContainerOp::ListLen {
+                        list: Box::new(VclTerm::var(ys)),
+                    },
+                    origin: None,
+                },
+                VclTerm::int_lit(2),
+            ),
+        };
+        // DefId(2): callee_both(xs, ys) requires pred_p(xs) && pred_q(ys) := list_len(xs) + list_len(ys)
+        let callee_both = VclDef {
+            id: DefId(2),
+            name: "callee_both".into(),
+            version: None,
+            origin: None,
+            params: vec![
+                (xs, "xs".into(), list_int.clone()),
+                (ys, "ys".into(), list_int.clone()),
+            ],
+            ret_ty: VclType::Int,
+            requires: Some(VclTerm::and_short_circuit(
+                VclTerm::Call {
+                    callee: DefId(0),
+                    args: vec![VclTerm::var(xs)],
+                    origin: None,
+                },
+                VclTerm::Call {
+                    callee: DefId(1),
+                    args: vec![VclTerm::var(ys)],
+                    origin: None,
+                },
+                None,
+            )),
+            body: bin(
+                VclBinOp::Add,
+                VclTerm::Container {
+                    op: VclContainerOp::ListLen {
+                        list: Box::new(VclTerm::var(xs)),
+                    },
+                    origin: None,
+                },
+                VclTerm::Container {
+                    op: VclContainerOp::ListLen {
+                        list: Box::new(VclTerm::var(ys)),
+                    },
+                    origin: None,
+                },
+            ),
+        };
+        // DefId(3): callee_p(xs) requires pred_p(xs) := list_len(xs)
+        let callee_p = VclDef {
+            id: DefId(3),
+            name: "callee_p".into(),
+            version: None,
+            origin: None,
+            params: vec![(xs, "xs".into(), list_int.clone())],
+            ret_ty: VclType::Int,
+            requires: Some(VclTerm::Call {
+                callee: DefId(0),
+                args: vec![VclTerm::var(xs)],
+                origin: None,
+            }),
+            body: VclTerm::Container {
+                op: VclContainerOp::ListLen {
+                    list: Box::new(VclTerm::var(xs)),
+                },
+                origin: None,
+            },
+        };
+        // DefId(4): callee_either(xs, ys) requires pred_p(xs) || pred_q(ys) := 1
+        let callee_either = VclDef {
+            id: DefId(4),
+            name: "callee_either".into(),
+            version: None,
+            origin: None,
+            params: vec![
+                (xs, "xs".into(), list_int.clone()),
+                (ys, "ys".into(), list_int.clone()),
+            ],
+            ret_ty: VclType::Int,
+            requires: Some(VclTerm::or_short_circuit(
+                VclTerm::Call {
+                    callee: DefId(0),
+                    args: vec![VclTerm::var(xs)],
+                    origin: None,
+                },
+                VclTerm::Call {
+                    callee: DefId(1),
+                    args: vec![VclTerm::var(ys)],
+                    origin: None,
+                },
+                None,
+            )),
+            body: VclTerm::int_lit(1),
+        };
+        // DefId(5): needs_false(b: Bool) requires !b := 0
+        let needs_false = VclDef {
+            id: DefId(5),
+            name: "needs_false".into(),
+            version: None,
+            origin: None,
+            params: vec![(b, "b".into(), VclType::Bool)],
+            ret_ty: VclType::Int,
+            requires: Some(VclTerm::Unary {
+                op: VclUnaryOp::Not,
+                expr: Box::new(VclTerm::var(b)),
+                origin: None,
+            }),
+            body: VclTerm::int_lit(0),
+        };
+
+        let base_defs = vec![
+            pred_p,
+            pred_q,
+            callee_both,
+            callee_p,
+            callee_either,
+            needs_false,
+        ];
+
+        let early_ret_if =
+            |cond: VclTerm, ret_v: VarId, cont_v: VarId, cont: VclTerm| VclTerm::Match {
+                scrutinee: Box::new(VclTerm::If {
+                    cond: Box::new(cond),
+                    then_branch: Box::new(VclTerm::StepReturn {
+                        ret_ty: VclType::Int,
+                        state_ty: VclType::Unit,
+                        value: Box::new(VclTerm::int_lit(-1)),
+                        origin: None,
+                    }),
+                    else_branch: Box::new(VclTerm::StepContinue {
+                        ret_ty: VclType::Int,
+                        state_ty: VclType::Unit,
+                        state: Box::new(VclTerm::unit_lit()),
+                        origin: None,
+                    }),
+                    origin: None,
+                }),
+                arms: vec![
+                    VclMatchArm {
+                        pattern: VclPattern::StepReturn(Box::new(VclPattern::Bind(ret_v))),
+                        guard: None,
+                        body: VclTerm::var(ret_v),
+                    },
+                    VclMatchArm {
+                        pattern: VclPattern::StepContinue(Box::new(VclPattern::Bind(cont_v))),
+                        guard: None,
+                        body: cont,
+                    },
+                ],
+                origin: None,
+            };
+
+        let p_xs = || VclTerm::Call {
+            callee: DefId(0),
+            args: vec![VclTerm::var(xs)],
+            origin: None,
+        };
+        let q_ys = || VclTerm::Call {
+            callee: DefId(1),
+            args: vec![VclTerm::var(ys)],
+            origin: None,
+        };
+        let not_term = |e: VclTerm| VclTerm::Unary {
+            op: VclUnaryOp::Not,
+            expr: Box::new(e),
+            origin: None,
+        };
+
+        let make_caller_env = |name: &str, params: Vec<(VarId, String, VclType)>, body: VclTerm| {
+            let mut defs = base_defs.clone();
+            defs.push(VclDef {
+                id: DefId(6),
+                name: name.into(),
+                version: None,
+                origin: None,
+                params,
+                ret_ty: VclType::Int,
+                requires: None,
+                body,
+            });
+            VclEnv {
+                defs,
+                ..Default::default()
+            }
+        };
+
+        let xy_params = vec![
+            (xs, "xs".into(), list_int.clone()),
+            (ys, "ys".into(), list_int.clone()),
+        ];
+        let xv_params = vec![
+            (xs, "xs".into(), list_int.clone()),
+            (v, "v".into(), VclType::Int),
+        ];
+
+        // --- T61 Positive cases ---
+        // 1. Separate `if !P(xs) { return -1; }` + `if !Q(ys) { return -1; }` discharges `P(xs) && Q(ys)`.
+        let sep_guards_body = early_ret_if(
+            not_term(p_xs()),
+            p_ret,
+            p_cont,
+            early_ret_if(
+                not_term(q_ys()),
+                p_ret2,
+                p_cont2,
+                VclTerm::Call {
+                    callee: DefId(2),
+                    args: vec![VclTerm::var(xs), VclTerm::var(ys)],
+                    origin: None,
+                },
+            ),
+        );
+        let adm_sep = admit_env(&make_caller_env(
+            "sep_guards",
+            xy_params.clone(),
+            sep_guards_body,
+        ))
+        .expect("separate early-return guards must discharge P(xs) && Q(ys)");
+        let (val_ok, _) = eval_closed(
+            &adm_sep,
+            &VclTerm::Call {
+                callee: DefId(6),
+                args: vec![
+                    VclTerm::ListLit {
+                        elem_ty: VclType::Int,
+                        items: vec![VclTerm::int_lit(1)],
+                        origin: None,
+                    },
+                    VclTerm::ListLit {
+                        elem_ty: VclType::Int,
+                        items: vec![VclTerm::int_lit(2), VclTerm::int_lit(3)],
+                        origin: None,
+                    },
+                ],
+                origin: None,
+            },
+            1_000,
+        )
+        .unwrap();
+        assert_eq!(val_ok, VclValue::Int(BigInt::from(3)));
+
+        // 2. Short-circuit disjunction `if !P(xs) || !Q(ys) { return -1; }` discharges `P(xs) && Q(ys)`.
+        let or_guard_body = early_ret_if(
+            VclTerm::or_short_circuit(not_term(p_xs()), not_term(q_ys()), None),
+            p_ret,
+            p_cont,
+            VclTerm::Call {
+                callee: DefId(2),
+                args: vec![VclTerm::var(xs), VclTerm::var(ys)],
+                origin: None,
+            },
+        );
+        admit_env(&make_caller_env(
+            "or_guard",
+            xy_params.clone(),
+            or_guard_body,
+        ))
+        .expect("`if !P(xs) || !Q(ys) { return }` must discharge P(xs) && Q(ys)");
+
+        // 3. `if !(P(xs) && Q(ys)) { return -1; }` and `if !(!P(xs)) { callee_p(xs) }`
+        let not_and_body = early_ret_if(
+            not_term(VclTerm::and_short_circuit(p_xs(), q_ys(), None)),
+            p_ret,
+            p_cont,
+            VclTerm::Call {
+                callee: DefId(2),
+                args: vec![VclTerm::var(xs), VclTerm::var(ys)],
+                origin: None,
+            },
+        );
+        admit_env(&make_caller_env(
+            "not_and_guard",
+            xy_params.clone(),
+            not_and_body,
+        ))
+        .expect("`if !(P(xs) && Q(ys)) { return }` must discharge P(xs) && Q(ys)");
+
+        let double_not_body = VclTerm::If {
+            cond: Box::new(not_term(not_term(p_xs()))),
+            then_branch: Box::new(VclTerm::Call {
+                callee: DefId(3),
+                args: vec![VclTerm::var(xs)],
+                origin: None,
+            }),
+            else_branch: Box::new(VclTerm::int_lit(-1)),
+            origin: None,
+        };
+        admit_env(&make_caller_env(
+            "double_not",
+            vec![(xs, "xs".into(), list_int.clone())],
+            double_not_body,
+        ))
+        .expect("`if !(!P(xs))` must discharge P(xs)");
+
+        // 4. Single witness `Q(ys)` discharges disjunction `P(xs) || Q(ys)`.
+        let disj_body = early_ret_if(
+            not_term(q_ys()),
+            p_ret,
+            p_cont,
+            VclTerm::Call {
+                callee: DefId(4),
+                args: vec![VclTerm::var(xs), VclTerm::var(ys)],
+                origin: None,
+            },
+        );
+        admit_env(&make_caller_env(
+            "disj_witness",
+            xy_params.clone(),
+            disj_body,
+        ))
+        .expect("Q(ys) must discharge requires P(xs) || Q(ys)");
+
+        // 5. `match P(xs) { true => callee_p(xs), false => -1 }`
+        let match_tf_body = VclTerm::Match {
+            scrutinee: Box::new(p_xs()),
+            arms: vec![
+                VclMatchArm {
+                    pattern: VclPattern::Lit(VclValue::Bool(true)),
+                    guard: None,
+                    body: VclTerm::Call {
+                        callee: DefId(3),
+                        args: vec![VclTerm::var(xs)],
+                        origin: None,
+                    },
+                },
+                VclMatchArm {
+                    pattern: VclPattern::Lit(VclValue::Bool(false)),
+                    guard: None,
+                    body: VclTerm::int_lit(-1),
+                },
+            ],
+            origin: None,
+        };
+        admit_env(&make_caller_env(
+            "match_true_false",
+            vec![(xs, "xs".into(), list_int.clone())],
+            match_tf_body,
+        ))
+        .expect("match P(xs) { true => callee_p(xs), false => -1 } must admit");
+
+        // 6. `match P(xs) { false => -1, _ => callee_p(xs) }`
+        let match_fw_body = VclTerm::Match {
+            scrutinee: Box::new(p_xs()),
+            arms: vec![
+                VclMatchArm {
+                    pattern: VclPattern::Lit(VclValue::Bool(false)),
+                    guard: None,
+                    body: VclTerm::int_lit(-1),
+                },
+                VclMatchArm {
+                    pattern: VclPattern::Wildcard,
+                    guard: None,
+                    body: VclTerm::Call {
+                        callee: DefId(3),
+                        args: vec![VclTerm::var(xs)],
+                        origin: None,
+                    },
+                },
+            ],
+            origin: None,
+        };
+        admit_env(&make_caller_env(
+            "match_false_wild",
+            vec![(xs, "xs".into(), list_int.clone())],
+            match_fw_body,
+        ))
+        .expect("match P(xs) { false => -1, _ => callee_p(xs) } must admit");
+
+        // 7. `match P(xs) { false => -1, ok => callee_p(xs) }` (non-shadowing Bind)
+        let match_fb_body = VclTerm::Match {
+            scrutinee: Box::new(p_xs()),
+            arms: vec![
+                VclMatchArm {
+                    pattern: VclPattern::Lit(VclValue::Bool(false)),
+                    guard: None,
+                    body: VclTerm::int_lit(-1),
+                },
+                VclMatchArm {
+                    pattern: VclPattern::Bind(ok_var),
+                    guard: None,
+                    body: VclTerm::Call {
+                        callee: DefId(3),
+                        args: vec![VclTerm::var(xs)],
+                        origin: None,
+                    },
+                },
+            ],
+            origin: None,
+        };
+        admit_env(&make_caller_env(
+            "match_false_bind",
+            vec![(xs, "xs".into(), list_int.clone())],
+            match_fb_body,
+        ))
+        .expect("match P(xs) { false => -1, ok => callee_p(xs) } must admit");
+
+        // --- T62 Negative / Invalidation cases ---
+        // 1. Shadowing `let xs = list_push(xs, v)` invalidates P(xs).
+        let shadow_let_body = early_ret_if(
+            not_term(p_xs()),
+            p_ret,
+            p_cont,
+            VclTerm::Let {
+                var: xs,
+                ty: list_int.clone(),
+                val: Box::new(VclTerm::Container {
+                    op: VclContainerOp::ListPush {
+                        list: Box::new(VclTerm::var(xs)),
+                        elem: Box::new(VclTerm::var(v)),
+                    },
+                    origin: None,
+                }),
+                body: Box::new(VclTerm::Call {
+                    callee: DefId(3),
+                    args: vec![VclTerm::var(xs)],
+                    origin: None,
+                }),
+                origin: None,
+            },
+        );
+        assert!(matches!(
+            admit_env(&make_caller_env(
+                "shadow_let_invalidates",
+                xv_params.clone(),
+                shadow_let_body,
+            )),
+            Err(KernelError::UnresolvedCalleePrecondition { .. })
+        ));
+
+        // 2. SSA mutation `let xs2 = list_push(xs, v)` invalidates P(xs) for `callee_p(xs2)`.
+        let ssa_mut_body = early_ret_if(
+            not_term(p_xs()),
+            p_ret,
+            p_cont,
+            VclTerm::Let {
+                var: xs2,
+                ty: list_int.clone(),
+                val: Box::new(VclTerm::Container {
+                    op: VclContainerOp::ListPush {
+                        list: Box::new(VclTerm::var(xs)),
+                        elem: Box::new(VclTerm::var(v)),
+                    },
+                    origin: None,
+                }),
+                body: Box::new(VclTerm::Call {
+                    callee: DefId(3),
+                    args: vec![VclTerm::var(xs2)],
+                    origin: None,
+                }),
+                origin: None,
+            },
+        );
+        assert!(matches!(
+            admit_env(&make_caller_env(
+                "ssa_mut_invalidates",
+                xv_params,
+                ssa_mut_body,
+            )),
+            Err(KernelError::UnresolvedCalleePrecondition { .. })
+        ));
+
+        // 3. Guarded `false` arm CANNOT grant `P(xs) == true` to subsequent `_` arm!
+        let guarded_match_body = VclTerm::Match {
+            scrutinee: Box::new(p_xs()),
+            arms: vec![
+                VclMatchArm {
+                    pattern: VclPattern::Lit(VclValue::Bool(false)),
+                    guard: Some(VclTerm::bool_lit(false)),
+                    body: VclTerm::int_lit(-1),
+                },
+                VclMatchArm {
+                    pattern: VclPattern::Wildcard,
+                    guard: None,
+                    body: VclTerm::Call {
+                        callee: DefId(3),
+                        args: vec![VclTerm::var(xs)],
+                        origin: None,
+                    },
+                },
+            ],
+            origin: None,
+        };
+        assert!(matches!(
+            admit_env(&make_caller_env(
+                "guarded_match_no_complement",
+                vec![(xs, "xs".into(), list_int.clone())],
+                guarded_match_body,
+            )),
+            Err(KernelError::UnresolvedCalleePrecondition { .. })
+        ));
+
+        // 4. Shadowing binder in `match !b { false => -1, b => needs_false(b) }` MUST NOT inherit outer `!b`!
+        let match_shadow_bool = VclTerm::Match {
+            scrutinee: Box::new(not_term(VclTerm::var(b))),
+            arms: vec![
+                VclMatchArm {
+                    pattern: VclPattern::Lit(VclValue::Bool(false)),
+                    guard: None,
+                    body: VclTerm::int_lit(-1),
+                },
+                VclMatchArm {
+                    pattern: VclPattern::Bind(b),
+                    guard: None,
+                    body: VclTerm::Call {
+                        callee: DefId(5),
+                        args: vec![VclTerm::var(b)],
+                        origin: None,
+                    },
+                },
+            ],
+            origin: None,
+        };
+        assert!(matches!(
+            admit_env(&make_caller_env(
+                "match_shadow_bool",
+                vec![(b, "b".into(), VclType::Bool)],
+                match_shadow_bool,
+            )),
+            Err(KernelError::UnresolvedCalleePrecondition { .. })
+        ));
+
+        // 5. Partial witness (only P(xs), missing Q(ys)) cannot discharge `P(xs) && Q(ys)`.
+        let missing_q_body = early_ret_if(
+            not_term(p_xs()),
+            p_ret,
+            p_cont,
+            VclTerm::Call {
+                callee: DefId(2),
+                args: vec![VclTerm::var(xs), VclTerm::var(ys)],
+                origin: None,
+            },
+        );
+        assert!(matches!(
+            admit_env(&make_caller_env("missing_q", xy_params, missing_q_body)),
+            Err(KernelError::UnresolvedCalleePrecondition { .. })
+        ));
     }
 }

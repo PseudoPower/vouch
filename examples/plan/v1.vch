@@ -1,0 +1,68 @@
+pub type Ledger = Map<u64, Int>
+
+pub struct Transfer {
+    from: u64,
+    to: u64,
+    amount: Int,
+}
+
+pub total fn nonnegative(l: Ledger) -> bool {
+    forall (_, b) in l: b >= 0
+}
+
+/// Pure total validator checking that `steps` transforms `before` into `target`
+/// step-by-step without ever overdrafting any account.
+pub total fn executes_to(before: Ledger, steps: List<Transfer>, target: Ledger) -> bool {
+    let mut l = before;
+    for t in steps {
+        if t.amount <= 0 || t.from == t.to {
+            return false;
+        }
+        match (l.get(t.from), l.get(t.to)) {
+            (Some(available), Some(received)) if available >= t.amount => {
+                l.set(t.from, available - t.amount);
+                l.set(t.to, received + t.amount);
+            }
+            _ => return false,
+        }
+    }
+    l == target
+}
+
+/// Witness wrapper matching `plan`'s contract parameter order `(before, target, steps) -> bool`.
+pub total fn plan_witness(before: Ledger, target: Ledger, steps: List<Transfer>) -> bool {
+    executes_to(before, steps, target)
+}
+
+@nondet
+contract plan@v1(before: Ledger, target: Ledger) -> List<Transfer>
+    requires nonnegative(before) && nonnegative(target)
+    requires before.keys() == target.keys()
+    requires before.values().sum() == target.values().sum()
+    ensures |steps| executes_to(before, steps, target)
+
+decision DEC_PLAN_001 for plan@v1 {
+    input: (
+        Ledger { 1: 100, 2: 50, 3: 0, 4: 0 },
+        Ledger { 1: 0, 2: 0, 3: 80, 4: 70 },
+    ),
+    expect_where: |steps| executes_to(
+        Ledger { 1: 100, 2: 50, 3: 0, 4: 0 },
+        steps,
+        Ledger { 1: 0, 2: 0, 3: 80, 4: 70 },
+    ) && steps.len() <= 3,
+    rationale: "multi-solution plan allows any valid non-overdrafting sequence of at most 3 transfers",
+}
+
+decision DEC_PLAN_002 for plan@v1 {
+    input: (
+        Ledger { 1: 10, 2: 20 },
+        Ledger { 1: 10, 2: 20 },
+    ),
+    expect_where: |steps| executes_to(
+        Ledger { 1: 10, 2: 20 },
+        steps,
+        Ledger { 1: 10, 2: 20 },
+    ),
+    rationale: "already balanced ledgers accept an empty or self-cancelling valid plan",
+}

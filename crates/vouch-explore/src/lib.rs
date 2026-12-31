@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 pub mod contract_diff;
 pub mod cross_probe;
 pub mod shrink;
@@ -30,8 +32,8 @@ use vouch_front::sema::{
 };
 use vouch_front::span::Span;
 use vouch_sir::{
-    DecisionCase, NormalizedLawKind, SirContract, SirExpr, SirFunction, SirLaw, SirModule,
-    SirViaClause, SlotPattern,
+    DecisionCase, DecisionExpect, NormalizedLawKind, SirContract, SirExpr, SirFunction, SirLaw,
+    SirModule, SirViaClause, SlotPattern,
 };
 
 /// Canonical runtime value of the independent SIR interpreter (`vouch-explore`).
@@ -2212,7 +2214,7 @@ pub fn probe_contract(
         }
     };
 
-    let mut pre_decisions: Vec<(Vec<SirValue>, SirValue)> = Vec::new();
+    let mut pre_decisions: Vec<PreDecision<'_>> = Vec::new();
     let empty_locals = BTreeMap::new();
     for &did in &contract.decisions {
         if let Some(dec) = module.decision(did) {
@@ -2241,27 +2243,40 @@ pub fn probe_contract(
                     }
                 }
             }
-            match evaluate_expr_with_locals(
-                module,
-                &dec.expect,
-                &empty_locals,
-                budget.fuel_per_eval,
-                None,
-            ) {
-                Ok(exp_v) => pre_decisions.push((dinps, exp_v)),
-                Err(e) => {
-                    return make_report(
-                        ProbeFinding::EvalError,
-                        0,
-                        0,
-                        0,
-                        0,
-                        false,
+            match &dec.expect {
+                DecisionExpect::Exact(exp_expr) => {
+                    match evaluate_expr_with_locals(
+                        module,
+                        exp_expr,
+                        &empty_locals,
+                        budget.fuel_per_eval,
                         None,
-                        vec![],
-                        Some(e),
-                    );
+                    ) {
+                        Ok(exp_v) => pre_decisions.push(PreDecision::Exact(dinps, exp_v)),
+                        Err(e) => {
+                            return make_report(
+                                ProbeFinding::EvalError,
+                                0,
+                                0,
+                                0,
+                                0,
+                                false,
+                                None,
+                                vec![],
+                                Some(e),
+                            );
+                        }
+                    }
                 }
+                DecisionExpect::Where {
+                    binder_id,
+                    predicate,
+                    ..
+                } => pre_decisions.push(PreDecision::Where {
+                    inputs: dinps,
+                    binder_id: *binder_id,
+                    predicate,
+                }),
             }
         }
     }
@@ -2531,18 +2546,46 @@ pub fn probe_contract(
     }
 }
 
+pub(crate) enum PreDecision<'a> {
+    Exact(Vec<SirValue>, SirValue),
+    Where {
+        inputs: Vec<SirValue>,
+        binder_id: LocalId,
+        predicate: &'a SirExpr,
+    },
+}
+
 pub(crate) fn eval_pointwise_relation(
     module: &SirModule,
     contract: &SirContract,
     base_locals: &BTreeMap<LocalId, SirValue>,
     x: &[SirValue],
     y: &SirValue,
-    pre_decisions: &[(Vec<SirValue>, SirValue)],
+    pre_decisions: &[PreDecision<'_>],
     fuel: u64,
 ) -> Result<bool, SirEvalError> {
-    for (dx, dexp) in pre_decisions {
-        if dx == x && y != dexp {
-            return Ok(false);
+    for pre in pre_decisions {
+        match pre {
+            PreDecision::Exact(dx, dexp) => {
+                if dx == x && y != dexp {
+                    return Ok(false);
+                }
+            }
+            PreDecision::Where {
+                inputs: dx,
+                binder_id,
+                predicate,
+            } => {
+                if dx == x {
+                    let mut pred_locals = BTreeMap::new();
+                    pred_locals.insert(*binder_id, y.clone());
+                    match evaluate_expr_with_locals(module, predicate, &pred_locals, fuel, None)? {
+                        SirValue::Bool(true) => {}
+                        SirValue::Bool(false) => return Ok(false),
+                        _ => unreachable!(),
+                    }
+                }
+            }
         }
     }
 
@@ -2926,26 +2969,31 @@ pub fn check_candidate_with_corpus(
                     }
                 }
             }
-            let exp_val = match evaluate_expr_with_locals(
-                module,
-                &dec.expect,
-                &empty,
-                budget.fuel_per_eval,
-                None,
-            ) {
-                Ok(v) => v,
-                Err(e) => {
-                    return finish(
-                        CheckFinding::EvalError,
-                        inputs_tried,
-                        valid_calls,
-                        candidate_invocations,
-                        decisions_checked,
-                        cross_laws_checked,
+            let exp_val_opt = match &dec.expect {
+                DecisionExpect::Exact(exp_expr) => {
+                    match evaluate_expr_with_locals(
+                        module,
+                        exp_expr,
+                        &empty,
+                        budget.fuel_per_eval,
                         None,
-                        Some(e),
-                    );
+                    ) {
+                        Ok(v) => Some(v),
+                        Err(e) => {
+                            return finish(
+                                CheckFinding::EvalError,
+                                inputs_tried,
+                                valid_calls,
+                                candidate_invocations,
+                                decisions_checked,
+                                cross_laws_checked,
+                                None,
+                                Some(e),
+                            );
+                        }
+                    }
                 }
+                DecisionExpect::Where { .. } => None,
             };
 
             candidate_invocations += 1;
@@ -2971,7 +3019,7 @@ pub fn check_candidate_with_corpus(
                                 condition: message,
                                 input: input_map,
                                 actual_output: None,
-                                expected_output: Some(exp_val),
+                                expected_output: exp_val_opt,
                                 raw_return: None,
                                 inout_after: None,
                                 adapter_ok: None,
@@ -3024,7 +3072,7 @@ pub fn check_candidate_with_corpus(
                     cross_laws_checked,
                     Some(make_adapter_failure(
                         input_map,
-                        Some(exp_val),
+                        exp_val_opt,
                         via_out
                             .failed_condition
                             .unwrap_or_else(|| "via adapter condition violated".to_string()),
@@ -3039,7 +3087,30 @@ pub fn check_candidate_with_corpus(
             let actual = via_out
                 .projected
                 .expect("adapter_ok == true guarantees projected output");
-            if actual != exp_val {
+            let dec_passed = match &dec.expect {
+                DecisionExpect::Exact(_) => {
+                    actual == *exp_val_opt.as_ref().expect("Exact decision has exp_val")
+                }
+                DecisionExpect::Where {
+                    binder_id,
+                    predicate,
+                    ..
+                } => {
+                    let mut pred_locals = BTreeMap::new();
+                    pred_locals.insert(*binder_id, actual.clone());
+                    matches!(
+                        evaluate_expr_with_locals(
+                            module,
+                            predicate,
+                            &pred_locals,
+                            budget.fuel_per_eval,
+                            None,
+                        ),
+                        Ok(SirValue::Bool(true))
+                    )
+                }
+            };
+            if !dec_passed {
                 let input_map = contract
                     .params
                     .iter()
@@ -3058,7 +3129,7 @@ pub fn check_candidate_with_corpus(
                         condition: format!("decision {}", dec.name),
                         input: input_map,
                         actual_output: Some(actual.clone()),
-                        expected_output: Some(exp_val),
+                        expected_output: exp_val_opt,
                         raw_return: is_via.then_some(via_out.raw_return),
                         inout_after: is_via.then_some(via_out.inout_after),
                         adapter_ok: is_via.then_some(true),
@@ -4077,10 +4148,20 @@ pub fn diff_candidates(
         if x.len() != old_arity || x.len() != new_arity {
             continue;
         }
-        let Ok(exp_y) =
-            evaluate_expr_with_locals(old_mod, &dec.expect, &empty, budget.fuel_per_eval, None)
-        else {
-            continue;
+        let exp_y = match &dec.expect {
+            DecisionExpect::Exact(exp_expr) => {
+                let Ok(v) = evaluate_expr_with_locals(
+                    old_mod,
+                    exp_expr,
+                    &empty,
+                    budget.fuel_per_eval,
+                    None,
+                ) else {
+                    continue;
+                };
+                v
+            }
+            DecisionExpect::Where { .. } => SirValue::Bool(true),
         };
         let Ok(old_out) = evaluate_candidate_via(old_mod, old_fn, &x, budget.fuel_per_eval) else {
             continue;

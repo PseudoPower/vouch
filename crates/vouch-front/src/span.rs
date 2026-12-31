@@ -183,6 +183,7 @@ pub enum DiagCode {
     E0213InOutAliasing,
     E0214InvalidInOut,
     E0215InvalidViaClause,
+    E0216InvalidVerifyAttr,
     E0301KernelAdmission,
 }
 
@@ -209,6 +210,7 @@ impl DiagCode {
             DiagCode::E0213InOutAliasing => "E0213",
             DiagCode::E0214InvalidInOut => "E0214",
             DiagCode::E0215InvalidViaClause => "E0215",
+            DiagCode::E0216InvalidVerifyAttr => "E0216",
             DiagCode::E0301KernelAdmission => "E0301",
         }
     }

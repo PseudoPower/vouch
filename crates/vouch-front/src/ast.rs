@@ -200,7 +200,23 @@ pub struct SpecAst {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifyAttrEntryAst {
+    pub key: String,
+    pub key_span: Span,
+    pub value: String,
+    pub value_span: Span,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifyAttrAst {
+    pub entries: Vec<VerifyAttrEntryAst>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FnAst {
+    pub verify: Option<VerifyAttrAst>,
     pub vis: Visibility,
     pub flavor: FnFlavor,
     pub name: String,
@@ -228,6 +244,17 @@ pub struct LawAst {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DecisionExpectAst {
+    Exact(ExprAst),
+    Where {
+        binder: String,
+        binder_span: Span,
+        predicate: ExprAst,
+        span: Span,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecisionAst {
     pub name: String,
     pub name_span: Span,
@@ -235,7 +262,7 @@ pub struct DecisionAst {
     pub target_version: Option<String>,
     pub target_span: Span,
     pub inputs: Vec<ExprAst>,
-    pub expect: ExprAst,
+    pub expect: DecisionExpectAst,
     pub rationale: Option<String>,
     pub span: Span,
 }

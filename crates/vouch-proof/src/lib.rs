@@ -379,23 +379,26 @@ pub fn verify_universal_cert_binding(
         ));
     }
     match cert.property_kind {
-        PropertyKind::ContractLaw => {
+        PropertyKind::ContractLaw
+        | PropertyKind::ContractEnsures
+        | PropertyKind::AdapterOk
+        | PropertyKind::CheckerSoundness => {
             let ob_id = cert.obligation_id.as_ref().ok_or_else(|| {
                 format!(
-                    "ContractLaw certificate '{}' is missing required obligation_id",
-                    cert.theorem_id
+                    "{} certificate '{}' is missing required obligation_id",
+                    cert.property_kind, cert.theorem_id
                 )
             })?;
             let ob_digest = cert.obligation_digest.as_deref().ok_or_else(|| {
                 format!(
-                    "ContractLaw certificate '{}' is missing required obligation_digest",
-                    cert.theorem_id
+                    "{} certificate '{}' is missing required obligation_digest",
+                    cert.property_kind, cert.theorem_id
                 )
             })?;
-            if ob_id.property_kind != PropertyKind::ContractLaw {
+            if ob_id.property_kind != cert.property_kind {
                 return Err(format!(
-                    "certificate '{}' has mismatched obligation_id kind {}",
-                    cert.theorem_id, ob_id.property_kind
+                    "certificate '{}' has mismatched obligation_id kind {} (expected {})",
+                    cert.theorem_id, ob_id.property_kind, cert.property_kind
                 ));
             }
             let ob = obligations
@@ -403,7 +406,8 @@ pub fn verify_universal_cert_binding(
                 .find(|o| o.id == *ob_id && o.target_def == expected_target_def)
                 .ok_or_else(|| {
                     format!(
-                        "stale certificate: contract law obligation '{}' does not match any current obligation for '{}'",
+                        "stale certificate: {} obligation '{}' does not match any current obligation for '{}'",
+                        cert.property_kind,
                         ob_id.display_id(),
                         adef.def.name
                     )
@@ -421,7 +425,7 @@ pub fn verify_universal_cert_binding(
         PropertyKind::UserTheorem => {
             if cert.obligation_id.is_some() || cert.obligation_digest.is_some() {
                 return Err(format!(
-                    "UserTheorem certificate '{}' unexpectedly carries ContractLaw obligation fields",
+                    "UserTheorem certificate '{}' unexpectedly carries obligation fields",
                     cert.theorem_id
                 ));
             }
@@ -431,7 +435,7 @@ pub fn verify_universal_cert_binding(
                         || o.id.display_id() == cert.theorem_id)
             }) {
                 return Err(format!(
-                    "stale certificate: '{}' is recorded as UserTheorem, but source now defines a ContractLaw obligation with that identifier",
+                    "stale certificate: '{}' is recorded as UserTheorem, but source now defines a source obligation with that identifier",
                     cert.theorem_id
                 ));
             }
@@ -491,7 +495,7 @@ mod tests {
         assert_eq!(out.compiled.target_name, "abs_ok");
         assert_eq!(out.certs.len(), 1);
         let cert = &out.certs[0];
-        assert_eq!(cert.vcl_version, "vcl-k1-v2");
+        assert_eq!(cert.vcl_version, VCL_VERSION);
         assert_eq!(cert.property_kind, PropertyKind::UserTheorem);
         assert_eq!(cert.obligation_id, None);
         assert_eq!(cert.obligation_digest, None);
@@ -526,7 +530,7 @@ mod tests {
         assert_eq!(out.compiled.target_name, "sum");
         assert_eq!(out.certs.len(), 1);
         let cert = &out.certs[0];
-        assert_eq!(cert.vcl_version, "vcl-k1-v2");
+        assert_eq!(cert.vcl_version, VCL_VERSION);
         assert_eq!(cert.property_kind, PropertyKind::UserTheorem);
         assert_eq!(cert.obligation_id, None);
         assert_eq!(cert.obligation_digest, None);
@@ -561,7 +565,7 @@ mod tests {
         assert_eq!(out.compiled.target_name, "settle_model");
         assert_eq!(out.certs.len(), 1);
         let cert = &out.certs[0];
-        assert_eq!(cert.vcl_version, "vcl-k1-v2");
+        assert_eq!(cert.vcl_version, VCL_VERSION);
         assert_eq!(cert.property_kind, PropertyKind::ContractLaw);
         assert_eq!(
             cert.obligation_id.as_ref().map(|o| o.display_id()),
@@ -981,28 +985,33 @@ mod tests {
         let certs_internal = check_proof(&adm, &compiled_lemma_only.proof_module, 10_000).unwrap();
         assert!(certs_internal.is_empty());
 
-        // 3. Legacy `vcl-k1-v1` `.vcert` file is explicitly rejected without silent upgrade.
-        let tmp_legacy = std::env::temp_dir().join("vouch_proof_test_legacy_v1.vcert");
-        let legacy_json = r#"[{
-            "vcl_version": "vcl-k1-v1",
-            "theorem_id": "settle_model::conservation",
-            "target_def": 1,
-            "target_name": "settle_model",
-            "target_version": null,
-            "target_digest": "abcd",
-            "env_digest": "ef01",
-            "proof_digest": "2345",
-            "scope": "UniversalProved",
-            "assumptions": [],
-            "rules_used": []
-        }]"#;
-        fs::write(&tmp_legacy, legacy_json).unwrap();
-        let err = read_universal_certs(&tmp_legacy).unwrap_err();
-        let _ = fs::remove_file(&tmp_legacy);
-        assert!(
-            err.contains("vcl-k1-v1") && err.contains("vcl-k1-v2"),
-            "expected legacy migration error, got: {err}"
-        );
+        // 3. Legacy `vcl-k1-v1` and `vcl-k1-v2` `.vcert` files are explicitly rejected without silent upgrade.
+        for legacy_ver in ["vcl-k1-v1", "vcl-k1-v2"] {
+            let tmp_legacy =
+                std::env::temp_dir().join(format!("vouch_proof_test_legacy_{legacy_ver}.vcert"));
+            let legacy_json = format!(
+                r#"[{{
+                "vcl_version": "{legacy_ver}",
+                "theorem_id": "settle_model::conservation",
+                "target_def": 1,
+                "target_name": "settle_model",
+                "target_version": null,
+                "target_digest": "abcd",
+                "env_digest": "ef01",
+                "proof_digest": "2345",
+                "scope": "UniversalProved",
+                "assumptions": [],
+                "rules_used": []
+            }}]"#
+            );
+            fs::write(&tmp_legacy, legacy_json).unwrap();
+            let err = read_universal_certs(&tmp_legacy).unwrap_err();
+            let _ = fs::remove_file(&tmp_legacy);
+            assert!(
+                err.contains(legacy_ver) && err.contains(VCL_VERSION),
+                "expected legacy migration error for {legacy_ver}, got: {err}"
+            );
+        }
     }
 
     #[test]
@@ -1074,5 +1083,319 @@ mod tests {
             .unwrap()
             .push(DefId(999_999));
         assert!(compile_vpf(script, &module, &extra_low, &adm).is_err());
+    }
+
+    #[test]
+    fn k2_0_t57_checker_soundness_plan_proof_and_bogus_witness_rejection() {
+        let plan_src = r#"
+            pub type Ledger = Map<u64, Int>
+            pub struct Transfer { from: u64, to: u64, amount: Int }
+
+            pub total fn nonnegative(l: Ledger) -> bool {
+                forall (_, b) in l: b >= 0
+            }
+
+            pub total fn executes_to(before: Ledger, steps: List<Transfer>, target: Ledger) -> bool {
+                let mut cur = before;
+                for t in steps {
+                    if t.amount <= 0 || t.from == t.to {
+                        return false;
+                    }
+                    match (cur.get(t.from), cur.get(t.to)) {
+                        (Some(fb), Some(tb)) if fb >= t.amount => {
+                            cur.set(t.from, fb - t.amount);
+                            cur.set(t.to, tb + t.amount);
+                        }
+                        _ => return false,
+                    }
+                }
+                cur == target
+            }
+
+            pub total fn plan_witness(before: Ledger, target: Ledger, steps: List<Transfer>) -> bool {
+                executes_to(before, steps, target)
+            }
+
+            @nondet
+            contract plan@v1(before: Ledger, target: Ledger) -> List<Transfer>
+                requires nonnegative(before)
+                requires nonnegative(target)
+                ensures |steps| executes_to(before, steps, target)
+
+            pub total fn plan_canonical(before: Ledger, target: Ledger) -> List<Transfer>
+                implements plan
+            {
+                []
+            }
+
+            @verify(witness = plan_witness, fallback = plan_canonical)
+            pub total fn plan_buggy_overdraft(before: Ledger, target: Ledger) -> List<Transfer>
+                implements plan
+            {
+                []
+            }
+        "#;
+        let (sm, res) = compile_single("plan_cs.vch", plan_src);
+        let module = res.unwrap_or_else(|d| panic!("compile failed: {d:?}"));
+
+        // 1. Prove `plan_buggy_overdraft::checker_soundness::ensures_0` via `.vpf`.
+        let vpf = r#"
+            proof_module plan_checker_soundness for plan_buggy_overdraft {
+                type Ledger = Map<u64, Int>;
+
+                theorem soundness for plan_buggy_overdraft::checker_soundness::ensures_0
+                    (before: Ledger, target: Ledger, steps: List<Transfer>):
+                    bool_true(nonnegative(before))
+                    ==> bool_true(nonnegative(target))
+                    ==> bool_true(plan_witness(before, target, steps))
+                    ==> bool_true(executes_to(before, steps, target))
+                by {
+                    intro h_b, h_t, h_w;
+                    unfold plan_witness(before, target, steps) in h_w;
+                    assume h_w;
+                }
+            }
+        "#;
+        let out = prove_vpf_with_obligations(vpf, &module, &sm, 10_000)
+            .expect("CheckerSoundness proof for plan_witness must verify");
+        assert_eq!(out.certs.len(), 1);
+        let cert = &out.certs[0];
+        assert_eq!(cert.vcl_version, VCL_VERSION);
+        assert_eq!(cert.property_kind, PropertyKind::CheckerSoundness);
+        assert_eq!(
+            cert.theorem_id,
+            "plan_buggy_overdraft::checker_soundness::ensures_0"
+        );
+        assert_eq!(
+            cert.obligation_id.as_ref().map(|o| o.display_id()),
+            Some("checker_soundness:plan@v1/ensures_0@plan_buggy_overdraft".to_string())
+        );
+        assert!(cert.obligation_digest.is_some());
+        assert_eq!(cert.proof_source.as_deref(), Some("vpf"));
+
+        let expected_pd = compute_proof_digest(&out.compiled.proof_module);
+        verify_universal_cert_binding(
+            cert,
+            &out.admitted,
+            &out.obligations,
+            out.lowered.target_def,
+            Some(&expected_pd),
+        )
+        .expect("CheckerSoundness certificate binding must verify");
+
+        // 2. Replace `plan_witness` with bogus `always_true`:
+        //    - Proof via `assume` or `refl` MUST fail!
+        //    - Old valid `CheckerSoundness` cert MUST fail `verify_universal_cert_binding`!
+        let bogus_src = plan_src
+            .replace("executes_to(before, steps, target)", "true")
+            .replacen(
+                "ensures |steps| true",
+                "ensures |steps| executes_to(before, steps, target)",
+                1,
+            );
+        assert!(bogus_src.contains("ensures |steps| executes_to(before, steps, target)"));
+        let (sm_bogus, res_bogus) = compile_single("plan_bogus.vch", bogus_src);
+        let mod_bogus = res_bogus.unwrap();
+
+        assert!(
+            prove_vpf_with_obligations(vpf, &mod_bogus, &sm_bogus, 10_000).is_err(),
+            "bogus always_true witness must not prove CheckerSoundness via unfold/assume"
+        );
+        let bogus_refl_vpf = r#"
+            proof_module bogus_refl for plan_buggy_overdraft {
+                type Ledger = Map<u64, Int>;
+                theorem soundness for plan_buggy_overdraft::checker_soundness::ensures_0
+                    (before: Ledger, target: Ledger, steps: List<Transfer>):
+                    bool_true(nonnegative(before))
+                    ==> bool_true(nonnegative(target))
+                    ==> bool_true(plan_witness(before, target, steps))
+                    ==> bool_true(executes_to(before, steps, target))
+                by {
+                    intro h_b, h_t, h_w;
+                    refl;
+                }
+            }
+        "#;
+        assert!(
+            prove_vpf_with_obligations(bogus_refl_vpf, &mod_bogus, &sm_bogus, 10_000).is_err(),
+            "bogus always_true witness must not prove CheckerSoundness via refl"
+        );
+
+        let target_bogus = resolve_target_fn(&mod_bogus, "plan_buggy_overdraft").unwrap();
+        let low_bogus =
+            lower_function_env_with_obligations(&mod_bogus, &sm_bogus, target_bogus).unwrap();
+        let adm_bogus = admit_env(&low_bogus.lowered.env).unwrap();
+        let stale_err = verify_universal_cert_binding(
+            cert,
+            &adm_bogus,
+            &low_bogus.obligations,
+            low_bogus.lowered.target_def,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            stale_err.contains("env_digest mismatch")
+                || stale_err.contains("obligation_digest mismatch"),
+            "mutating witness must invalidate old CheckerSoundness cert, got: {stale_err}"
+        );
+    }
+
+    #[test]
+    fn k2_0_t58_adapter_ok_ensures_multi_segment_headers_and_settlement_obligations() {
+        // 1. Prove BOTH `AdapterOk` (`inc_via::adapter_ok`) and `ContractEnsures` (`inc_via::ensures::ensures_0`)
+        //    in a single `.vpf` module using multi-segment `::` headers and `$`-suffixed via defs!
+        let via_src = r#"
+            pub enum RawCode { Ok, Err }
+            pub enum Res { Done(Int), Fail }
+
+            contract inc@v1(x: Int) -> Res
+                requires x >= 0
+                ensures |y| match y {
+                    Res::Done(v) => v >= 1,
+                    Res::Fail => false,
+                }
+
+            pub total fn inc_via(inout x: Int) -> RawCode
+                implements inc(old(x)) via |code| {
+                    RawCode::Ok => Res::Done(x),
+                    RawCode::Err => Res::Fail,
+                }
+            {
+                x = x + 1;
+                RawCode::Ok
+            }
+        "#;
+        let (sm, res) = compile_single("inc_via.vch", via_src);
+        let module = res.unwrap_or_else(|d| panic!("compile failed: {d:?}"));
+
+        let via_vpf = r#"
+            proof_module inc_via_proofs for inc_via {
+                theorem ok_thm for inc_via::adapter_ok (x: Int):
+                    x >= 0 ==> inc_via$dec_eval(x).0
+                by {
+                    intro hx;
+                    unfold inc_via$dec_eval(x);
+                    unfold inc_via(x);
+                    reduce;
+                    unfold inc_via$adapter_ok(x, (RawCode::Ok, x + 1));
+                    reduce;
+                    refl;
+                }
+
+                theorem ens_thm for inc_via::ensures::ensures_0 (x: Int):
+                    x >= 0
+                    ==> (inc_via$dec_eval(x).0
+                         && match inc_via$dec_eval(x).1 {
+                                Res::Done(v) => v >= 1,
+                                Res::Fail => false,
+                            })
+                by {
+                    intro hx;
+                    split_and {
+                        unfold inc_via$dec_eval(x);
+                        unfold inc_via(x);
+                        reduce;
+                        unfold inc_via$adapter_ok(x, (RawCode::Ok, x + 1));
+                        reduce;
+                        refl;
+                    } {
+                        unfold inc_via$dec_eval(x);
+                        unfold inc_via(x);
+                        reduce;
+                        unfold inc_via$obs(x, (RawCode::Ok, x + 1));
+                        reduce;
+                        lia;
+                    }
+                }
+            }
+        "#;
+        let out = prove_vpf_with_obligations(via_vpf, &module, &sm, 10_000)
+            .expect("AdapterOk and ContractEnsures .vpf proofs must verify");
+        assert_eq!(out.certs.len(), 2);
+        assert_eq!(out.certs[0].vcl_version, VCL_VERSION);
+        assert_eq!(out.certs[0].property_kind, PropertyKind::AdapterOk);
+        assert_eq!(
+            out.certs[0].obligation_id.as_ref().map(|o| o.display_id()),
+            Some("adapter_ok:inc@v1@inc_via".to_string())
+        );
+        assert_eq!(out.certs[1].vcl_version, VCL_VERSION);
+        assert_eq!(out.certs[1].property_kind, PropertyKind::ContractEnsures);
+        assert_eq!(
+            out.certs[1].obligation_id.as_ref().map(|o| o.display_id()),
+            Some("ensures:inc@v1/ensures_0@inc_via".to_string())
+        );
+
+        let expected_pd = compute_proof_digest(&out.compiled.proof_module);
+        for cert in &out.certs {
+            verify_universal_cert_binding(
+                cert,
+                &out.admitted,
+                &out.obligations,
+                out.lowered.target_def,
+                Some(&expected_pd),
+            )
+            .expect("AdapterOk / ContractEnsures cert binding must verify");
+        }
+
+        // Tampering `property_kind` mismatch in cert is rejected by `verify_universal_cert_binding`.
+        let mut tampered = out.certs[0].clone();
+        tampered.property_kind = PropertyKind::ContractEnsures;
+        let err = verify_universal_cert_binding(
+            &tampered,
+            &out.admitted,
+            &out.obligations,
+            out.lowered.target_def,
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("mismatched obligation_id kind"), "got: {err}");
+
+        // 2. Verify `settle_model` generates 4 ContractLaw obligations (`conservation`,
+        //    `empty_batch`, `swap_neighbors`, `split_two`) while `examples/settlement/proofs/conservation.vpf`
+        //    continues to verify unchanged, AND `settle_batch` generates `AdapterOk` + 4 `via` laws!
+        let root = workspace_root();
+        let v1 = fs::read_to_string(root.join("examples/settlement/v1.vch")).unwrap();
+        let fast = fs::read_to_string(root.join("examples/settlement/fast.vch")).unwrap();
+        let cons_vpf =
+            fs::read_to_string(root.join("examples/settlement/proofs/conservation.vpf")).unwrap();
+        let (sm_s, res_s) =
+            vouch_sir::compile(&[("v1.vch".to_string(), v1), ("fast.vch".to_string(), fast)]);
+        let mod_s = res_s.unwrap();
+
+        let out_model = prove_vpf_with_obligations(&cons_vpf, &mod_s, &sm_s, 10_000)
+            .expect("conservation.vpf must still prove cleanly with fast.vch loaded");
+        let model_obs: Vec<String> = out_model
+            .obligations
+            .iter()
+            .map(|o| o.id.display_id())
+            .collect();
+        assert_eq!(
+            model_obs,
+            vec![
+                "law:settle/conservation@settle_model",
+                "law:settle/empty_batch@settle_model",
+                "law:settle/swap_neighbors@settle_model",
+                "law:settle/split_two@settle_model",
+            ]
+        );
+        assert!(out_model.unsupported_obligations.is_empty());
+
+        let batch_fn = resolve_target_fn(&mod_s, "settle_batch").unwrap();
+        let low_batch = lower_function_env_with_obligations(&mod_s, &sm_s, batch_fn).unwrap();
+        let batch_obs: Vec<String> = low_batch
+            .obligations
+            .iter()
+            .map(|o| o.id.display_id())
+            .collect();
+        assert_eq!(
+            batch_obs,
+            vec![
+                "adapter_ok:settle@settle_batch",
+                "law:settle/conservation@settle_batch",
+                "law:settle/empty_batch@settle_batch",
+                "law:settle/swap_neighbors@settle_batch",
+                "law:settle/split_two@settle_batch",
+            ]
+        );
     }
 }

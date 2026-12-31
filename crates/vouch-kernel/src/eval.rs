@@ -24,19 +24,23 @@ pub fn eval_closed(
     Ok((val, max_steps - fuel))
 }
 
-/// Check a closed `EvalEq(lhs, rhs)` goal and emit a kernel certificate if verified.
-pub fn check_eval_eq(
-    env: &AdmittedEnv,
-    goal: &VclGoal,
-    max_steps: u64,
-) -> Result<VclCertificate, KernelError> {
+/// Shared target-binding validation and T47 transitive self-reference ban for closed goals.
+#[allow(clippy::too_many_arguments)]
+fn validate_goal_target_binding<'a>(
+    env: &'a AdmittedEnv,
+    goal_id: &str,
+    target_def: DefId,
+    expected_target_version: &Option<String>,
+    expected_target_digest: &Option<String>,
+    lhs: &VclTerm,
+    rhs_term: &VclTerm,
+    rhs_label: &str,
+) -> Result<&'a AdmittedDef, KernelError> {
     let adef = env
-        .get(goal.target_def)
-        .ok_or(KernelError::UnknownDefinition {
-            id: goal.target_def,
-        })?;
+        .get(target_def)
+        .ok_or(KernelError::UnknownDefinition { id: target_def })?;
 
-    if let Some(expected_ver) = &goal.expected_target_version
+    if let Some(expected_ver) = expected_target_version
         && adef.def.version.as_ref() != Some(expected_ver)
     {
         return Err(KernelError::GoalBindingMismatch {
@@ -47,7 +51,7 @@ pub fn check_eval_eq(
         });
     }
 
-    if let Some(expected_digest) = &goal.expected_target_digest
+    if let Some(expected_digest) = expected_target_digest
         && &adef.digest != expected_digest
     {
         return Err(KernelError::GoalBindingMismatch {
@@ -58,23 +62,23 @@ pub fn check_eval_eq(
         });
     }
 
-    match &goal.lhs {
-        VclTerm::Call { callee, .. } if *callee == goal.target_def => {}
+    match lhs {
+        VclTerm::Call { callee, .. } if *callee == target_def => {}
         _ => {
             return Err(KernelError::GoalBindingMismatch {
                 reason: format!(
                     "goal '{}' lhs must be a direct call to target '{}'",
-                    goal.goal_id, adef.def.name
+                    goal_id, adef.def.name
                 ),
             });
         }
     }
 
-    // Forbid `goal.rhs` from referencing `goal.target_def` either directly OR transitively
-    // through helper functions, combinator callbacks, or preconditions. When `goal.target_def`
+    // Forbid `rhs_term` from referencing `target_def` either directly OR transitively
+    // through helper functions, combinator callbacks, or preconditions. When `target_def`
     // is a `via` wrapper (`<f>$dec_eval`), also forbid `<f>`, `<f>$adapter_ok`, and `<f>$obs`.
     let mut forbidden_rhs_defs = BTreeSet::new();
-    forbidden_rhs_defs.insert(goal.target_def);
+    forbidden_rhs_defs.insert(target_def);
     if let Some(base) = adef.def.name.strip_suffix("$dec_eval") {
         let adapter_name = format!("{base}$adapter_ok");
         let obs_name = format!("{base}$obs");
@@ -84,24 +88,40 @@ pub fn check_eval_eq(
             }
         }
     }
-    if let Some(hit) = rhs_transitively_references_any(env, &goal.rhs, &forbidden_rhs_defs) {
+    if let Some(hit) = rhs_transitively_references_any(env, rhs_term, &forbidden_rhs_defs) {
         let hit_name = env
             .get(hit)
             .map(|d| d.def.name.as_str())
             .unwrap_or("<unknown>");
         return Err(KernelError::GoalBindingMismatch {
             reason: format!(
-                "goal '{}' rhs cannot reference target '{}' (transitively reached '{}')",
-                goal.goal_id, adef.def.name, hit_name
+                "goal '{}' {} cannot reference target '{}' (transitively reached '{}')",
+                goal_id, rhs_label, adef.def.name, hit_name
             ),
         });
     }
 
-    let reg = TypeRegistry {
-        structs: env.structs.iter().map(|(&k, v)| (k, v)).collect(),
-        enums: env.enums.iter().map(|(&k, v)| (k, v)).collect(),
-        defs: env.defs.iter().map(|(&k, v)| (k, &v.def)).collect(),
-    };
+    Ok(adef)
+}
+
+/// Check a closed `EvalEq(lhs, rhs)` goal and emit a kernel certificate if verified.
+pub fn check_eval_eq(
+    env: &AdmittedEnv,
+    goal: &VclGoal,
+    max_steps: u64,
+) -> Result<VclCertificate, KernelError> {
+    let adef = validate_goal_target_binding(
+        env,
+        &goal.goal_id,
+        goal.target_def,
+        &goal.expected_target_version,
+        &goal.expected_target_digest,
+        &goal.lhs,
+        &goal.rhs,
+        "rhs",
+    )?;
+
+    let reg = TypeRegistry::from_admitted(env);
     let empty_scope = BTreeMap::new();
     let lhs_ty = typecheck_term(&goal.lhs, &empty_scope, &reg, "goal lhs")?;
     let rhs_ty = typecheck_term(&goal.rhs, &empty_scope, &reg, "goal rhs")?;
@@ -122,6 +142,75 @@ pub fn check_eval_eq(
             goal_id: goal.goal_id.clone(),
             lhs_value: Box::new(lhs_val),
             rhs_value: Box::new(rhs_val),
+        });
+    }
+
+    Ok(VclCertificate {
+        vcl_version: VCL_VERSION.to_string(),
+        goal_id: goal.goal_id.clone(),
+        target_def: goal.target_def,
+        target_name: adef.def.name.clone(),
+        target_version: adef.def.version.clone(),
+        target_digest: adef.digest.clone(),
+        env_digest: env.env_digest.clone(),
+        canonical_value: lhs_val,
+        lhs_steps,
+        rhs_steps,
+    })
+}
+
+/// Check a closed `EvalPred(lhs, |result_var| predicate)` goal (`expect_where`) and emit a
+/// kernel certificate binding the target's canonical result value if `predicate(lhs) == true`.
+pub fn check_eval_pred(
+    env: &AdmittedEnv,
+    goal: &VclPredGoal,
+    max_steps: u64,
+) -> Result<VclCertificate, KernelError> {
+    let adef = validate_goal_target_binding(
+        env,
+        &goal.goal_id,
+        goal.target_def,
+        &goal.expected_target_version,
+        &goal.expected_target_digest,
+        &goal.lhs,
+        &goal.predicate,
+        "predicate",
+    )?;
+
+    let reg = TypeRegistry::from_admitted(env);
+    let empty_scope = BTreeMap::new();
+    let lhs_ty = typecheck_term(&goal.lhs, &empty_scope, &reg, "goal lhs")?;
+
+    let mut pred_scope = BTreeMap::new();
+    pred_scope.insert(goal.result_var, lhs_ty);
+    let pred_ty = typecheck_term(&goal.predicate, &pred_scope, &reg, "goal predicate")?;
+    if pred_ty != VclType::Bool {
+        return Err(KernelError::TypeMismatch {
+            context: format!("EvalPred goal '{}'", goal.goal_id),
+            expected: VclType::Bool.to_string(),
+            actual: pred_ty.to_string(),
+            origin: goal.predicate.origin().cloned(),
+        });
+    }
+
+    let (lhs_val, lhs_steps) = eval_closed(env, &goal.lhs, max_steps)?;
+    let mut pred_fuel = max_steps;
+    let mut pred_locals = BTreeMap::new();
+    pred_locals.insert(goal.result_var, lhs_val.clone());
+    let pred_val = eval_term_mut(
+        env,
+        &goal.predicate,
+        &mut pred_locals,
+        &mut pred_fuel,
+        max_steps,
+    )?;
+    let rhs_steps = max_steps - pred_fuel;
+
+    if pred_val != VclValue::Bool(true) {
+        return Err(KernelError::EvalNotEqual {
+            goal_id: goal.goal_id.clone(),
+            lhs_value: Box::new(pred_val),
+            rhs_value: Box::new(VclValue::Bool(true)),
         });
     }
 

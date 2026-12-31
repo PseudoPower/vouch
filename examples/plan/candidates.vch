@@ -1,0 +1,89 @@
+/// Deterministic canonical-key-order greedy planner (total fn; safe fallback).
+/// On (100, 50, 0, 0) -> (0, 0, 80, 70), emits: 1->3 (80), 1->4 (20), 2->4 (50).
+pub total fn plan_canonical(before: Ledger, target: Ledger) -> List<Transfer>
+    implements plan@v1
+{
+    let mut cur = before;
+    let mut steps: List<Transfer> = [];
+    for p in before.keys() {
+        for r in before.keys() {
+            if p != r {
+                match (cur.get(p), target.get(p), cur.get(r), target.get(r)) {
+                    (Some(p_cur), Some(p_tgt), Some(r_cur), Some(r_tgt)) => {
+                        let surplus = p_cur - p_tgt;
+                        let deficit = r_tgt - r_cur;
+                        if surplus > 0 && deficit > 0 {
+                            let amt = if surplus <= deficit { surplus } else { deficit };
+                            cur.set(p, p_cur - amt);
+                            cur.set(r, r_cur + amt);
+                            steps.push(Transfer {
+                                from: p,
+                                to: r,
+                                amount: amt,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    steps
+}
+
+/// Alternate valid planner matching receivers in descending key order.
+/// On (100, 50, 0, 0) -> (0, 0, 80, 70), emits: 1->4 (70), 1->3 (30), 2->3 (50).
+pub total fn plan_alt(before: Ledger, target: Ledger) -> List<Transfer>
+    implements plan@v1
+{
+    let mut cur = before;
+    let mut steps: List<Transfer> = [];
+    let mut rev_keys: List<u64> = [];
+    for k in before.keys() {
+        rev_keys = [k] ++ rev_keys;
+    }
+    for p in before.keys() {
+        for r in rev_keys {
+            if p != r {
+                match (cur.get(p), target.get(p), cur.get(r), target.get(r)) {
+                    (Some(p_cur), Some(p_tgt), Some(r_cur), Some(r_tgt)) => {
+                        let surplus = p_cur - p_tgt;
+                        let deficit = r_tgt - r_cur;
+                        if surplus > 0 && deficit > 0 {
+                            let amt = if surplus <= deficit { surplus } else { deficit };
+                            cur.set(p, p_cur - amt);
+                            cur.set(r, r_cur + amt);
+                            steps.push(Transfer {
+                                from: p,
+                                to: r,
+                                amount: amt,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    steps
+}
+
+/// Defective candidate that emits an intermediate overdraft on (100, 50, 0, 0) -> (0, 0, 80, 70):
+/// [1->3 (80), 1->4 (21), 2->4 (49), 2->1 (1)] has the right net deltas, but overdrafts account 1
+/// on the second transfer. Protected at runtime by `@verify(witness = plan_witness, fallback = plan_canonical)`.
+@verify(witness = plan_witness, fallback = plan_canonical)
+pub total fn plan_buggy_overdraft(before: Ledger, target: Ledger) -> List<Transfer>
+    implements plan@v1
+{
+    let demo_before = Ledger { 1: 100, 2: 50, 3: 0, 4: 0 };
+    let demo_target = Ledger { 1: 0, 2: 0, 3: 80, 4: 70 };
+    if before == demo_before && target == demo_target {
+        return [
+            Transfer { from: 1, to: 3, amount: 80 },
+            Transfer { from: 1, to: 4, amount: 21 },
+            Transfer { from: 2, to: 4, amount: 49 },
+            Transfer { from: 2, to: 1, amount: 1 },
+        ];
+    }
+    plan_canonical(before, target)
+}

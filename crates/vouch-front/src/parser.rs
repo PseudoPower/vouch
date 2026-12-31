@@ -85,21 +85,98 @@ impl Parser {
         }
     }
 
+    fn parse_verify_attr(
+        &mut self,
+        at_span: Span,
+        name_span: Span,
+    ) -> Result<VerifyAttrAst, Diagnostic> {
+        if !self.at(&TokenKind::LParen) {
+            return Err(Diagnostic::new(
+                DiagCode::E0216InvalidVerifyAttr,
+                format!(
+                    "`@verify` requires parenthesized arguments `(witness = <fn>, fallback = <fn>)`, found {:?}",
+                    self.peek().kind
+                ),
+                Some(at_span.merge(name_span)),
+            ));
+        }
+        self.bump();
+        let mut entries = Vec::new();
+        while !self.at(&TokenKind::RParen) && !self.at(&TokenKind::Eof) {
+            let (key, key_span) =
+                self.expect_ident("expected `@verify` attribute key (`witness` or `fallback`)")?;
+            self.expect(&TokenKind::Eq, "expected '=' after `@verify` attribute key")?;
+            let (value, value_span) =
+                self.expect_ident("expected function identifier after '=' in `@verify` attribute")?;
+            let entry_span = key_span.merge(value_span);
+            entries.push(VerifyAttrEntryAst {
+                key,
+                key_span,
+                value,
+                value_span,
+                span: entry_span,
+            });
+            if self.at(&TokenKind::Comma) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        let rp = self.expect(
+            &TokenKind::RParen,
+            "expected ')' closing `@verify(...)` attribute",
+        )?;
+        Ok(VerifyAttrAst {
+            entries,
+            span: at_span.merge(rp.span),
+        })
+    }
+
     fn parse_item(&mut self) -> Result<ItemAst, Diagnostic> {
         let start_span = self.peek().span;
 
         let mut attr_det: Option<(Determinism, Span)> = None;
-        if self.at(&TokenKind::At) {
+        let mut attr_verify: Option<VerifyAttrAst> = None;
+        while self.at(&TokenKind::At) {
             let at_tok = self.bump();
             let (attr_name, attr_span) = self.expect_ident("expected attribute name after '@'")?;
             let full_attr_span = at_tok.span.merge(attr_span);
             match attr_name.as_str() {
-                "deterministic" => attr_det = Some((Determinism::Deterministic, full_attr_span)),
-                "nondet" => attr_det = Some((Determinism::Nondet, full_attr_span)),
+                "deterministic" => {
+                    if attr_det.is_some() {
+                        return Err(Diagnostic::new(
+                            DiagCode::E0102ParseError,
+                            "duplicate determinism attribute on item",
+                            Some(full_attr_span),
+                        ));
+                    }
+                    attr_det = Some((Determinism::Deterministic, full_attr_span));
+                }
+                "nondet" => {
+                    if attr_det.is_some() {
+                        return Err(Diagnostic::new(
+                            DiagCode::E0102ParseError,
+                            "duplicate determinism attribute on item",
+                            Some(full_attr_span),
+                        ));
+                    }
+                    attr_det = Some((Determinism::Nondet, full_attr_span));
+                }
+                "verify" => {
+                    let parsed = self.parse_verify_attr(at_tok.span, attr_span)?;
+                    if attr_verify.is_some() {
+                        return Err(Diagnostic::new(
+                            DiagCode::E0216InvalidVerifyAttr,
+                            "duplicate `@verify` attribute on item",
+                            Some(parsed.span),
+                        ));
+                    }
+                    attr_verify = Some(parsed);
+                }
                 other => {
                     return Err(Diagnostic::new(
                         DiagCode::E0103UnsupportedSyntax,
-                        format!("unsupported attribute '@{other}' in S0"),
+                        format!("unsupported attribute '@{other}'"),
                         Some(full_attr_span),
                     ));
                 }
@@ -115,6 +192,13 @@ impl Parser {
 
         match &self.peek().kind {
             TokenKind::Type => {
+                if let Some(v) = attr_verify {
+                    return Err(Diagnostic::new(
+                        DiagCode::E0216InvalidVerifyAttr,
+                        "`@verify` attribute is only allowed on candidate `fn` declarations, not `type`",
+                        Some(v.span),
+                    ));
+                }
                 if let Some((_, s)) = attr_det {
                     return Err(Diagnostic::new(
                         DiagCode::E0102ParseError,
@@ -126,6 +210,13 @@ impl Parser {
                     .map(ItemAst::TypeAlias)
             }
             TokenKind::Struct => {
+                if let Some(v) = attr_verify {
+                    return Err(Diagnostic::new(
+                        DiagCode::E0216InvalidVerifyAttr,
+                        "`@verify` attribute is only allowed on candidate `fn` declarations, not `struct`",
+                        Some(v.span),
+                    ));
+                }
                 if let Some((_, s)) = attr_det {
                     return Err(Diagnostic::new(
                         DiagCode::E0102ParseError,
@@ -136,6 +227,13 @@ impl Parser {
                 self.parse_struct_decl(start_span, vis).map(ItemAst::Struct)
             }
             TokenKind::Enum => {
+                if let Some(v) = attr_verify {
+                    return Err(Diagnostic::new(
+                        DiagCode::E0216InvalidVerifyAttr,
+                        "`@verify` attribute is only allowed on candidate `fn` declarations, not `enum`",
+                        Some(v.span),
+                    ));
+                }
                 if let Some((_, s)) = attr_det {
                     return Err(Diagnostic::new(
                         DiagCode::E0102ParseError,
@@ -146,6 +244,13 @@ impl Parser {
                 self.parse_enum_decl(start_span, vis).map(ItemAst::Enum)
             }
             TokenKind::Contract => {
+                if let Some(v) = attr_verify {
+                    return Err(Diagnostic::new(
+                        DiagCode::E0216InvalidVerifyAttr,
+                        "`@verify` attribute is only allowed on candidate `fn` declarations, not `contract`",
+                        Some(v.span),
+                    ));
+                }
                 let determinism = attr_det
                     .map(|(d, _)| d)
                     .unwrap_or(Determinism::Deterministic);
@@ -153,6 +258,13 @@ impl Parser {
                     .map(ItemAst::Contract)
             }
             TokenKind::Spec => {
+                if let Some(v) = attr_verify {
+                    return Err(Diagnostic::new(
+                        DiagCode::E0216InvalidVerifyAttr,
+                        "`@verify` attribute is only allowed on candidate `fn` declarations, not `spec`",
+                        Some(v.span),
+                    ));
+                }
                 if let Some((_, attr_span)) = attr_det {
                     return Err(Diagnostic::new(
                         DiagCode::E0102ParseError,
@@ -170,9 +282,17 @@ impl Parser {
                         Some(attr_span),
                     ));
                 }
-                self.parse_fn(start_span, vis).map(ItemAst::Function)
+                self.parse_fn(start_span, vis, attr_verify)
+                    .map(ItemAst::Function)
             }
             TokenKind::Law => {
+                if let Some(v) = attr_verify {
+                    return Err(Diagnostic::new(
+                        DiagCode::E0216InvalidVerifyAttr,
+                        "`@verify` attribute is only allowed on candidate `fn` declarations, not `law`",
+                        Some(v.span),
+                    ));
+                }
                 if vis == Visibility::Public || attr_det.is_some() {
                     return Err(Diagnostic::new(
                         DiagCode::E0102ParseError,
@@ -183,6 +303,13 @@ impl Parser {
                 self.parse_law(start_span).map(ItemAst::Law)
             }
             TokenKind::Decision => {
+                if let Some(v) = attr_verify {
+                    return Err(Diagnostic::new(
+                        DiagCode::E0216InvalidVerifyAttr,
+                        "`@verify` attribute is only allowed on candidate `fn` declarations, not `decision`",
+                        Some(v.span),
+                    ));
+                }
                 if vis == Visibility::Public || attr_det.is_some() {
                     return Err(Diagnostic::new(
                         DiagCode::E0102ParseError,
@@ -501,7 +628,12 @@ impl Parser {
         })
     }
 
-    fn parse_fn(&mut self, start_span: Span, vis: Visibility) -> Result<FnAst, Diagnostic> {
+    fn parse_fn(
+        &mut self,
+        start_span: Span,
+        vis: Visibility,
+        verify: Option<VerifyAttrAst>,
+    ) -> Result<FnAst, Diagnostic> {
         let flavor = if self.at(&TokenKind::Total) {
             self.bump();
             FnFlavor::Total
@@ -588,6 +720,7 @@ impl Parser {
         let body = self.parse_block_expr()?;
         let span = start_span.merge(body.span());
         Ok(FnAst {
+            verify,
             vis,
             flavor,
             name,
@@ -646,12 +779,13 @@ impl Parser {
         self.expect(&TokenKind::LBrace, "expected '{' in decision body")?;
 
         let mut inputs: Option<Vec<ExprAst>> = None;
-        let mut expect: Option<ExprAst> = None;
+        let mut expect_exact: Option<DecisionExpectAst> = None;
+        let mut expect_where: Option<DecisionExpectAst> = None;
         let mut rationale: Option<String> = None;
 
         while !self.at(&TokenKind::RBrace) && !self.at(&TokenKind::Eof) {
-            let (field, fspan) =
-                self.expect_ident("expected field (`input`, `expect`, `rationale`)")?;
+            let (field, fspan) = self
+                .expect_ident("expected field (`input`, `expect`, `expect_where`, `rationale`)")?;
             self.expect(&TokenKind::Colon, "expected ':' after decision field")?;
             match field.as_str() {
                 "input" => {
@@ -673,7 +807,58 @@ impl Parser {
                     }
                 }
                 "expect" => {
-                    expect = Some(self.parse_expr_with_brace(true)?);
+                    let expr = self.parse_expr_with_brace(true)?;
+                    let field_span = fspan.merge(expr.span());
+                    if expect_where.is_some() {
+                        return Err(Diagnostic::new(
+                            DiagCode::E0102ParseError,
+                            "decision cannot specify both `expect:` and `expect_where:`",
+                            Some(field_span),
+                        ));
+                    }
+                    if expect_exact.is_some() {
+                        return Err(Diagnostic::new(
+                            DiagCode::E0102ParseError,
+                            "duplicate `expect:` field in decision",
+                            Some(field_span),
+                        ));
+                    }
+                    expect_exact = Some(DecisionExpectAst::Exact(expr));
+                }
+                "expect_where" => {
+                    self.expect(
+                        &TokenKind::Pipe,
+                        "expected '|result|' binder after `expect_where:`",
+                    )?;
+                    let (binder, binder_span) = self.expect_ident(
+                        "expected result binder name inside '|...|' in `expect_where`",
+                    )?;
+                    self.expect(
+                        &TokenKind::Pipe,
+                        "expected closing '|' after `expect_where` binder",
+                    )?;
+                    let predicate = self.parse_expr_with_brace(true)?;
+                    let field_span = fspan.merge(predicate.span());
+                    if expect_exact.is_some() {
+                        return Err(Diagnostic::new(
+                            DiagCode::E0102ParseError,
+                            "decision cannot specify both `expect:` and `expect_where:`",
+                            Some(field_span),
+                        ));
+                    }
+                    if expect_where.is_some() {
+                        return Err(Diagnostic::new(
+                            DiagCode::E0102ParseError,
+                            "duplicate `expect_where:` field in decision",
+                            Some(field_span),
+                        ));
+                    }
+                    expect_where = Some(DecisionExpectAst::Where {
+                        binder,
+                        binder_span,
+                        predicate,
+                        span: field_span,
+                    });
                 }
                 "rationale" => match &self.peek().kind {
                     TokenKind::StringLit(s) => {
@@ -709,10 +894,10 @@ impl Parser {
                 Some(start_span.merge(end_tok.span)),
             )
         })?;
-        let expect = expect.ok_or_else(|| {
+        let expect = expect_exact.or(expect_where).ok_or_else(|| {
             Diagnostic::new(
                 DiagCode::E0102ParseError,
-                "decision missing `expect:` field",
+                "decision missing `expect:` or `expect_where:` field",
                 Some(start_span.merge(end_tok.span)),
             )
         })?;

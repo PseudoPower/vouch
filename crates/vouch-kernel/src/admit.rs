@@ -852,6 +852,11 @@ fn extract_canon_facts(canon: &CanonTerm, when_true: bool, facts: &mut PathFacts
             };
             match eff_op {
                 Some(VclBinOp::Ne) => {
+                    if let CanonTerm::Lit(VclValue::Bool(b)) = cr.as_ref() {
+                        extract_canon_facts(cl, !*b, facts);
+                    } else if let CanonTerm::Lit(VclValue::Bool(b)) = cl.as_ref() {
+                        extract_canon_facts(cr, !*b, facts);
+                    }
                     if is_zero_num_term(cr) {
                         insert_nonzero(facts, (**cl).clone());
                     } else if is_zero_num_term(cl) {
@@ -871,6 +876,11 @@ fn extract_canon_facts(canon: &CanonTerm, when_true: bool, facts: &mut PathFacts
                     }
                 }
                 Some(VclBinOp::Eq) => {
+                    if let CanonTerm::Lit(VclValue::Bool(b)) = cr.as_ref() {
+                        extract_canon_facts(cl, *b, facts);
+                    } else if let CanonTerm::Lit(VclValue::Bool(b)) = cl.as_ref() {
+                        extract_canon_facts(cr, *b, facts);
+                    }
                     facts.ge_pairs.insert(((**cl).clone(), (**cr).clone()));
                     facts.ge_pairs.insert(((**cr).clone(), (**cl).clone()));
                     if facts.is_nonzero_canon(cr) {
@@ -961,54 +971,110 @@ fn extract_canon_facts(canon: &CanonTerm, when_true: bool, facts: &mut PathFacts
             }
         }
         CanonTerm::If(inner_c, then_b, else_b) => {
-            if when_true && **else_b == CanonTerm::Lit(VclValue::Bool(false)) {
-                extract_canon_facts(inner_c, true, facts);
-                extract_canon_facts(then_b, true, facts);
-            } else if !when_true && **then_b == CanonTerm::Lit(VclValue::Bool(true)) {
-                extract_canon_facts(inner_c, false, facts);
-                extract_canon_facts(else_b, false, facts);
-            } else if **then_b == CanonTerm::Lit(VclValue::Bool(false))
-                && **else_b == CanonTerm::Lit(VclValue::Bool(true))
-            {
+            let then_is_true = **then_b == CanonTerm::Lit(VclValue::Bool(true));
+            let then_is_false = **then_b == CanonTerm::Lit(VclValue::Bool(false));
+            let else_is_true = **else_b == CanonTerm::Lit(VclValue::Bool(true));
+            let else_is_false = **else_b == CanonTerm::Lit(VclValue::Bool(false));
+            if else_is_false {
+                if when_true {
+                    extract_canon_facts(inner_c, true, facts);
+                    extract_canon_facts(then_b, true, facts);
+                } else if then_is_true {
+                    extract_canon_facts(inner_c, false, facts);
+                } else if is_provably_bool_canon(inner_c, true, facts) {
+                    extract_canon_facts(then_b, false, facts);
+                } else if is_provably_bool_canon(then_b, true, facts) {
+                    extract_canon_facts(inner_c, false, facts);
+                }
+            } else if then_is_true {
+                if !when_true {
+                    extract_canon_facts(inner_c, false, facts);
+                    extract_canon_facts(else_b, false, facts);
+                } else if is_provably_bool_canon(inner_c, false, facts) {
+                    extract_canon_facts(else_b, true, facts);
+                } else if is_provably_bool_canon(else_b, false, facts) {
+                    extract_canon_facts(inner_c, true, facts);
+                }
+            } else if then_is_false && else_is_true {
                 extract_canon_facts(inner_c, !when_true, facts);
+            } else if is_provably_bool_canon(inner_c, true, facts) {
+                extract_canon_facts(then_b, when_true, facts);
+            } else if is_provably_bool_canon(inner_c, false, facts) {
+                extract_canon_facts(else_b, when_true, facts);
             }
         }
         _ => {}
     }
 }
 
+fn is_term_bool_lit(term: &VclTerm, expected: bool, env: &CanonEnv<'_>) -> bool {
+    matches!(term, VclTerm::Lit { value: VclValue::Bool(b), .. } if *b == expected)
+        || CanonTerm::from_term_env(term, env) == Some(CanonTerm::Lit(VclValue::Bool(expected)))
+}
+
 fn extract_facts(cond: &VclTerm, when_true: bool, facts: &mut PathFacts) {
-    if let Some(canon) = CanonTerm::from_term(cond, &facts.alias_env) {
-        extract_canon_facts(&canon, when_true, facts);
-        return;
+    if let Some(canon) = CanonTerm::from_term(cond, &facts.alias_env)
+        && !matches!(canon, CanonTerm::Lit(_))
+    {
+        if when_true {
+            facts.known_true.insert(canon);
+        } else {
+            facts.known_false.insert(canon);
+        }
     }
     match cond {
         VclTerm::Unary {
             op: VclUnaryOp::Not,
             expr,
             ..
-        } => extract_facts(expr, !when_true, facts),
+        } => {
+            extract_facts(expr, !when_true, facts);
+        }
         VclTerm::If {
             cond: inner_c,
             then_branch,
             else_branch,
             ..
         } => {
-            let t_canon = CanonTerm::from_term(then_branch, &facts.alias_env);
-            let e_canon = CanonTerm::from_term(else_branch, &facts.alias_env);
-            if when_true && e_canon == Some(CanonTerm::Lit(VclValue::Bool(false))) {
-                extract_facts(inner_c, true, facts);
-                extract_facts(then_branch, true, facts);
-            } else if !when_true && t_canon == Some(CanonTerm::Lit(VclValue::Bool(true))) {
-                extract_facts(inner_c, false, facts);
-                extract_facts(else_branch, false, facts);
-            } else if t_canon == Some(CanonTerm::Lit(VclValue::Bool(false)))
-                && e_canon == Some(CanonTerm::Lit(VclValue::Bool(true)))
-            {
+            let env = CanonEnv::Caller(&facts.alias_env);
+            let then_is_true = is_term_bool_lit(then_branch, true, &env);
+            let then_is_false = is_term_bool_lit(then_branch, false, &env);
+            let else_is_true = is_term_bool_lit(else_branch, true, &env);
+            let else_is_false = is_term_bool_lit(else_branch, false, &env);
+
+            if else_is_false {
+                if when_true {
+                    extract_facts(inner_c, true, facts);
+                    extract_facts(then_branch, true, facts);
+                } else if then_is_true {
+                    extract_facts(inner_c, false, facts);
+                } else if facts.is_provably_true(inner_c) {
+                    extract_facts(then_branch, false, facts);
+                } else if facts.is_provably_true(then_branch) {
+                    extract_facts(inner_c, false, facts);
+                }
+            } else if then_is_true {
+                if !when_true {
+                    extract_facts(inner_c, false, facts);
+                    extract_facts(else_branch, false, facts);
+                } else if facts.is_provably_false(inner_c) {
+                    extract_facts(else_branch, true, facts);
+                } else if facts.is_provably_false(else_branch) {
+                    extract_facts(inner_c, true, facts);
+                }
+            } else if then_is_false && else_is_true {
                 extract_facts(inner_c, !when_true, facts);
+            } else if facts.is_provably_true(inner_c) {
+                extract_facts(then_branch, when_true, facts);
+            } else if facts.is_provably_false(inner_c) {
+                extract_facts(else_branch, when_true, facts);
             }
         }
-        _ => {}
+        _ => {
+            if let Some(canon) = CanonTerm::from_term(cond, &facts.alias_env) {
+                extract_canon_facts(&canon, when_true, facts);
+            }
+        }
     }
 }
 
@@ -3054,6 +3120,7 @@ pub(crate) fn check_domain(
             scrutinee: &'a VclTerm,
             scrut_ty: VclType,
             arm: &'a VclMatchArm,
+            bool_refinement: Option<bool>,
             origin: &'a Option<SourceOrigin>,
         },
         MatchAfterGuard {
@@ -3384,19 +3451,67 @@ pub(crate) fn check_domain(
                 origin,
             } => {
                 let scrut_ty = typecheck_term(scrutinee, &scope, reg, def_name)?;
-                for arm in arms.iter().rev() {
-                    work.push(DomainWork::EnterMatchArm {
-                        scrutinee,
-                        scrut_ty: scrut_ty.clone(),
-                        arm,
-                        origin,
-                    });
+                if scrut_ty == VclType::Bool {
+                    let mut seen_unguarded_true = false;
+                    let mut seen_unguarded_false = false;
+                    let bool_refinements: Vec<Option<bool>> = arms
+                        .iter()
+                        .map(|arm| match &arm.pattern {
+                            VclPattern::Lit(VclValue::Bool(true)) => {
+                                if arm.guard.is_none() {
+                                    seen_unguarded_true = true;
+                                }
+                                Some(true)
+                            }
+                            VclPattern::Lit(VclValue::Bool(false)) => {
+                                if arm.guard.is_none() {
+                                    seen_unguarded_false = true;
+                                }
+                                Some(false)
+                            }
+                            VclPattern::Wildcard | VclPattern::Bind(_) => {
+                                let refined = if seen_unguarded_true && !seen_unguarded_false {
+                                    Some(false)
+                                } else if seen_unguarded_false && !seen_unguarded_true {
+                                    Some(true)
+                                } else {
+                                    None
+                                };
+                                if arm.guard.is_none() {
+                                    seen_unguarded_true = true;
+                                    seen_unguarded_false = true;
+                                }
+                                refined
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    for (arm, bool_refinement) in arms.iter().zip(bool_refinements).rev() {
+                        work.push(DomainWork::EnterMatchArm {
+                            scrutinee,
+                            scrut_ty: scrut_ty.clone(),
+                            arm,
+                            bool_refinement,
+                            origin,
+                        });
+                    }
+                } else {
+                    for arm in arms.iter().rev() {
+                        work.push(DomainWork::EnterMatchArm {
+                            scrutinee,
+                            scrut_ty: scrut_ty.clone(),
+                            arm,
+                            bool_refinement: None,
+                            origin,
+                        });
+                    }
                 }
             }
             DomainWork::EnterMatchArm {
                 scrutinee,
                 scrut_ty,
                 arm,
+                bool_refinement,
                 origin,
             } => {
                 let mut arm_bindings = BTreeMap::new();
@@ -3411,13 +3526,26 @@ pub(crate) fn check_domain(
                 let bound: BTreeSet<VarId> = arm_bindings.keys().copied().collect();
                 let mut arm_reachable = true;
 
-                // Refine path facts when matching on `if cond then StepReturn(..) else StepContinue(..)`
+                // Refine path facts when matching on a `Bool`-typed scrutinee (`true` / `false` /
+                // complementary `_` or `Bind` arms) or on `if cond then StepReturn(..) else StepContinue(..)`
                 // (and its symmetric forms) emitted for partial early returns.
-                // CRITICAL: evaluate `cond` strictly in the OUTER `facts` scope FIRST, then strip all
-                // facts mentioning pattern-bound variables via `without_vars(&bound)` so outer facts can
-                // never leak onto a shadowed pattern binder (even when `cond` is non-canonical).
+                // CRITICAL: evaluate `scrutinee` / `cond` strictly in the OUTER `facts` scope FIRST,
+                // then strip all facts mentioning pattern-bound variables via `without_vars(&bound)`
+                // so outer facts can never leak onto a shadowed pattern binder.
                 let mut refined_outer_facts: Option<PathFacts> = None;
-                if let VclTerm::If {
+                if let Some(expected_bool) = bool_refinement {
+                    if (expected_bool && facts.is_provably_false(scrutinee))
+                        || (!expected_bool && facts.is_provably_true(scrutinee))
+                    {
+                        arm_reachable = false;
+                    } else {
+                        refined_outer_facts = Some(if expected_bool {
+                            facts.with_true_cond(scrutinee)
+                        } else {
+                            facts.with_false_cond(scrutinee)
+                        });
+                    }
+                } else if let VclTerm::If {
                     cond,
                     then_branch,
                     else_branch,
@@ -3453,10 +3581,17 @@ pub(crate) fn check_domain(
                 if !arm_reachable && arm.guard.is_none() {
                     continue;
                 }
-                let arm_facts = match refined_outer_facts {
+                let mut arm_facts = match refined_outer_facts {
                     Some(ref outer) => outer.without_vars(&bound),
                     None => facts.without_vars(&bound),
                 };
+                if let (Some(expected_bool), VclPattern::Bind(vid)) =
+                    (bool_refinement, &arm.pattern)
+                {
+                    arm_facts
+                        .alias_env
+                        .insert(*vid, CanonTerm::Lit(VclValue::Bool(expected_bool)));
+                }
                 set_facts_with_restore(&mut work, &mut facts, arm_facts);
                 let mut saved = Vec::with_capacity(arm_bindings.len());
                 for (vid, bty) in arm_bindings {
@@ -3710,17 +3845,155 @@ fn can_discharge_callee_req(
     is_provably_bool(req, true, &CanonEnv::Callee(&sub_alias), caller_facts)
 }
 
+fn is_provably_bool_canon(canon: &CanonTerm, expected: bool, facts: &PathFacts) -> bool {
+    if let CanonTerm::Lit(VclValue::Bool(b)) = canon {
+        return *b == expected;
+    }
+    if expected && facts.known_true.contains(canon) {
+        return true;
+    }
+    if !expected && facts.known_false.contains(canon) {
+        return true;
+    }
+    match canon {
+        CanonTerm::Unary(VclUnaryOp::Not, inner) => is_provably_bool_canon(inner, !expected, facts),
+        CanonTerm::Binary(op, cl, cr) => {
+            if let (CanonTerm::Lit(lv), CanonTerm::Lit(rv)) = (cl.as_ref(), cr.as_ref())
+                && let Some(res) = eval_lit_binop(*op, lv, rv)
+            {
+                return res == expected;
+            }
+            match (op, expected) {
+                (VclBinOp::Ne, true) | (VclBinOp::Eq, false) => {
+                    if let CanonTerm::Lit(VclValue::Bool(b)) = cr.as_ref()
+                        && is_provably_bool_canon(cl, !*b, facts)
+                    {
+                        return true;
+                    }
+                    if let CanonTerm::Lit(VclValue::Bool(b)) = cl.as_ref()
+                        && is_provably_bool_canon(cr, !*b, facts)
+                    {
+                        return true;
+                    }
+                    if is_zero_num_term(cr) && facts.is_nonzero_canon(cl) {
+                        return true;
+                    }
+                    if is_zero_num_term(cl) && facts.is_nonzero_canon(cr) {
+                        return true;
+                    }
+                    let ne_lr = CanonTerm::Binary(VclBinOp::Ne, cl.clone(), cr.clone());
+                    let ne_rl = CanonTerm::Binary(VclBinOp::Ne, cr.clone(), cl.clone());
+                    let eq_lr = CanonTerm::Binary(VclBinOp::Eq, cl.clone(), cr.clone());
+                    let eq_rl = CanonTerm::Binary(VclBinOp::Eq, cr.clone(), cl.clone());
+                    facts.known_true.contains(&ne_lr)
+                        || facts.known_true.contains(&ne_rl)
+                        || facts.known_false.contains(&eq_lr)
+                        || facts.known_false.contains(&eq_rl)
+                }
+                (VclBinOp::Eq, true) | (VclBinOp::Ne, false) => {
+                    if cl == cr {
+                        return true;
+                    }
+                    if let CanonTerm::Lit(VclValue::Bool(b)) = cr.as_ref()
+                        && is_provably_bool_canon(cl, *b, facts)
+                    {
+                        return true;
+                    }
+                    if let CanonTerm::Lit(VclValue::Bool(b)) = cl.as_ref()
+                        && is_provably_bool_canon(cr, *b, facts)
+                    {
+                        return true;
+                    }
+                    let eq_lr = CanonTerm::Binary(VclBinOp::Eq, cl.clone(), cr.clone());
+                    let eq_rl = CanonTerm::Binary(VclBinOp::Eq, cr.clone(), cl.clone());
+                    let ne_lr = CanonTerm::Binary(VclBinOp::Ne, cl.clone(), cr.clone());
+                    let ne_rl = CanonTerm::Binary(VclBinOp::Ne, cr.clone(), cl.clone());
+                    facts.known_true.contains(&eq_lr)
+                        || facts.known_true.contains(&eq_rl)
+                        || facts.known_false.contains(&ne_lr)
+                        || facts.known_false.contains(&ne_rl)
+                }
+                (VclBinOp::Ge, true) | (VclBinOp::Lt, false) => {
+                    if cl == cr || facts.ge_pairs.contains(&((**cl).clone(), (**cr).clone())) {
+                        return true;
+                    }
+                    if facts.has_u64_bound(cl) || facts.has_u64_bound(cr) {
+                        let (l_lo, _) = facts.u64_bounds(cl);
+                        let (_, r_hi) = facts.u64_bounds(cr);
+                        return l_lo >= r_hi;
+                    }
+                    false
+                }
+                (VclBinOp::Gt, true) | (VclBinOp::Le, false) => {
+                    if facts.has_u64_bound(cl) || facts.has_u64_bound(cr) {
+                        let (l_lo, _) = facts.u64_bounds(cl);
+                        let (_, r_hi) = facts.u64_bounds(cr);
+                        return l_lo > r_hi;
+                    }
+                    false
+                }
+                (VclBinOp::Le, true) | (VclBinOp::Gt, false) => {
+                    if cl == cr || facts.ge_pairs.contains(&((**cr).clone(), (**cl).clone())) {
+                        return true;
+                    }
+                    if facts.has_u64_bound(cl) || facts.has_u64_bound(cr) {
+                        let (_, l_hi) = facts.u64_bounds(cl);
+                        let (r_lo, _) = facts.u64_bounds(cr);
+                        return l_hi <= r_lo;
+                    }
+                    false
+                }
+                (VclBinOp::Lt, true) | (VclBinOp::Ge, false) => {
+                    if facts.has_u64_bound(cl) || facts.has_u64_bound(cr) {
+                        let (_, l_hi) = facts.u64_bounds(cl);
+                        let (r_lo, _) = facts.u64_bounds(cr);
+                        return l_hi < r_lo;
+                    }
+                    false
+                }
+                _ => false,
+            }
+        }
+        CanonTerm::If(c, then_b, else_b) => {
+            if is_provably_bool_canon(c, true, facts) {
+                return is_provably_bool_canon(then_b, expected, facts);
+            }
+            if is_provably_bool_canon(c, false, facts) {
+                return is_provably_bool_canon(else_b, expected, facts);
+            }
+            let then_is_true = **then_b == CanonTerm::Lit(VclValue::Bool(true));
+            let then_is_false = **then_b == CanonTerm::Lit(VclValue::Bool(false));
+            let else_is_true = **else_b == CanonTerm::Lit(VclValue::Bool(true));
+            let else_is_false = **else_b == CanonTerm::Lit(VclValue::Bool(false));
+            if else_is_false {
+                if expected {
+                    is_provably_bool_canon(c, true, facts)
+                        && is_provably_bool_canon(then_b, true, facts)
+                } else {
+                    is_provably_bool_canon(c, false, facts)
+                        || is_provably_bool_canon(then_b, false, facts)
+                }
+            } else if then_is_true {
+                if expected {
+                    is_provably_bool_canon(c, true, facts)
+                        || is_provably_bool_canon(else_b, true, facts)
+                } else {
+                    is_provably_bool_canon(c, false, facts)
+                        && is_provably_bool_canon(else_b, false, facts)
+                }
+            } else if then_is_false && else_is_true {
+                is_provably_bool_canon(c, !expected, facts)
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
 fn is_provably_bool(cond: &VclTerm, expected: bool, env: &CanonEnv<'_>, facts: &PathFacts) -> bool {
     if let Some(canon) = CanonTerm::from_term_env(cond, env) {
-        if let CanonTerm::Lit(VclValue::Bool(b)) = canon {
-            return b == expected;
-        }
-        if expected && facts.known_true.contains(&canon) {
-            return true;
-        }
-        if !expected && facts.known_false.contains(&canon) {
-            return true;
-        }
+        return is_provably_bool_canon(&canon, expected, facts);
     }
     match cond {
         VclTerm::Lit {
@@ -3732,103 +4005,6 @@ fn is_provably_bool(cond: &VclTerm, expected: bool, env: &CanonEnv<'_>, facts: &
             expr,
             ..
         } => is_provably_bool(expr, !expected, env, facts),
-        VclTerm::Binary { op, lhs, rhs, .. } => {
-            let (Some(cl), Some(cr)) = (
-                CanonTerm::from_term_env(lhs, env),
-                CanonTerm::from_term_env(rhs, env),
-            ) else {
-                return false;
-            };
-            if let (CanonTerm::Lit(lv), CanonTerm::Lit(rv)) = (&cl, &cr)
-                && let Some(res) = eval_lit_binop(*op, lv, rv)
-            {
-                return res == expected;
-            }
-            match (op, expected) {
-                (VclBinOp::Ne, true) | (VclBinOp::Eq, false) => {
-                    if is_zero_num_term(&cr) && facts.is_nonzero_canon(&cl) {
-                        return true;
-                    }
-                    if is_zero_num_term(&cl) && facts.is_nonzero_canon(&cr) {
-                        return true;
-                    }
-                    let ne_lr =
-                        CanonTerm::Binary(VclBinOp::Ne, Box::new(cl.clone()), Box::new(cr.clone()));
-                    let ne_rl =
-                        CanonTerm::Binary(VclBinOp::Ne, Box::new(cr.clone()), Box::new(cl.clone()));
-                    let eq_lr = CanonTerm::Binary(VclBinOp::Eq, Box::new(cl), Box::new(cr));
-                    let eq_rl = match &eq_lr {
-                        CanonTerm::Binary(_, l, r) => {
-                            CanonTerm::Binary(VclBinOp::Eq, r.clone(), l.clone())
-                        }
-                        _ => unreachable!(),
-                    };
-                    facts.known_true.contains(&ne_lr)
-                        || facts.known_true.contains(&ne_rl)
-                        || facts.known_false.contains(&eq_lr)
-                        || facts.known_false.contains(&eq_rl)
-                }
-                (VclBinOp::Eq, true) | (VclBinOp::Ne, false) => {
-                    if cl == cr {
-                        return true;
-                    }
-                    let eq_lr =
-                        CanonTerm::Binary(VclBinOp::Eq, Box::new(cl.clone()), Box::new(cr.clone()));
-                    let eq_rl =
-                        CanonTerm::Binary(VclBinOp::Eq, Box::new(cr.clone()), Box::new(cl.clone()));
-                    let ne_lr = CanonTerm::Binary(VclBinOp::Ne, Box::new(cl), Box::new(cr));
-                    let ne_rl = match &ne_lr {
-                        CanonTerm::Binary(_, l, r) => {
-                            CanonTerm::Binary(VclBinOp::Ne, r.clone(), l.clone())
-                        }
-                        _ => unreachable!(),
-                    };
-                    facts.known_true.contains(&eq_lr)
-                        || facts.known_true.contains(&eq_rl)
-                        || facts.known_false.contains(&ne_lr)
-                        || facts.known_false.contains(&ne_rl)
-                }
-                (VclBinOp::Ge, true) | (VclBinOp::Lt, false) => {
-                    if cl == cr || facts.ge_pairs.contains(&(cl.clone(), cr.clone())) {
-                        return true;
-                    }
-                    if facts.has_u64_bound(&cl) || facts.has_u64_bound(&cr) {
-                        let (l_lo, _) = facts.u64_bounds(&cl);
-                        let (_, r_hi) = facts.u64_bounds(&cr);
-                        return l_lo >= r_hi;
-                    }
-                    false
-                }
-                (VclBinOp::Gt, true) | (VclBinOp::Le, false) => {
-                    if facts.has_u64_bound(&cl) || facts.has_u64_bound(&cr) {
-                        let (l_lo, _) = facts.u64_bounds(&cl);
-                        let (_, r_hi) = facts.u64_bounds(&cr);
-                        return l_lo > r_hi;
-                    }
-                    false
-                }
-                (VclBinOp::Le, true) | (VclBinOp::Gt, false) => {
-                    if cl == cr || facts.ge_pairs.contains(&(cr.clone(), cl.clone())) {
-                        return true;
-                    }
-                    if facts.has_u64_bound(&cl) || facts.has_u64_bound(&cr) {
-                        let (_, l_hi) = facts.u64_bounds(&cl);
-                        let (r_lo, _) = facts.u64_bounds(&cr);
-                        return l_hi <= r_lo;
-                    }
-                    false
-                }
-                (VclBinOp::Lt, true) | (VclBinOp::Ge, false) => {
-                    if facts.has_u64_bound(&cl) || facts.has_u64_bound(&cr) {
-                        let (_, l_hi) = facts.u64_bounds(&cl);
-                        let (r_lo, _) = facts.u64_bounds(&cr);
-                        return l_hi < r_lo;
-                    }
-                    false
-                }
-                _ => false,
-            }
-        }
         VclTerm::If {
             cond: c,
             then_branch,
@@ -3841,9 +4017,11 @@ fn is_provably_bool(cond: &VclTerm, expected: bool, env: &CanonEnv<'_>, facts: &
             if is_provably_bool(c, false, env, facts) {
                 return is_provably_bool(else_branch, expected, env, facts);
             }
-            let t_canon = CanonTerm::from_term_env(then_branch, env);
-            let e_canon = CanonTerm::from_term_env(else_branch, env);
-            if e_canon == Some(CanonTerm::Lit(VclValue::Bool(false))) {
+            let then_is_true = is_term_bool_lit(then_branch, true, env);
+            let then_is_false = is_term_bool_lit(then_branch, false, env);
+            let else_is_true = is_term_bool_lit(else_branch, true, env);
+            let else_is_false = is_term_bool_lit(else_branch, false, env);
+            if else_is_false {
                 if expected {
                     is_provably_bool(c, true, env, facts)
                         && is_provably_bool(then_branch, true, env, facts)
@@ -3851,7 +4029,7 @@ fn is_provably_bool(cond: &VclTerm, expected: bool, env: &CanonEnv<'_>, facts: &
                     is_provably_bool(c, false, env, facts)
                         || is_provably_bool(then_branch, false, env, facts)
                 }
-            } else if t_canon == Some(CanonTerm::Lit(VclValue::Bool(true))) {
+            } else if then_is_true {
                 if expected {
                     is_provably_bool(c, true, env, facts)
                         || is_provably_bool(else_branch, true, env, facts)
@@ -3859,9 +4037,7 @@ fn is_provably_bool(cond: &VclTerm, expected: bool, env: &CanonEnv<'_>, facts: &
                     is_provably_bool(c, false, env, facts)
                         && is_provably_bool(else_branch, false, env, facts)
                 }
-            } else if t_canon == Some(CanonTerm::Lit(VclValue::Bool(false)))
-                && e_canon == Some(CanonTerm::Lit(VclValue::Bool(true)))
-            {
+            } else if then_is_false && else_is_true {
                 is_provably_bool(c, !expected, env, facts)
             } else {
                 false

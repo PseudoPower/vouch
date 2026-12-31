@@ -4,7 +4,7 @@ use num_bigint::BigInt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub const VIR_VERSION: &str = "vir-s1-v0";
+pub const VIR_VERSION: &str = "vir-s2-v0";
 
 /// Explicit runtime integer representation chosen during SIR → VIR lowering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -74,6 +74,69 @@ pub enum VirPassMode {
     ByVal,
     ByRef,
     InOutMut,
+    DeltaMapMut,
+    CowStageMut,
+}
+
+impl VirPassMode {
+    /// Returns `true` if this passing mode carries a mutable `inout` reference
+    /// (raw `&mut T`, `&mut DeltaMap`, or `&mut CowStage`).
+    pub fn is_mut_inout(self) -> bool {
+        matches!(self, Self::InOutMut | Self::DeltaMapMut | Self::CowStageMut)
+    }
+}
+
+/// Isolation container strategy used for a staged `inout` parameter inside a
+/// `@verify` witness wrapper.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum VirIsolationMode {
+    DeltaMap,
+    CowStage,
+}
+
+/// Metadata describing one staged `inout` parameter of a `@verify` wrapper.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VirStagedParam {
+    pub param_name: String,
+    pub ty: VirType,
+    pub isolation: VirIsolationMode,
+}
+
+/// One lowered arm of a `via` adapter clause inside a `@verify` wrapper.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VirViaArmSpec {
+    pub pattern: VirPattern,
+    pub guard: Option<VirExpr>,
+    pub frame_preserved_params: Vec<String>,
+    pub exposed_inout_params: Vec<String>,
+    pub obs_expr: VirExpr,
+}
+
+/// Lowered `via` adapter specification for a candidate or fallback inside a
+/// `@verify` witness wrapper.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VirViaSpec {
+    pub ret_binder: String,
+    pub contract_param_order: Vec<usize>,
+    pub arms: Vec<VirViaArmSpec>,
+}
+
+/// Runtime witness wrapper specification for a function annotated with
+/// `@verify(witness = ..., fallback = ...)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VirWitnessWrapper {
+    pub is_pub: bool,
+    pub name: String,
+    pub params: Vec<VirParam>,
+    pub ret_ty: VirType,
+    pub raw_fn_name: String,
+    pub fallback_fn_name: String,
+    pub fallback_staged_fn_name: Option<String>,
+    pub witness_fn_name: String,
+    pub witness_param_modes: Vec<VirPassMode>,
+    pub staged_params: Vec<VirStagedParam>,
+    pub candidate_via: Option<VirViaSpec>,
+    pub fallback_via: Option<VirViaSpec>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,6 +175,7 @@ pub struct VirModule {
     pub structs: Vec<VirStructDecl>,
     pub enums: Vec<VirEnumDecl>,
     pub functions: Vec<VirFn>,
+    pub wrappers: Vec<VirWitnessWrapper>,
 }
 
 impl VirModule {
@@ -120,11 +184,21 @@ impl VirModule {
         enums: Vec<VirEnumDecl>,
         functions: Vec<VirFn>,
     ) -> Self {
+        Self::with_wrappers(structs, enums, functions, Vec::new())
+    }
+
+    pub fn with_wrappers(
+        structs: Vec<VirStructDecl>,
+        enums: Vec<VirEnumDecl>,
+        functions: Vec<VirFn>,
+        wrappers: Vec<VirWitnessWrapper>,
+    ) -> Self {
         Self {
             vir_version: VIR_VERSION.to_string(),
             structs,
             enums,
             functions,
+            wrappers,
         }
     }
 
@@ -138,6 +212,10 @@ impl VirModule {
 
     pub fn find_function(&self, name: &str) -> Option<&VirFn> {
         self.functions.iter().find(|f| f.name == name)
+    }
+
+    pub fn find_wrapper(&self, name: &str) -> Option<&VirWitnessWrapper> {
+        self.wrappers.iter().find(|w| w.name == name)
     }
 
     /// Compute a deterministic SHA-256 hex digest over the canonical VIR representation.
@@ -156,6 +234,10 @@ impl VirModule {
         h.len(self.functions.len());
         for f in &self.functions {
             hash_fn(f, &mut h);
+        }
+        h.len(self.wrappers.len());
+        for w in &self.wrappers {
+            hash_witness_wrapper(w, &mut h);
         }
         h.finish_hex()
     }
@@ -244,6 +326,22 @@ impl VirCallArg {
         Self {
             is_inout: true,
             pass_mode: VirPassMode::InOutMut,
+            expr,
+        }
+    }
+
+    pub fn delta_map_mut(expr: VirExpr) -> Self {
+        Self {
+            is_inout: true,
+            pass_mode: VirPassMode::DeltaMapMut,
+            expr,
+        }
+    }
+
+    pub fn cow_stage_mut(expr: VirExpr) -> Self {
+        Self {
+            is_inout: true,
+            pass_mode: VirPassMode::CowStageMut,
             expr,
         }
     }
@@ -377,6 +475,8 @@ pub enum VirExpr {
     I64Lit(i64),
     I128Lit(i128),
     Var(String),
+    /// Reference to the immutable entry base of a staged `inout` parameter (`old(p)` in `via`).
+    OldBase(String),
     Unary {
         op: VirUnaryOp,
         operand_ty: VirType,
@@ -555,6 +655,101 @@ fn hash_pass_mode(mode: VirPassMode, h: &mut CanonicalHasher) {
         VirPassMode::ByVal => h.tag("ByVal"),
         VirPassMode::ByRef => h.tag("ByRef"),
         VirPassMode::InOutMut => h.tag("InOutMut"),
+        VirPassMode::DeltaMapMut => h.tag("DeltaMapMut"),
+        VirPassMode::CowStageMut => h.tag("CowStageMut"),
+    }
+}
+
+fn hash_isolation_mode(mode: VirIsolationMode, h: &mut CanonicalHasher) {
+    match mode {
+        VirIsolationMode::DeltaMap => h.tag("IsoDeltaMap"),
+        VirIsolationMode::CowStage => h.tag("IsoCowStage"),
+    }
+}
+
+fn hash_staged_param(sp: &VirStagedParam, h: &mut CanonicalHasher) {
+    h.tag("StagedParam");
+    h.str(&sp.param_name);
+    hash_ty(&sp.ty, h);
+    hash_isolation_mode(sp.isolation, h);
+}
+
+fn hash_via_arm_spec(arm: &VirViaArmSpec, h: &mut CanonicalHasher) {
+    h.tag("ViaArmSpec");
+    hash_pattern(&arm.pattern, h);
+    match &arm.guard {
+        Some(g) => {
+            h.bool(true);
+            hash_expr(g, h);
+        }
+        None => h.bool(false),
+    }
+    h.len(arm.frame_preserved_params.len());
+    for p in &arm.frame_preserved_params {
+        h.str(p);
+    }
+    h.len(arm.exposed_inout_params.len());
+    for p in &arm.exposed_inout_params {
+        h.str(p);
+    }
+    hash_expr(&arm.obs_expr, h);
+}
+
+fn hash_via_spec(via: &VirViaSpec, h: &mut CanonicalHasher) {
+    h.tag("ViaSpec");
+    h.str(&via.ret_binder);
+    h.len(via.contract_param_order.len());
+    for &idx in &via.contract_param_order {
+        h.len(idx);
+    }
+    h.len(via.arms.len());
+    for arm in &via.arms {
+        hash_via_arm_spec(arm, h);
+    }
+}
+
+fn hash_witness_wrapper(w: &VirWitnessWrapper, h: &mut CanonicalHasher) {
+    h.tag("WitnessWrapper");
+    h.bool(w.is_pub);
+    h.str(&w.name);
+    h.len(w.params.len());
+    for p in &w.params {
+        h.str(&p.name);
+        hash_ty(&p.ty, h);
+        hash_pass_mode(p.mode, h);
+    }
+    hash_ty(&w.ret_ty, h);
+    h.str(&w.raw_fn_name);
+    h.str(&w.fallback_fn_name);
+    match &w.fallback_staged_fn_name {
+        Some(name) => {
+            h.bool(true);
+            h.str(name);
+        }
+        None => h.bool(false),
+    }
+    h.str(&w.witness_fn_name);
+    h.len(w.witness_param_modes.len());
+    for &mode in &w.witness_param_modes {
+        hash_pass_mode(mode, h);
+    }
+    h.len(w.staged_params.len());
+    for sp in &w.staged_params {
+        hash_staged_param(sp, h);
+    }
+    match &w.candidate_via {
+        Some(via) => {
+            h.bool(true);
+            hash_via_spec(via, h);
+        }
+        None => h.bool(false),
+    }
+    match &w.fallback_via {
+        Some(via) => {
+            h.bool(true);
+            hash_via_spec(via, h);
+        }
+        None => h.bool(false),
     }
 }
 
@@ -914,6 +1109,10 @@ fn hash_expr(expr: &VirExpr, h: &mut CanonicalHasher) {
             h.tag("ExprVar");
             h.str(name);
         }
+        VirExpr::OldBase(name) => {
+            h.tag("ExprOldBase");
+            h.str(name);
+        }
         VirExpr::Unary {
             op,
             operand_ty,
@@ -1141,5 +1340,92 @@ mod tests {
             VirType::List(Box::new(VirType::u64())).default_read_pass_mode(),
             VirPassMode::ByRef
         );
+        assert!(VirPassMode::InOutMut.is_mut_inout());
+        assert!(VirPassMode::DeltaMapMut.is_mut_inout());
+        assert!(VirPassMode::CowStageMut.is_mut_inout());
+        assert!(!VirPassMode::ByVal.is_mut_inout());
+        assert!(!VirPassMode::ByRef.is_mut_inout());
+    }
+
+    #[test]
+    fn vir_version_and_wrapper_digest_sensitivity() {
+        assert_eq!(VIR_VERSION, "vir-s2-v0");
+
+        let base_wrapper = || VirWitnessWrapper {
+            is_pub: true,
+            name: "settle_batch_guarded".to_string(),
+            params: vec![VirParam {
+                name: "ledger".to_string(),
+                ty: VirType::Map(Box::new(VirType::u64()), Box::new(VirType::big_int())),
+                mode: VirPassMode::InOutMut,
+            }],
+            ret_ty: VirType::Enum("Status".to_string()),
+            raw_fn_name: "settle_batch_guarded__raw".to_string(),
+            fallback_fn_name: "settle_batch".to_string(),
+            fallback_staged_fn_name: Some("settle_batch__staged".to_string()),
+            witness_fn_name: "settle_witness".to_string(),
+            witness_param_modes: vec![VirPassMode::ByRef, VirPassMode::ByRef],
+            staged_params: vec![VirStagedParam {
+                param_name: "ledger".to_string(),
+                ty: VirType::Map(Box::new(VirType::u64()), Box::new(VirType::big_int())),
+                isolation: VirIsolationMode::DeltaMap,
+            }],
+            candidate_via: Some(VirViaSpec {
+                ret_binder: "status".to_string(),
+                contract_param_order: vec![0],
+                arms: vec![VirViaArmSpec {
+                    pattern: VirPattern::EnumVariant {
+                        enum_name: "Status".to_string(),
+                        variant_name: "Rejected".to_string(),
+                        payload: None,
+                    },
+                    guard: Some(VirExpr::Binary {
+                        op: VirBinOp::Eq,
+                        operand_ty: VirType::Map(
+                            Box::new(VirType::u64()),
+                            Box::new(VirType::big_int()),
+                        ),
+                        lhs: Box::new(VirExpr::Var("ledger".to_string())),
+                        rhs: Box::new(VirExpr::OldBase("ledger".to_string())),
+                    }),
+                    frame_preserved_params: vec!["ledger".to_string()],
+                    exposed_inout_params: vec![],
+                    obs_expr: VirExpr::EnumVariant {
+                        enum_name: "Outcome".to_string(),
+                        variant_name: "Reject".to_string(),
+                        payload: None,
+                    },
+                }],
+            }),
+            fallback_via: None,
+        };
+
+        let m_empty = VirModule::new(vec![], vec![], vec![]);
+        let m_wrapped = VirModule::with_wrappers(vec![], vec![], vec![], vec![base_wrapper()]);
+        let m_wrapped_dup = VirModule::with_wrappers(vec![], vec![], vec![], vec![base_wrapper()]);
+        assert_eq!(m_wrapped.digest(), m_wrapped_dup.digest());
+        assert_ne!(m_empty.digest(), m_wrapped.digest());
+        assert!(m_wrapped.find_wrapper("settle_batch_guarded").is_some());
+
+        // Sensitivity to isolation mode, fallback staged name, witness name, and OldBase vs Var
+        let mut w_cow = base_wrapper();
+        w_cow.staged_params[0].isolation = VirIsolationMode::CowStage;
+        let m_cow = VirModule::with_wrappers(vec![], vec![], vec![], vec![w_cow]);
+        assert_ne!(m_wrapped.digest(), m_cow.digest());
+
+        let mut w_fb = base_wrapper();
+        w_fb.fallback_staged_fn_name = None;
+        let m_fb = VirModule::with_wrappers(vec![], vec![], vec![], vec![w_fb]);
+        assert_ne!(m_wrapped.digest(), m_fb.digest());
+
+        let mut w_var = base_wrapper();
+        w_var.candidate_via.as_mut().unwrap().arms[0].guard = Some(VirExpr::Binary {
+            op: VirBinOp::Eq,
+            operand_ty: VirType::Map(Box::new(VirType::u64()), Box::new(VirType::big_int())),
+            lhs: Box::new(VirExpr::Var("ledger".to_string())),
+            rhs: Box::new(VirExpr::Var("ledger".to_string())),
+        });
+        let m_var = VirModule::with_wrappers(vec![], vec![], vec![], vec![w_var]);
+        assert_ne!(m_wrapped.digest(), m_var.digest());
     }
 }

@@ -1,0 +1,52 @@
+/// Pure total witness checking an observed `Outcome` against `settle_model`.
+pub total fn settle_witness_via_model(
+    before: Ledger,
+    txs: List<Transfer>,
+    out: Outcome,
+) -> bool {
+    out == settle_model(before, txs)
+}
+
+/// Production candidate wrapped with `@verify(witness = settle_witness_via_model, fallback = settle_batch)`.
+/// Intentionally omits manual rollback inside the raw body so DEC-003 demonstrates:
+/// 1. `DeltaMap` keeps the caller's ledger immutably borrowed (zero dirty exposure),
+/// 2. `AdapterOk` detects the dirty overlay via `DeltaMap::equals_base()` in O(M log N),
+/// 3. The wrapper records `CandidateFailed(AdapterOkFailed)` and safely falls back to `settle_batch`.
+@verify(witness = settle_witness_via_model, fallback = settle_batch)
+pub total fn settle_batch_guarded(inout ledger: Ledger, txs: List<Transfer>) -> Status
+    implements settle(old(ledger), txs) via |status| {
+        Status::Committed => Commit(ledger),
+        Status::Rejected => Reject,
+    }
+{
+    let mut saved = Ledger {};
+    for t in txs {
+        if t.amount <= 0 || t.from == t.to {
+            return Status::Rejected;
+        }
+        match (ledger.get(t.from), ledger.get(t.to)) {
+            (Some(from_bal), Some(to_bal)) => {
+                if !saved.contains(t.from) {
+                    saved.set(t.from, from_bal);
+                }
+                if !saved.contains(t.to) {
+                    saved.set(t.to, to_bal);
+                }
+                ledger.set(t.from, from_bal - t.amount);
+                ledger.set(t.to, to_bal + t.amount);
+            }
+            _ => {
+                return Status::Rejected;
+            }
+        }
+    }
+    for (id, _) in saved {
+        match ledger.get(id) {
+            Some(final_bal) if final_bal < 0 => {
+                return Status::Rejected;
+            }
+            _ => {}
+        }
+    }
+    Status::Committed
+}

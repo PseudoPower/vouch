@@ -1,12 +1,19 @@
 //! Lowering from typed Semantic IR (`vouch-sir`) to Verified Execution IR (`vouch-vir`).
 //!
 //! Responsibilities:
-//! - Strips all non-executable specification artifacts (`contract`s, `law`s, `decision`s,
-//!   `requires` clauses, and `via` clauses).
+//! - Strips non-executable specification artifacts (`contract`s, `law`s, `decision`s,
+//!   and `requires` clauses).
+//! - For functions WITHOUT `@verify`, strips `via` clauses and lowers bare functions
+//!   identically to S1.1 (preserving raw candidate semantics faithfully).
+//! - For functions WITH `@verify(witness = ..., fallback = ...)`, lowers a private
+//!   `<name>__raw` function (staging `inout Map<K, V>` as `DeltaMapMut` and other
+//!   `inout T` as `CowStageMut`), synthesizes deduplicated private `<fn>__staged`
+//!   variants for `inout` fallbacks and reachable `inout` helpers, lowers candidate
+//!   and fallback `via` clauses into `VirViaSpec`, and emits a `VirWitnessWrapper`.
 //! - Lowers data declarations (`struct`, `enum`) and maps `ValType` to explicit `VirType`
 //!   (choosing `BigInt` for `Int` and `CheckedU64` for `u64`).
-//! - Assigns explicit parameter passing modes (`InOutMut`, `ByVal`, `ByRef`) and call-site
-//!   argument passing modes.
+//! - Assigns explicit parameter passing modes (`InOutMut`, `DeltaMapMut`, `CowStageMut`,
+//!   `ByVal`, `ByRef`) and call-site argument passing modes.
 //! - Eliminates local variable shadowing by assigning function-unique names per `LocalId`,
 //!   and sanitizes synthetic function names (e.g. `sum$body` → `sum__body`) consistently at
 //!   definitions and call sites.
@@ -16,18 +23,21 @@
 //! - Lowers `for` loops over `List` and `Map`, and lowers bounded `forall`/`exists`
 //!   quantifiers into deterministic early-exit loops.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
 use vouch_front::ast::{BinOp, EnumId, QuantifierKind, StructId, UnaryOp, ValType, Visibility};
 use vouch_front::sema::{
     CallTarget, FnId, LocalId, TypedContainerOp, TypedExpr, TypedExprKind, TypedPattern, TypedStmt,
 };
-use vouch_sir::{SirFunction, SirModule, SirParamMode};
+use vouch_sir::{
+    SirFunction, SirModule, SirParam, SirParamMode, SirViaClause, SirViaStateDisposition,
+};
 
 use crate::ir::{
-    VirBinOp, VirCallArg, VirContainerOp, VirEnumDecl, VirExpr, VirFn, VirMatchArm, VirModule,
-    VirParam, VirPassMode, VirPattern, VirStmt, VirStructDecl, VirType, VirUnaryOp,
+    VirBinOp, VirCallArg, VirContainerOp, VirEnumDecl, VirExpr, VirFn, VirIsolationMode,
+    VirMatchArm, VirModule, VirParam, VirPassMode, VirPattern, VirStagedParam, VirStmt,
+    VirStructDecl, VirType, VirUnaryOp, VirViaArmSpec, VirViaSpec, VirWitnessWrapper,
 };
 
 /// Errors that can occur while lowering a `SirModule` to a `VirModule`.
@@ -84,6 +94,23 @@ pub enum VirLowerError {
         fn_name: String,
         local_id: LocalId,
         name: String,
+    },
+    UnsupportedStagedInOutCall {
+        caller: String,
+        callee: String,
+        detail: String,
+    },
+    UnknownWitnessFunction {
+        fn_name: String,
+        witness_id: FnId,
+    },
+    UnknownFallbackFunction {
+        fn_name: String,
+        fallback_id: FnId,
+    },
+    InvalidViaDisposition {
+        fn_name: String,
+        detail: String,
     },
 }
 
@@ -168,6 +195,34 @@ impl fmt::Display for VirLowerError {
                 "unbound local '{name}' ({:?}) referenced in function '{fn_name}'",
                 local_id
             ),
+            VirLowerError::UnsupportedStagedInOutCall {
+                caller,
+                callee,
+                detail,
+            } => write!(
+                f,
+                "unsupported staged `inout` call to '{callee}' inside '{caller}': {detail}"
+            ),
+            VirLowerError::UnknownWitnessFunction {
+                fn_name,
+                witness_id,
+            } => write!(
+                f,
+                "unknown `@verify` witness function id {:?} referenced by '{fn_name}'",
+                witness_id
+            ),
+            VirLowerError::UnknownFallbackFunction {
+                fn_name,
+                fallback_id,
+            } => write!(
+                f,
+                "unknown `@verify` fallback function id {:?} referenced by '{fn_name}'",
+                fallback_id
+            ),
+            VirLowerError::InvalidViaDisposition { fn_name, detail } => write!(
+                f,
+                "invalid `via` metadata while lowering wrapper for '{fn_name}': {detail}"
+            ),
         }
     }
 }
@@ -176,8 +231,10 @@ impl std::error::Error for VirLowerError {}
 
 /// Lower a typed `SirModule` into an executable `VirModule`.
 ///
-/// All bodiless `contract`s, `law`s, `decision`s, `requires` clauses, and `via` clauses
-/// are stripped cleanly.
+/// All bodiless `contract`s, `law`s, `decision`s, and `requires` clauses are stripped cleanly.
+/// Functions without `@verify` lower identically to S1.1; functions with `@verify` lower to a
+/// private `<name>__raw` implementation plus a `VirWitnessWrapper` (and deduplicated private
+/// `<fn>__staged` variants for `inout` fallbacks and reachable `inout` helpers).
 pub fn lower_sir_to_vir(module: &SirModule) -> Result<VirModule, VirLowerError> {
     let structs: Vec<VirStructDecl> = module
         .structs
@@ -207,25 +264,174 @@ pub fn lower_sir_to_vir(module: &SirModule) -> Result<VirModule, VirLowerError> 
         })
         .collect();
 
-    let fn_names = build_fn_name_table(&module.functions);
+    let (fn_names, mut used_fn_names) = build_fn_name_table(&module.functions);
     let fn_param_modes = build_fn_param_mode_table(&module.functions);
+    let fn_by_id: BTreeMap<FnId, &SirFunction> =
+        module.functions.iter().map(|f| (f.id, f)).collect();
 
-    let mut functions = Vec::with_capacity(module.functions.len());
+    // Pre-allocate private `<name>__raw` names for every `@verify`-annotated function.
+    let mut raw_fn_names: BTreeMap<FnId, String> = BTreeMap::new();
     for func in &module.functions {
-        let vir_name = &fn_names[&func.id];
-        let mut lowerer = FnLowerer {
-            module,
-            fn_names: &fn_names,
-            fn_param_modes: &fn_param_modes,
-            fn_name: vir_name,
-            local_names: BTreeMap::new(),
-            used_names: BTreeSet::new(),
-            fresh_counter: 0,
-        };
-        functions.push(lowerer.lower_function(func, vir_name.clone())?);
+        if func.verify_policy.is_some() {
+            let base = format!("{}__raw", fn_names[&func.id]);
+            let raw_name = alloc_unique_fn_name(&mut used_fn_names, &base);
+            raw_fn_names.insert(func.id, raw_name);
+        }
     }
 
-    Ok(VirModule::new(structs, enums, functions))
+    let mut staged_registry = StagedRegistry {
+        fn_by_id: &fn_by_id,
+        fn_names: &fn_names,
+        raw_fn_names: &raw_fn_names,
+        used_fn_names: &mut used_fn_names,
+        staged_fn_names: BTreeMap::new(),
+        worklist: VecDeque::new(),
+        enqueued: BTreeSet::new(),
+    };
+
+    let mut functions = Vec::with_capacity(module.functions.len());
+    let mut wrappers = Vec::new();
+
+    for func in &module.functions {
+        let vir_name = &fn_names[&func.id];
+        if let Some(policy) = &func.verify_policy {
+            let witness_fn = fn_by_id.get(&policy.witness_fn).copied().ok_or_else(|| {
+                VirLowerError::UnknownWitnessFunction {
+                    fn_name: vir_name.clone(),
+                    witness_id: policy.witness_fn,
+                }
+            })?;
+            let fallback_fn = fn_by_id.get(&policy.fallback_fn).copied().ok_or_else(|| {
+                VirLowerError::UnknownFallbackFunction {
+                    fn_name: vir_name.clone(),
+                    fallback_id: policy.fallback_fn,
+                }
+            })?;
+
+            let raw_name = raw_fn_names[&func.id].clone();
+            let has_inout = func.params.iter().any(|p| p.mode == SirParamMode::InOut);
+
+            let (raw_fn, public_params, staged_params) = {
+                let mut lowerer = FnLowerer {
+                    module,
+                    fn_by_id: &fn_by_id,
+                    fn_names: &fn_names,
+                    fn_param_modes: &fn_param_modes,
+                    current_fn_id: Some(func.id),
+                    fn_name: raw_name.clone(),
+                    self_raw_name: Some(raw_name.clone()),
+                    staged_locals: BTreeMap::new(),
+                    old_local_to_param_name: BTreeMap::new(),
+                    staged_registry: Some(&mut staged_registry),
+                    local_names: BTreeMap::new(),
+                    used_names: BTreeSet::new(),
+                    fresh_counter: 0,
+                };
+                lowerer.lower_function_ex(func, raw_name.clone(), false, has_inout)?
+            };
+            functions.push(raw_fn);
+
+            let fallback_staged_fn_name = if has_inout {
+                Some(staged_registry.ensure_fallback_staged(policy.fallback_fn))
+            } else {
+                None
+            };
+
+            let candidate_via = match &func.via {
+                Some(via) => Some(lower_via_clause(
+                    module,
+                    &fn_by_id,
+                    &fn_names,
+                    &fn_param_modes,
+                    vir_name,
+                    via,
+                    &func.params,
+                    &public_params,
+                )?),
+                None => None,
+            };
+
+            let fallback_via = match &fallback_fn.via {
+                Some(fb_via) => Some(lower_via_clause(
+                    module,
+                    &fn_by_id,
+                    &fn_names,
+                    &fn_param_modes,
+                    vir_name,
+                    fb_via,
+                    &fallback_fn.params,
+                    &public_params,
+                )?),
+                None => None,
+            };
+
+            let witness_fn_name = fn_names[&witness_fn.id].clone();
+            let witness_param_modes = fn_param_modes[&witness_fn.id].clone();
+            let fallback_fn_name = fn_names[&fallback_fn.id].clone();
+
+            wrappers.push(VirWitnessWrapper {
+                is_pub: func.vis == Visibility::Public,
+                name: vir_name.clone(),
+                params: public_params,
+                ret_ty: lower_type(&func.ret_ty),
+                raw_fn_name: raw_name,
+                fallback_fn_name,
+                fallback_staged_fn_name,
+                witness_fn_name,
+                witness_param_modes,
+                staged_params,
+                candidate_via,
+                fallback_via,
+            });
+        } else {
+            let mut lowerer = FnLowerer {
+                module,
+                fn_by_id: &fn_by_id,
+                fn_names: &fn_names,
+                fn_param_modes: &fn_param_modes,
+                current_fn_id: Some(func.id),
+                fn_name: vir_name.clone(),
+                self_raw_name: None,
+                staged_locals: BTreeMap::new(),
+                old_local_to_param_name: BTreeMap::new(),
+                staged_registry: None,
+                local_names: BTreeMap::new(),
+                used_names: BTreeSet::new(),
+                fresh_counter: 0,
+            };
+            functions.push(lowerer.lower_function(func, vir_name.clone())?);
+        }
+    }
+
+    // Drain reachable staged fallbacks and `inout` helper functions in deterministic FIFO order.
+    // Bounded by `module.functions.len()` because each `FnId` is enqueued at most once.
+    while let Some(helper_fid) = staged_registry.pop_worklist() {
+        let helper_fn = fn_by_id[&helper_fid];
+        let staged_name = staged_registry.staged_fn_names[&helper_fid].clone();
+        let (staged_vir_fn, _, _) = {
+            let mut lowerer = FnLowerer {
+                module,
+                fn_by_id: &fn_by_id,
+                fn_names: &fn_names,
+                fn_param_modes: &fn_param_modes,
+                current_fn_id: Some(helper_fid),
+                fn_name: staged_name.clone(),
+                self_raw_name: Some(staged_name.clone()),
+                staged_locals: BTreeMap::new(),
+                old_local_to_param_name: BTreeMap::new(),
+                staged_registry: Some(&mut staged_registry),
+                local_names: BTreeMap::new(),
+                used_names: BTreeSet::new(),
+                fresh_counter: 0,
+            };
+            lowerer.lower_function_ex(helper_fn, staged_name, false, true)?
+        };
+        functions.push(staged_vir_fn);
+    }
+
+    Ok(VirModule::with_wrappers(
+        structs, enums, functions, wrappers,
+    ))
 }
 
 /// Map a SIR `ValType` to its explicit executable `VirType`.
@@ -256,9 +462,40 @@ fn param_pass_mode(mode: SirParamMode, vir_ty: &VirType) -> VirPassMode {
     }
 }
 
+fn staged_isolation_mode(vir_ty: &VirType) -> VirIsolationMode {
+    match vir_ty {
+        VirType::Map(_, _) => VirIsolationMode::DeltaMap,
+        _ => VirIsolationMode::CowStage,
+    }
+}
+
+fn staged_param_pass_mode(mode: SirParamMode, vir_ty: &VirType) -> VirPassMode {
+    match mode {
+        SirParamMode::InOut => match staged_isolation_mode(vir_ty) {
+            VirIsolationMode::DeltaMap => VirPassMode::DeltaMapMut,
+            VirIsolationMode::CowStage => VirPassMode::CowStageMut,
+        },
+        SirParamMode::In => vir_ty.default_read_pass_mode(),
+    }
+}
+
+fn alloc_unique_fn_name(used: &mut BTreeSet<String>, base: &str) -> String {
+    if used.insert(base.to_string()) {
+        return base.to_string();
+    }
+    let mut suffix = 1usize;
+    loop {
+        let candidate = format!("{base}_{suffix}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
 /// Sanitize function names so synthetic SIR names like `sum$body` become valid Rust
 /// identifiers (`sum__body`) without colliding with any user-defined function name.
-fn build_fn_name_table(functions: &[SirFunction]) -> BTreeMap<FnId, String> {
+fn build_fn_name_table(functions: &[SirFunction]) -> (BTreeMap<FnId, String>, BTreeSet<String>) {
     let mut used = BTreeSet::new();
     let mut table = BTreeMap::new();
 
@@ -276,22 +513,11 @@ fn build_fn_name_table(functions: &[SirFunction]) -> BTreeMap<FnId, String> {
             continue;
         }
         let base = f.name.replace('$', "__");
-        let name = if used.insert(base.clone()) {
-            base
-        } else {
-            let mut suffix = 1usize;
-            loop {
-                let candidate = format!("{base}_{suffix}");
-                if used.insert(candidate.clone()) {
-                    break candidate;
-                }
-                suffix += 1;
-            }
-        };
+        let name = alloc_unique_fn_name(&mut used, &base);
         table.insert(f.id, name);
     }
 
-    table
+    (table, used)
 }
 
 fn build_fn_param_mode_table(functions: &[SirFunction]) -> BTreeMap<FnId, Vec<VirPassMode>> {
@@ -310,45 +536,247 @@ fn build_fn_param_mode_table(functions: &[SirFunction]) -> BTreeMap<FnId, Vec<Vi
     table
 }
 
-struct FnLowerer<'a> {
+struct StagedRegistry<'a> {
+    fn_by_id: &'a BTreeMap<FnId, &'a SirFunction>,
+    fn_names: &'a BTreeMap<FnId, String>,
+    raw_fn_names: &'a BTreeMap<FnId, String>,
+    used_fn_names: &'a mut BTreeSet<String>,
+    staged_fn_names: BTreeMap<FnId, String>,
+    worklist: VecDeque<FnId>,
+    enqueued: BTreeSet<FnId>,
+}
+
+impl<'a> StagedRegistry<'a> {
+    /// Ensure a staged entry point exists for a wrapper's `fallback` function.
+    /// If the fallback is itself `@verify`-annotated, reuse its `<fb>__raw` staged body;
+    /// otherwise allocate and enqueue a deduplicated private `<fb>__staged` copy.
+    fn ensure_fallback_staged(&mut self, fid: FnId) -> String {
+        if let Some(existing) = self.staged_fn_names.get(&fid) {
+            return existing.clone();
+        }
+        if let Some(raw_name) = self.raw_fn_names.get(&fid) {
+            self.staged_fn_names.insert(fid, raw_name.clone());
+            return raw_name.clone();
+        }
+        self.alloc_and_enqueue(fid)
+    }
+
+    /// Ensure a private `<helper>__staged` variant exists for a helper called with staged
+    /// `inout` arguments from a staged function body.
+    fn ensure_helper_staged(&mut self, fid: FnId) -> String {
+        if let Some(existing) = self.staged_fn_names.get(&fid) {
+            return existing.clone();
+        }
+        self.alloc_and_enqueue(fid)
+    }
+
+    fn alloc_and_enqueue(&mut self, fid: FnId) -> String {
+        let base = format!("{}__staged", self.fn_names[&fid]);
+        let staged_name = alloc_unique_fn_name(self.used_fn_names, &base);
+        self.staged_fn_names.insert(fid, staged_name.clone());
+        if self.fn_by_id.contains_key(&fid) && self.enqueued.insert(fid) {
+            self.worklist.push_back(fid);
+        }
+        staged_name
+    }
+
+    fn pop_worklist(&mut self) -> Option<FnId> {
+        self.worklist.pop_front()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_via_clause(
+    module: &SirModule,
+    fn_by_id: &BTreeMap<FnId, &SirFunction>,
+    fn_names: &BTreeMap<FnId, String>,
+    fn_param_modes: &BTreeMap<FnId, Vec<VirPassMode>>,
+    wrapper_name: &str,
+    via: &SirViaClause,
+    source_params: &[SirParam],
+    wrapper_params: &[VirParam],
+) -> Result<VirViaSpec, VirLowerError> {
+    if source_params.len() != wrapper_params.len() {
+        return Err(VirLowerError::InvalidViaDisposition {
+            fn_name: wrapper_name.to_string(),
+            detail: format!(
+                "parameter count mismatch between `via` source ({}) and wrapper ({})",
+                source_params.len(),
+                wrapper_params.len()
+            ),
+        });
+    }
+
+    let mut local_names = BTreeMap::new();
+    let mut used_names = BTreeSet::new();
+    for (sp, wp) in source_params.iter().zip(wrapper_params.iter()) {
+        local_names.insert(sp.id, wp.name.clone());
+        used_names.insert(wp.name.clone());
+    }
+
+    let mut old_local_to_param_name = BTreeMap::new();
+    for &(param_id, old_id) in &via.old_param_locals {
+        let param_name = local_names.get(&param_id).cloned().ok_or_else(|| {
+            VirLowerError::InvalidViaDisposition {
+                fn_name: wrapper_name.to_string(),
+                detail: format!(
+                    "unknown `inout` parameter {:?} in `old_param_locals`",
+                    param_id
+                ),
+            }
+        })?;
+        old_local_to_param_name.insert(old_id, param_name);
+    }
+
+    let mut lowerer = FnLowerer {
+        module,
+        fn_by_id,
+        fn_names,
+        fn_param_modes,
+        current_fn_id: None,
+        fn_name: wrapper_name.to_string(),
+        self_raw_name: None,
+        staged_locals: BTreeMap::new(),
+        old_local_to_param_name,
+        staged_registry: None,
+        local_names,
+        used_names,
+        fresh_counter: 0,
+    };
+
+    let ret_binder = if via.ret_binder_name == "_" {
+        "_".to_string()
+    } else {
+        lowerer.bind_local(via.ret_binder_id, &via.ret_binder_name, false)
+    };
+
+    let mut arms = Vec::with_capacity(via.arms.len());
+    for arm in &via.arms {
+        let pattern = lowerer.lower_pattern(&arm.pattern)?;
+        let guard = match &arm.guard {
+            Some(g) => Some(lowerer.lower_expr(g)?),
+            None => None,
+        };
+        let obs_expr = lowerer.lower_expr(&arm.body)?;
+
+        let mut frame_preserved_params = Vec::new();
+        let mut exposed_inout_params = Vec::new();
+        for &(inout_id, disposition) in &arm.inout_dispositions {
+            let pname = lowerer.local_names.get(&inout_id).cloned().ok_or_else(|| {
+                VirLowerError::InvalidViaDisposition {
+                    fn_name: wrapper_name.to_string(),
+                    detail: format!(
+                        "unknown `inout` parameter {:?} in `via` arm dispositions",
+                        inout_id
+                    ),
+                }
+            })?;
+            match disposition {
+                SirViaStateDisposition::Omitted => frame_preserved_params.push(pname),
+                SirViaStateDisposition::Carried => exposed_inout_params.push(pname),
+            }
+        }
+
+        arms.push(VirViaArmSpec {
+            pattern,
+            guard,
+            frame_preserved_params,
+            exposed_inout_params,
+            obs_expr,
+        });
+    }
+
+    Ok(VirViaSpec {
+        ret_binder,
+        contract_param_order: via.contract_param_map.clone(),
+        arms,
+    })
+}
+
+struct FnLowerer<'a, 'r> {
     module: &'a SirModule,
+    fn_by_id: &'a BTreeMap<FnId, &'a SirFunction>,
     fn_names: &'a BTreeMap<FnId, String>,
     fn_param_modes: &'a BTreeMap<FnId, Vec<VirPassMode>>,
-    fn_name: &'a str,
+    current_fn_id: Option<FnId>,
+    fn_name: String,
+    self_raw_name: Option<String>,
+    staged_locals: BTreeMap<LocalId, VirPassMode>,
+    old_local_to_param_name: BTreeMap<LocalId, String>,
+    staged_registry: Option<&'r mut StagedRegistry<'a>>,
     local_names: BTreeMap<LocalId, String>,
     used_names: BTreeSet<String>,
     fresh_counter: usize,
 }
 
-impl<'a> FnLowerer<'a> {
+impl<'a, 'r> FnLowerer<'a, 'r> {
     fn lower_function(
         &mut self,
         func: &SirFunction,
         vir_name: String,
     ) -> Result<VirFn, VirLowerError> {
-        let mut params = Vec::with_capacity(func.params.len());
+        let (vir_fn, _, _) =
+            self.lower_function_ex(func, vir_name, func.vis == Visibility::Public, false)?;
+        Ok(vir_fn)
+    }
+
+    fn lower_function_ex(
+        &mut self,
+        func: &SirFunction,
+        vir_name: String,
+        is_pub: bool,
+        stage_inouts: bool,
+    ) -> Result<(VirFn, Vec<VirParam>, Vec<VirStagedParam>), VirLowerError> {
+        let mut fn_params = Vec::with_capacity(func.params.len());
+        let mut public_params = Vec::with_capacity(func.params.len());
+        let mut staged_params = Vec::new();
+
         for p in &func.params {
             let vir_ty = lower_type(&p.ty);
-            let mode = param_pass_mode(p.mode, &vir_ty);
+            let public_mode = param_pass_mode(p.mode, &vir_ty);
+            let effective_mode = if stage_inouts {
+                staged_param_pass_mode(p.mode, &vir_ty)
+            } else {
+                public_mode
+            };
             let mutable = p.mode == SirParamMode::InOut;
             let name = self.bind_local(p.id, &p.name, mutable);
-            params.push(VirParam {
+
+            if stage_inouts && p.mode == SirParamMode::InOut {
+                self.staged_locals.insert(p.id, effective_mode);
+                staged_params.push(VirStagedParam {
+                    param_name: name.clone(),
+                    ty: vir_ty.clone(),
+                    isolation: staged_isolation_mode(&vir_ty),
+                });
+            }
+
+            public_params.push(VirParam {
+                name: name.clone(),
+                ty: vir_ty.clone(),
+                mode: public_mode,
+            });
+            fn_params.push(VirParam {
                 name,
                 ty: vir_ty,
-                mode,
+                mode: effective_mode,
             });
         }
 
         let ret_ty = lower_type(&func.ret_ty);
         let body = self.lower_expr(&func.body)?;
 
-        Ok(VirFn {
-            is_pub: func.vis == Visibility::Public,
-            name: vir_name,
-            params,
-            ret_ty,
-            body,
-        })
+        Ok((
+            VirFn {
+                is_pub,
+                name: vir_name,
+                params: fn_params,
+                ret_ty,
+                body,
+            },
+            public_params,
+            staged_params,
+        ))
     }
 
     fn bind_local(&mut self, id: LocalId, raw_name: &str, mutable: bool) -> String {
@@ -622,7 +1050,12 @@ impl<'a> FnLowerer<'a> {
             TypedExprKind::IntLit(n) => Ok(VirExpr::from_bigint(n)),
             TypedExprKind::U64Lit(u) => Ok(VirExpr::U64Lit(*u)),
             TypedExprKind::BoolLit(b) => Ok(VirExpr::BoolLit(*b)),
-            TypedExprKind::Local { id, name } => Ok(VirExpr::Var(self.resolve_local(*id, name)?)),
+            TypedExprKind::Local { id, name } => {
+                if let Some(orig_param_name) = self.old_local_to_param_name.get(id) {
+                    return Ok(VirExpr::OldBase(orig_param_name.clone()));
+                }
+                Ok(VirExpr::Var(self.resolve_local(*id, name)?))
+            }
             TypedExprKind::TupleLit(items) => {
                 if items.is_empty() {
                     Ok(VirExpr::Unit)
@@ -861,7 +1294,7 @@ impl<'a> FnLowerer<'a> {
                     contract_name: callee_name.clone(),
                 }),
                 CallTarget::Function(fid) => {
-                    let vir_callee = self
+                    let base_callee = self
                         .fn_names
                         .get(fid)
                         .ok_or_else(|| VirLowerError::UnknownFunction {
@@ -880,23 +1313,99 @@ impl<'a> FnLowerer<'a> {
                     if args.len() != param_modes.len() {
                         return Err(VirLowerError::CallArityMismatch {
                             caller: self.fn_name.to_string(),
-                            callee: vir_callee,
+                            callee: base_callee,
                             expected: param_modes.len(),
                             actual: args.len(),
                         });
                     }
-                    let mut vir_args = Vec::with_capacity(args.len());
-                    for (arg, &pass_mode) in args.iter().zip(param_modes.iter()) {
-                        vir_args.push(VirCallArg {
-                            is_inout: arg.is_inout,
-                            pass_mode,
-                            expr: self.lower_expr(&arg.expr)?,
-                        });
+
+                    let mut inout_count = 0usize;
+                    let mut staged_inout_count = 0usize;
+                    for (arg, &mode) in args.iter().zip(param_modes.iter()) {
+                        if arg.is_inout || mode == VirPassMode::InOutMut {
+                            inout_count += 1;
+                            if matches!(
+                                &arg.expr.kind,
+                                TypedExprKind::Local { id, .. }
+                                    if self.staged_locals.contains_key(id)
+                            ) {
+                                staged_inout_count += 1;
+                            }
+                        }
                     }
-                    Ok(VirExpr::Call {
-                        callee: vir_callee,
-                        args: vir_args,
-                    })
+
+                    if staged_inout_count > 0 {
+                        if staged_inout_count != inout_count {
+                            return Err(VirLowerError::UnsupportedStagedInOutCall {
+                                caller: self.fn_name.to_string(),
+                                callee: base_callee,
+                                detail: "cannot mix staged and non-staged `inout` arguments in a single call".to_string(),
+                            });
+                        }
+
+                        let callee_fn = self.fn_by_id.get(fid).copied().ok_or_else(|| {
+                            VirLowerError::UnknownFunction {
+                                fn_name: self.fn_name.to_string(),
+                                callee_id: *fid,
+                                callee_name: callee_name.clone(),
+                            }
+                        })?;
+
+                        let vir_callee = if self.current_fn_id == Some(*fid) {
+                            self.fn_name.to_string()
+                        } else if callee_fn.verify_policy.is_some() {
+                            return Err(VirLowerError::UnsupportedStagedInOutCall {
+                                caller: self.fn_name.to_string(),
+                                callee: base_callee,
+                                detail: "cannot invoke another `@verify` function with a staged `inout` argument without bypassing its wrapper".to_string(),
+                            });
+                        } else if let Some(reg) = self.staged_registry.as_deref_mut() {
+                            reg.ensure_helper_staged(*fid)
+                        } else {
+                            return Err(VirLowerError::UnsupportedStagedInOutCall {
+                                caller: self.fn_name.to_string(),
+                                callee: base_callee,
+                                detail: "staged helper synthesis is unavailable in this context"
+                                    .to_string(),
+                            });
+                        };
+
+                        let mut vir_args = Vec::with_capacity(args.len());
+                        for (arg, callee_param) in args.iter().zip(callee_fn.params.iter()) {
+                            let vir_ty = lower_type(&callee_param.ty);
+                            let pass_mode = staged_param_pass_mode(callee_param.mode, &vir_ty);
+                            vir_args.push(VirCallArg {
+                                is_inout: arg.is_inout,
+                                pass_mode,
+                                expr: self.lower_expr(&arg.expr)?,
+                            });
+                        }
+                        Ok(VirExpr::Call {
+                            callee: vir_callee,
+                            args: vir_args,
+                        })
+                    } else {
+                        let vir_callee = if inout_count == 0
+                            && self.current_fn_id == Some(*fid)
+                            && let Some(raw_name) = self.self_raw_name.as_deref()
+                        {
+                            raw_name.to_string()
+                        } else {
+                            base_callee
+                        };
+                        let mut vir_args = Vec::with_capacity(args.len());
+                        for (arg, &pass_mode) in args.iter().zip(param_modes.iter()) {
+                            vir_args.push(VirCallArg {
+                                is_inout: arg.is_inout,
+                                pass_mode,
+                                expr: self.lower_expr(&arg.expr)?,
+                            });
+                        }
+                        Ok(VirExpr::Call {
+                            callee: vir_callee,
+                            args: vir_args,
+                        })
+                    }
                 }
             },
             TypedExprKind::ContainerOp(cop) => {
@@ -1360,6 +1869,7 @@ mod tests {
             | VirExpr::I64Lit(_)
             | VirExpr::I128Lit(_)
             | VirExpr::Var(_)
+            | VirExpr::OldBase(_)
             | VirExpr::OptionNone { .. } => {}
         }
     }
@@ -1496,6 +2006,7 @@ mod tests {
             | VirExpr::I64Lit(_)
             | VirExpr::I128Lit(_)
             | VirExpr::Var(_)
+            | VirExpr::OldBase(_)
             | VirExpr::OptionNone { .. } => false,
         }
     }
@@ -2039,6 +2550,7 @@ pub fn copy_update(a: Ledger, b: Ledger, k: u64, v: Int) -> Ledger {
                     span: Span::new(FileId(0), 0, 0),
                 },
                 via: None,
+                verify_policy: None,
                 semantic_digest: String::new(),
                 span: Span::new(FileId(0), 0, 0),
             }],
@@ -2179,5 +2691,487 @@ pub fn all_ops(m: Ledger, xs: List<Int>) -> (Option<Int>, List<u64>, Int, bool) 
             op,
             VirContainerOp::ListGet { .. }
         )));
+    }
+
+    #[test]
+    fn lower_verify_settle_batch_guarded_t53_structure() {
+        let v1 = read_repo_file("examples/settlement/v1.vch");
+        let fast = read_repo_file("examples/settlement/fast.vch");
+        let verified = r#"
+pub total fn settle_witness_via_model(before: Ledger, txs: List<Transfer>, out: Outcome) -> bool {
+    out == settle_model(before, txs)
+}
+
+@verify(witness = settle_witness_via_model, fallback = settle_batch)
+pub total fn settle_batch_guarded(inout ledger: Ledger, txs: List<Transfer>) -> Status
+    implements settle(old(ledger), txs) via |status| {
+        Status::Committed => Commit(ledger),
+        Status::Rejected => Reject,
+    }
+{
+    settle_batch_no_rollback(inout ledger, txs)
+}
+"#;
+
+        let vir = compile_and_lower_multi(&[
+            ("v1.vch", &v1),
+            ("fast.vch", &fast),
+            ("verified.vch", verified),
+        ]);
+        assert_eq!(vir.vir_version, crate::VIR_VERSION);
+
+        // Unwrapped S1.1 functions stay bare with `InOutMut`.
+        let bare_batch = vir.find_function("settle_batch").unwrap();
+        assert!(bare_batch.is_pub);
+        assert_eq!(bare_batch.params[0].mode, VirPassMode::InOutMut);
+        let bare_no_rb = vir.find_function("settle_batch_no_rollback").unwrap();
+        assert!(bare_no_rb.is_pub);
+        assert_eq!(bare_no_rb.params[0].mode, VirPassMode::InOutMut);
+
+        // `@verify` candidate is NOT in `vir.functions` under its public name;
+        // instead `settle_batch_guarded__raw` + staged helper + staged fallback exist privately.
+        assert!(vir.find_function("settle_batch_guarded").is_none());
+        let raw_fn = vir.find_function("settle_batch_guarded__raw").unwrap();
+        assert!(!raw_fn.is_pub);
+        assert_eq!(raw_fn.params[0].mode, VirPassMode::DeltaMapMut);
+        assert_eq!(raw_fn.params[1].mode, VirPassMode::ByRef);
+
+        // Body of `settle_batch_guarded__raw` delegates to synthesized `settle_batch_no_rollback__staged`.
+        let no_rb_staged = vir
+            .find_function("settle_batch_no_rollback__staged")
+            .unwrap();
+        assert!(!no_rb_staged.is_pub);
+        assert_eq!(no_rb_staged.params[0].mode, VirPassMode::DeltaMapMut);
+
+        let fb_staged = vir.find_function("settle_batch__staged").unwrap();
+        assert!(!fb_staged.is_pub);
+        assert_eq!(fb_staged.params[0].mode, VirPassMode::DeltaMapMut);
+
+        let mut saw_staged_call = false;
+        walk_expr_stmts(&raw_fn.body, &mut |stmt| {
+            if let VirStmt::Expr(VirExpr::Call { callee, args }) = stmt
+                && callee == "settle_batch_no_rollback__staged"
+            {
+                assert_eq!(args[0].pass_mode, VirPassMode::DeltaMapMut);
+                saw_staged_call = true;
+            }
+        });
+        if let VirExpr::Block {
+            tail: Some(tail), ..
+        } = &raw_fn.body
+            && let VirExpr::Call { callee, args } = tail.as_ref()
+            && callee == "settle_batch_no_rollback__staged"
+        {
+            assert_eq!(args[0].pass_mode, VirPassMode::DeltaMapMut);
+            saw_staged_call = true;
+        }
+        assert!(
+            saw_staged_call,
+            "expected settle_batch_guarded__raw to call settle_batch_no_rollback__staged"
+        );
+
+        // Inspect `VirWitnessWrapper`
+        assert_eq!(vir.wrappers.len(), 1);
+        let w = vir.find_wrapper("settle_batch_guarded").unwrap();
+        assert!(w.is_pub);
+        assert_eq!(w.params.len(), 2);
+        assert_eq!(w.params[0].mode, VirPassMode::InOutMut);
+        assert_eq!(w.params[1].mode, VirPassMode::ByRef);
+        assert_eq!(w.raw_fn_name, "settle_batch_guarded__raw");
+        assert_eq!(w.fallback_fn_name, "settle_batch");
+        assert_eq!(
+            w.fallback_staged_fn_name.as_deref(),
+            Some("settle_batch__staged")
+        );
+        assert_eq!(w.witness_fn_name, "settle_witness_via_model");
+        assert_eq!(
+            w.witness_param_modes,
+            vec![VirPassMode::ByRef, VirPassMode::ByRef, VirPassMode::ByRef]
+        );
+        assert_eq!(w.staged_params.len(), 1);
+        assert_eq!(w.staged_params[0].param_name, "ledger");
+        assert_eq!(w.staged_params[0].isolation, VirIsolationMode::DeltaMap);
+
+        let cand_via = w.candidate_via.as_ref().unwrap();
+        assert_eq!(cand_via.ret_binder, "status");
+        assert_eq!(cand_via.contract_param_order, vec![0, 1]);
+        assert_eq!(cand_via.arms.len(), 2);
+        // Committed arm exposes `ledger`; Rejected arm preserves `ledger` by frame with `Outcome::Reject`.
+        assert!(cand_via.arms[0].frame_preserved_params.is_empty());
+        assert_eq!(cand_via.arms[0].exposed_inout_params, vec!["ledger"]);
+        assert_eq!(cand_via.arms[1].frame_preserved_params, vec!["ledger"]);
+        assert!(cand_via.arms[1].exposed_inout_params.is_empty());
+        assert_eq!(
+            cand_via.arms[1].obs_expr,
+            VirExpr::EnumVariant {
+                enum_name: "Outcome".to_string(),
+                variant_name: "Reject".to_string(),
+                payload: None,
+            }
+        );
+        assert!(w.fallback_via.is_some());
+    }
+
+    #[test]
+    fn lower_verify_plan_buggy_overdraft_t56_pure() {
+        let src = r#"
+pub type Ledger = Map<u64, Int>
+pub struct Transfer { from: u64, to: u64, amount: Int }
+
+pub total fn nonnegative(l: Ledger) -> bool {
+    forall (_, b) in l: b >= 0
+}
+
+pub total fn executes_to(before: Ledger, target: Ledger, steps: List<Transfer>) -> bool {
+    steps.len() >= 0 && nonnegative(before) && nonnegative(target)
+}
+
+@nondet
+pub contract plan@v1(before: Ledger, target: Ledger) -> List<Transfer>
+    requires nonnegative(before)
+    requires nonnegative(target)
+    ensures |steps| executes_to(before, target, steps)
+
+pub total fn plan_canonical(before: Ledger, target: Ledger) -> List<Transfer>
+    implements plan
+{
+    []
+}
+
+@verify(witness = executes_to, fallback = plan_canonical)
+pub total fn plan_buggy_overdraft(before: Ledger, target: Ledger) -> List<Transfer>
+    implements plan
+{
+    [Transfer { from: 1u64, to: 3u64, amount: 80 }]
+}
+"#;
+        let vir = compile_and_lower_single("plan.vch", src);
+        assert!(vir.find_function("plan_canonical").is_some());
+        assert!(vir.find_function("plan_buggy_overdraft").is_none());
+        let raw = vir.find_function("plan_buggy_overdraft__raw").unwrap();
+        assert!(!raw.is_pub);
+        assert_eq!(raw.params[0].mode, VirPassMode::ByRef);
+        assert_eq!(raw.params[1].mode, VirPassMode::ByRef);
+
+        let w = vir.find_wrapper("plan_buggy_overdraft").unwrap();
+        assert!(w.is_pub);
+        assert_eq!(w.raw_fn_name, "plan_buggy_overdraft__raw");
+        assert_eq!(w.fallback_fn_name, "plan_canonical");
+        assert_eq!(w.fallback_staged_fn_name, None);
+        assert_eq!(w.witness_fn_name, "executes_to");
+        assert_eq!(
+            w.witness_param_modes,
+            vec![VirPassMode::ByRef, VirPassMode::ByRef, VirPassMode::ByRef]
+        );
+        assert!(w.staged_params.is_empty());
+        assert!(w.candidate_via.is_none());
+        assert!(w.fallback_via.is_none());
+    }
+
+    #[test]
+    fn lower_verify_cow_stage_old_guard_param_remap_and_fallback_dedup() {
+        let src = r#"
+pub enum Res { Ok, Err }
+pub enum Out { Done(List<Int>), Fail }
+
+pub contract append_c(xs: List<Int>, v: Int) -> Out
+
+pub total fn check_append(xs: List<Int>, v: Int, out: Out) -> bool {
+    match out {
+        Done(ys) => ys.len() == xs.len() + 1,
+        Fail => v < 0,
+    }
+}
+
+pub total fn append_fb(inout items: List<Int>, elem: Int) -> Res
+    implements append_c(old(items), elem) via |fb_st| {
+        Res::Ok => Done(items),
+        Res::Err if items == old(items) => Fail,
+    }
+{
+    if elem < 0 {
+        return Res::Err;
+    }
+    items.push(elem);
+    Res::Ok
+}
+
+@verify(witness = check_append, fallback = append_fb)
+pub total fn append_guarded_a(inout xs: List<Int>, v: Int) -> Res
+    implements append_c(old(xs), v) via |cand_st| {
+        Res::Ok => Done(xs),
+        Res::Err if xs == old(xs) => Fail,
+    }
+{
+    append_fb(inout xs, v)
+}
+
+@verify(witness = check_append, fallback = append_fb)
+pub total fn append_guarded_b(inout xs: List<Int>, v: Int) -> Res
+    implements append_c(old(xs), v) via |cand_st| {
+        Res::Ok => Done(xs),
+        Res::Err => Fail,
+    }
+{
+    append_fb(inout xs, v)
+}
+"#;
+
+        let vir = compile_and_lower_single("cow.vch", src);
+
+        // `append_fb__staged` must be deduplicated across both wrappers!
+        let staged_fb_count = vir
+            .functions
+            .iter()
+            .filter(|f| f.name == "append_fb__staged")
+            .count();
+        assert_eq!(staged_fb_count, 1);
+
+        let fb_staged = vir.find_function("append_fb__staged").unwrap();
+        assert_eq!(fb_staged.params[0].mode, VirPassMode::CowStageMut);
+        assert_eq!(fb_staged.params[1].mode, VirPassMode::ByRef);
+
+        let wa = vir.find_wrapper("append_guarded_a").unwrap();
+        assert_eq!(wa.staged_params.len(), 1);
+        assert_eq!(wa.staged_params[0].param_name, "xs");
+        assert_eq!(wa.staged_params[0].isolation, VirIsolationMode::CowStage);
+        assert_eq!(
+            wa.fallback_staged_fn_name.as_deref(),
+            Some("append_fb__staged")
+        );
+
+        // Explicit `old(xs)` in candidate guard lowers to `VirExpr::OldBase("xs")`.
+        let cand_via = wa.candidate_via.as_ref().unwrap();
+        assert_eq!(cand_via.ret_binder, "cand_st");
+        assert!(matches!(
+            &cand_via.arms[1].guard,
+            Some(VirExpr::Binary {
+                op: VirBinOp::Eq,
+                lhs,
+                rhs,
+                ..
+            }) if lhs.as_ref() == &VirExpr::Var("xs".to_string())
+                && rhs.as_ref() == &VirExpr::OldBase("xs".to_string())
+        ));
+
+        // Fallback `via` used parameter name `items` and binder `fb_st`;
+        // lowering MUST remap `items` -> wrapper's `"xs"` and `old(items)` -> `OldBase("xs")`!
+        let fb_via = wa.fallback_via.as_ref().unwrap();
+        assert_eq!(fb_via.ret_binder, "fb_st");
+        assert_eq!(fb_via.arms[0].exposed_inout_params, vec!["xs"]);
+        assert_eq!(fb_via.arms[1].frame_preserved_params, vec!["xs"]);
+        assert!(matches!(
+            &fb_via.arms[1].guard,
+            Some(VirExpr::Binary {
+                op: VirBinOp::Eq,
+                lhs,
+                rhs,
+                ..
+            }) if lhs.as_ref() == &VirExpr::Var("xs".to_string())
+                && rhs.as_ref() == &VirExpr::OldBase("xs".to_string())
+        ));
+    }
+
+    #[test]
+    fn lower_verify_staged_helper_chain_and_mixed_inout_fail_closed() {
+        // 1. Transitive staged helper chain + calling helper with local non-staged map
+        let ok_src = r#"
+pub type Ledger = Map<u64, Int>
+pub enum St { Ok, Fail }
+pub enum Out { Done(Ledger), Nope }
+
+pub contract c(m: Ledger) -> Out
+pub total fn w(m: Ledger, o: Out) -> bool { true }
+
+fn leaf_bump(inout m: Ledger, k: u64) -> () {
+    m.set(k, 1);
+    ()
+}
+
+fn mid_bump(inout m: Ledger) -> () {
+    leaf_bump(inout m, 1u64);
+    ()
+}
+
+pub total fn fb(inout m: Ledger) -> St
+    implements c(old(m)) via |s| {
+        St::Ok => Done(m),
+        St::Fail => Nope,
+    }
+{
+    St::Ok
+}
+
+@verify(witness = w, fallback = fb)
+pub total fn cand(inout m: Ledger) -> St
+    implements c(old(m)) via |s| {
+        St::Ok => Done(m),
+        St::Fail => Nope,
+    }
+{
+    let mut local_m = Ledger {};
+    leaf_bump(inout local_m, 9u64);
+    mid_bump(inout m);
+    St::Ok
+}
+"#;
+        let vir = compile_and_lower_single("chain.vch", ok_src);
+        assert!(vir.find_function("mid_bump__staged").is_some());
+        assert!(vir.find_function("leaf_bump__staged").is_some());
+        assert!(vir.find_function("leaf_bump").is_some());
+
+        let cand_raw = vir.find_function("cand__raw").unwrap();
+        let mut saw_bare_local_call = false;
+        let mut saw_staged_mid_call = false;
+        walk_expr_stmts(&cand_raw.body, &mut |stmt| {
+            if let VirStmt::Expr(VirExpr::Call { callee, args }) = stmt {
+                if callee == "leaf_bump" && args[0].pass_mode == VirPassMode::InOutMut {
+                    saw_bare_local_call = true;
+                }
+                if callee == "mid_bump__staged" && args[0].pass_mode == VirPassMode::DeltaMapMut {
+                    saw_staged_mid_call = true;
+                }
+            }
+        });
+        assert!(saw_bare_local_call);
+        assert!(saw_staged_mid_call);
+
+        // 2. Mixed staged + non-staged `inout` args in a single call MUST fail closed!
+        let mixed_src = r#"
+pub type Ledger = Map<u64, Int>
+pub enum St { Ok, Fail }
+pub enum Out { Done(Ledger), Nope }
+
+pub contract c(m: Ledger) -> Out
+pub total fn w(m: Ledger, o: Out) -> bool { true }
+
+fn merge_two(inout a: Ledger, inout b: Ledger) -> () {
+    a.set(1u64, 1);
+    b.set(2u64, 2);
+    ()
+}
+
+pub total fn fb(inout m: Ledger) -> St
+    implements c(old(m)) via |s| {
+        St::Ok => Done(m),
+        St::Fail => Nope,
+    }
+{
+    St::Ok
+}
+
+@verify(witness = w, fallback = fb)
+pub total fn cand_mixed(inout m: Ledger) -> St
+    implements c(old(m)) via |s| {
+        St::Ok => Done(m),
+        St::Fail => Nope,
+    }
+{
+    let mut local_m = Ledger {};
+    merge_two(inout m, inout local_m);
+    St::Ok
+}
+"#;
+        let (sm, sir_res) = compile_single("mixed.vch", mixed_src);
+        let sir = sir_res.unwrap_or_else(|ds| {
+            panic!(
+                "expected SIR ok:\n{}",
+                ds.iter()
+                    .map(|d| sm.format_diagnostic(d))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            )
+        });
+        let err = lower_sir_to_vir(&sir)
+            .expect_err("mixed staged + non-staged inout call must fail closed");
+        assert!(
+            matches!(
+                err,
+                VirLowerError::UnsupportedStagedInOutCall { ref callee, .. }
+                    if callee == "merge_two"
+            ),
+            "unexpected error: {err:?}"
+        );
+
+        // 3. Calling another `@verify` function with a staged `inout` arg MUST fail closed,
+        //    whereas chaining `@verify(fallback = other_verified)` reuses `other_verified__raw`!
+        let nested_verify_src = r#"
+pub type Ledger = Map<u64, Int>
+pub enum St { Ok, Fail }
+pub enum Out { Done(Ledger), Nope }
+
+pub contract c(m: Ledger) -> Out
+pub total fn w(m: Ledger, o: Out) -> bool { true }
+
+pub total fn base_fb(inout m: Ledger) -> St
+    implements c(old(m)) via |s| {
+        St::Ok => Done(m),
+        St::Fail => Nope,
+    }
+{
+    St::Ok
+}
+
+@verify(witness = w, fallback = base_fb)
+pub total fn mid_verified(inout m: Ledger) -> St
+    implements c(old(m)) via |s| {
+        St::Ok => Done(m),
+        St::Fail => Nope,
+    }
+{
+    St::Ok
+}
+
+@verify(witness = w, fallback = mid_verified)
+pub total fn top_chained_fallback(inout m: Ledger) -> St
+    implements c(old(m)) via |s| {
+        St::Ok => Done(m),
+        St::Fail => Nope,
+    }
+{
+    St::Ok
+}
+"#;
+        let vir_chain = compile_and_lower_single("chained_fb.vch", nested_verify_src);
+        let top_w = vir_chain.find_wrapper("top_chained_fallback").unwrap();
+        assert_eq!(top_w.fallback_fn_name, "mid_verified");
+        assert_eq!(
+            top_w.fallback_staged_fn_name.as_deref(),
+            Some("mid_verified__raw")
+        );
+
+        let bypass_attempt_src = format!(
+            r#"{nested_verify_src}
+@verify(witness = w, fallback = base_fb)
+pub total fn calls_verified_staged(inout m: Ledger) -> St
+    implements c(old(m)) via |s| {{
+        St::Ok => Done(m),
+        St::Fail => Nope,
+    }}
+{{
+    mid_verified(inout m)
+}}
+"#
+        );
+        let (sm2, sir_res2) = compile_single("bypass.vch", &bypass_attempt_src);
+        let sir2 = sir_res2.unwrap_or_else(|ds| {
+            panic!(
+                "expected SIR ok:\n{}",
+                ds.iter()
+                    .map(|d| sm2.format_diagnostic(d))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            )
+        });
+        let err2 = lower_sir_to_vir(&sir2)
+            .expect_err("calling another @verify fn with staged inout must fail closed");
+        assert!(
+            matches!(
+                err2,
+                VirLowerError::UnsupportedStagedInOutCall { ref callee, .. }
+                    if callee == "mid_verified"
+            ),
+            "unexpected error: {err2:?}"
+        );
     }
 }

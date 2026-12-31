@@ -345,6 +345,14 @@ pub enum FnRole {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TypedVerifyPolicy {
+    pub witness_fn: FnId,
+    pub fallback_fn: FnId,
+    pub contract_id: ContractId,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TypedFunction {
     pub id: FnId,
     pub vis: Visibility,
@@ -357,6 +365,7 @@ pub struct TypedFunction {
     pub requires: Vec<TypedExpr>,
     pub body: TypedExpr,
     pub via: Option<TypedViaClause>,
+    pub verify_policy: Option<TypedVerifyPolicy>,
     pub span: Span,
 }
 
@@ -373,13 +382,33 @@ pub struct TypedLaw {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TypedDecisionExpect {
+    Exact(TypedExpr),
+    Where {
+        binder_id: LocalId,
+        binder_name: String,
+        predicate: TypedExpr,
+        span: Span,
+    },
+}
+
+impl TypedDecisionExpect {
+    pub fn exact_expect(&self) -> Option<&TypedExpr> {
+        match self {
+            TypedDecisionExpect::Exact(expr) => Some(expr),
+            TypedDecisionExpect::Where { .. } => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TypedDecision {
     pub id: DecisionId,
     pub name: String,
     pub target_contract: ContractId,
     pub target_version: Option<String>,
     pub inputs: Vec<TypedExpr>,
-    pub expect: TypedExpr,
+    pub expect: TypedDecisionExpect,
     pub rationale: Option<String>,
     pub span: Span,
 }
@@ -407,6 +436,7 @@ struct ContractSig {
 #[derive(Debug, Clone)]
 struct FnSig {
     id: FnId,
+    flavor: FnFlavor,
     param_modes: Vec<ParamMode>,
     param_tys: Vec<ValType>,
     ret_ty: ValType,
@@ -446,6 +476,7 @@ pub fn resolve_and_typecheck(files: &[FileAst]) -> Result<TypedProgram, Vec<Diag
         return Err(checker.diags);
     }
     checker.check_bodies(files);
+    checker.check_verify_policies(files);
     if !checker.diags.is_empty() {
         return Err(checker.diags);
     }
@@ -477,6 +508,7 @@ struct Checker {
     contract_sigs: BTreeMap<String, ContractSig>,
     contract_sigs_by_id: BTreeMap<ContractId, ContractSig>,
     fn_sigs: BTreeMap<String, FnSig>,
+    fn_target_versions: BTreeMap<FnId, Option<String>>,
 
     diags: Vec<Diagnostic>,
     program: TypedProgram,
@@ -829,6 +861,7 @@ impl Checker {
                         };
                         let fsig = FnSig {
                             id: fid,
+                            flavor: FnFlavor::Total,
                             param_modes: vec![ParamMode::In; param_tys.len()],
                             param_tys,
                             ret_ty,
@@ -855,6 +888,7 @@ impl Checker {
                             f.name.clone(),
                             FnSig {
                                 id: fid,
+                                flavor: f.flavor,
                                 param_modes,
                                 param_tys,
                                 ret_ty,
@@ -1078,6 +1112,7 @@ impl Checker {
             requires: fn_requires,
             body: tbody,
             via: None,
+            verify_policy: None,
             span: s.span,
         });
 
@@ -1177,6 +1212,10 @@ impl Checker {
                 return;
             };
             self.check_version_compat(&csig, &imp.version, imp.span);
+            self.fn_target_versions.insert(
+                fsig.id,
+                imp.version.clone().or_else(|| csig.version.clone()),
+            );
             if !f.requires.is_empty() {
                 self.diags.push(Diagnostic::new(
                     DiagCode::E0207CandidateExtraRequires,
@@ -1272,8 +1311,397 @@ impl Checker {
             requires,
             body: tbody,
             via,
+            verify_policy: None,
             span: f.span,
         });
+    }
+
+    fn check_verify_policies(&mut self, files: &[FileAst]) {
+        let fn_idx_by_id: BTreeMap<FnId, usize> = self
+            .program
+            .functions
+            .iter()
+            .enumerate()
+            .map(|(idx, f)| (f.id, idx))
+            .collect();
+
+        for file in files {
+            for item in &file.items {
+                let ItemAst::Function(f) = item else {
+                    continue;
+                };
+                let Some(verify_ast) = &f.verify else {
+                    continue;
+                };
+
+                let mut witness_entry: Option<(&str, Span)> = None;
+                let mut fallback_entry: Option<(&str, Span)> = None;
+                let mut attr_ok = true;
+
+                for entry in &verify_ast.entries {
+                    match entry.key.as_str() {
+                        "witness" => {
+                            if witness_entry.is_some() {
+                                self.diags.push(Diagnostic::new(
+                                    DiagCode::E0216InvalidVerifyAttr,
+                                    "duplicate `witness` key in `@verify` attribute",
+                                    Some(entry.span),
+                                ));
+                                attr_ok = false;
+                            } else {
+                                witness_entry = Some((entry.value.as_str(), entry.value_span));
+                            }
+                        }
+                        "fallback" => {
+                            if fallback_entry.is_some() {
+                                self.diags.push(Diagnostic::new(
+                                    DiagCode::E0216InvalidVerifyAttr,
+                                    "duplicate `fallback` key in `@verify` attribute",
+                                    Some(entry.span),
+                                ));
+                                attr_ok = false;
+                            } else {
+                                fallback_entry = Some((entry.value.as_str(), entry.value_span));
+                            }
+                        }
+                        other => {
+                            self.diags.push(Diagnostic::new(
+                                DiagCode::E0216InvalidVerifyAttr,
+                                format!(
+                                    "unknown key '{other}' in `@verify` attribute; expected only `witness` and `fallback`"
+                                ),
+                                Some(entry.span),
+                            ));
+                            attr_ok = false;
+                        }
+                    }
+                }
+                if witness_entry.is_none() {
+                    self.diags.push(Diagnostic::new(
+                        DiagCode::E0216InvalidVerifyAttr,
+                        "`@verify` attribute is missing required `witness = <fn>` entry",
+                        Some(verify_ast.span),
+                    ));
+                    attr_ok = false;
+                }
+                if fallback_entry.is_none() {
+                    self.diags.push(Diagnostic::new(
+                        DiagCode::E0216InvalidVerifyAttr,
+                        "`@verify` attribute is missing required `fallback = <fn>` entry",
+                        Some(verify_ast.span),
+                    ));
+                    attr_ok = false;
+                }
+
+                let Some(cand_fid) = self.fn_sigs.get(&f.name).map(|s| s.id) else {
+                    continue;
+                };
+                let Some(cand_idx) = fn_idx_by_id.get(&cand_fid).copied() else {
+                    if f.implements.is_none() {
+                        self.diags.push(Diagnostic::new(
+                            DiagCode::E0216InvalidVerifyAttr,
+                            format!(
+                                "`@verify` on '{}' is only allowed on candidate functions implementing a contract",
+                                f.name
+                            ),
+                            Some(verify_ast.span),
+                        ));
+                    }
+                    continue;
+                };
+
+                let cand = &self.program.functions[cand_idx];
+                let FnRole::Candidate(cid) = cand.role else {
+                    self.diags.push(Diagnostic::new(
+                        DiagCode::E0216InvalidVerifyAttr,
+                        format!(
+                            "`@verify` on '{}' is only allowed on candidate functions implementing a contract",
+                            cand.name
+                        ),
+                        Some(verify_ast.span),
+                    ));
+                    continue;
+                };
+
+                if !attr_ok {
+                    continue;
+                }
+
+                let (witness_name, witness_span) = witness_entry.unwrap();
+                let (fallback_name, fallback_span) = fallback_entry.unwrap();
+                let csig = self.contract_sigs_by_id[&cid].clone();
+
+                let mut witness_ok = true;
+                let witness_fid = match self.fn_sigs.get(witness_name).cloned() {
+                    None => {
+                        self.diags.push(Diagnostic::new(
+                            DiagCode::E0216InvalidVerifyAttr,
+                            format!(
+                                "`@verify` witness '{witness_name}' does not resolve to an existing function"
+                            ),
+                            Some(witness_span),
+                        ));
+                        witness_ok = false;
+                        None
+                    }
+                    Some(wsig) => {
+                        if wsig.flavor != FnFlavor::Total {
+                            self.diags.push(Diagnostic::new(
+                                DiagCode::E0216InvalidVerifyAttr,
+                                format!(
+                                    "`@verify` witness '{witness_name}' must be a `total fn` (found {:?})",
+                                    wsig.flavor
+                                ),
+                                Some(witness_span),
+                            ));
+                            witness_ok = false;
+                        }
+                        if wsig.param_modes.contains(&ParamMode::InOut) {
+                            self.diags.push(Diagnostic::new(
+                                DiagCode::E0216InvalidVerifyAttr,
+                                format!(
+                                    "`@verify` witness '{witness_name}' cannot have `inout` parameters"
+                                ),
+                                Some(witness_span),
+                            ));
+                            witness_ok = false;
+                        }
+                        if wsig.ret_ty != ValType::Bool {
+                            self.diags.push(Diagnostic::new(
+                                DiagCode::E0216InvalidVerifyAttr,
+                                format!(
+                                    "`@verify` witness '{witness_name}' must return `Bool`, found `{}`",
+                                    wsig.ret_ty
+                                ),
+                                Some(witness_span),
+                            ));
+                            witness_ok = false;
+                        }
+                        let mut expected_witness_params = csig.param_tys.clone();
+                        expected_witness_params.push(csig.ret_ty.clone());
+                        if wsig.param_tys != expected_witness_params {
+                            let actual_str: Vec<String> =
+                                wsig.param_tys.iter().map(ToString::to_string).collect();
+                            let expected_str: Vec<String> = expected_witness_params
+                                .iter()
+                                .map(ToString::to_string)
+                                .collect();
+                            self.diags.push(Diagnostic::new(
+                                DiagCode::E0216InvalidVerifyAttr,
+                                format!(
+                                    "`@verify` witness '{witness_name}' has parameter types ({}), expected ({}) matching contract '{}' inputs and return type",
+                                    actual_str.join(", "),
+                                    expected_str.join(", "),
+                                    csig.name
+                                ),
+                                Some(witness_span),
+                            ));
+                            witness_ok = false;
+                        }
+                        if !fn_idx_by_id.contains_key(&wsig.id) {
+                            witness_ok = false;
+                        }
+                        Some(wsig.id)
+                    }
+                };
+
+                let mut fb_ok = true;
+                let fallback_fid = match self.fn_sigs.get(fallback_name).cloned() {
+                    None => {
+                        self.diags.push(Diagnostic::new(
+                            DiagCode::E0216InvalidVerifyAttr,
+                            format!(
+                                "`@verify` fallback '{fallback_name}' does not resolve to an existing function"
+                            ),
+                            Some(fallback_span),
+                        ));
+                        fb_ok = false;
+                        None
+                    }
+                    Some(fbsig) => {
+                        if fbsig.flavor != FnFlavor::Total {
+                            self.diags.push(Diagnostic::new(
+                                DiagCode::E0216InvalidVerifyAttr,
+                                format!(
+                                    "`@verify` fallback '{fallback_name}' must be a `total fn` (found {:?})",
+                                    fbsig.flavor
+                                ),
+                                Some(fallback_span),
+                            ));
+                            fb_ok = false;
+                        }
+                        if fbsig.id == cand_fid {
+                            self.diags.push(Diagnostic::new(
+                                DiagCode::E0216InvalidVerifyAttr,
+                                format!(
+                                    "`@verify` fallback on '{}' cannot reference itself (direct fallback cycle)",
+                                    f.name
+                                ),
+                                Some(fallback_span),
+                            ));
+                            fb_ok = false;
+                        }
+                        if let Some(fb_idx) = fn_idx_by_id.get(&fbsig.id).copied() {
+                            let cand = &self.program.functions[cand_idx];
+                            let fb = &self.program.functions[fb_idx];
+
+                            if fb.role != FnRole::Candidate(cid) {
+                                self.diags.push(Diagnostic::new(
+                                    DiagCode::E0216InvalidVerifyAttr,
+                                    format!(
+                                        "`@verify` fallback '{fallback_name}' must implement the same contract '{}'",
+                                        csig.name
+                                    ),
+                                    Some(fallback_span),
+                                ));
+                                fb_ok = false;
+                            } else {
+                                let cand_ver =
+                                    self.fn_target_versions.get(&cand_fid).cloned().flatten();
+                                let fb_ver = self.fn_target_versions.get(&fb.id).cloned().flatten();
+                                if cand_ver != fb_ver {
+                                    self.diags.push(Diagnostic::new(
+                                        DiagCode::E0216InvalidVerifyAttr,
+                                        format!(
+                                            "`@verify` fallback '{fallback_name}' targets contract '{}' version {:?}, but candidate '{}' targets {:?}",
+                                            csig.name, fb_ver, cand.name, cand_ver
+                                        ),
+                                        Some(fallback_span),
+                                    ));
+                                    fb_ok = false;
+                                }
+                            }
+
+                            let cand_sig: Vec<(ParamMode, &ValType)> =
+                                cand.params.iter().map(|p| (p.mode, &p.ty)).collect();
+                            let fb_sig: Vec<(ParamMode, &ValType)> =
+                                fb.params.iter().map(|p| (p.mode, &p.ty)).collect();
+                            if fb_sig != cand_sig || fb.ret_ty != cand.ret_ty {
+                                self.diags.push(Diagnostic::new(
+                                    DiagCode::E0216InvalidVerifyAttr,
+                                    format!(
+                                        "`@verify` fallback '{fallback_name}' signature does not match candidate '{}' (parameter count, modes, types, and return type must match exactly)",
+                                        cand.name
+                                    ),
+                                    Some(fallback_span),
+                                ));
+                                fb_ok = false;
+                            }
+
+                            let cand_had_via_ast =
+                                f.implements.as_ref().is_some_and(|imp| imp.via.is_some());
+                            if !(cand_had_via_ast && cand.via.is_none()) {
+                                match (&cand.via, &fb.via) {
+                                    (Some(cv), Some(fv)) => {
+                                        if cv.contract_param_map != fv.contract_param_map {
+                                            self.diags.push(Diagnostic::new(
+                                                DiagCode::E0216InvalidVerifyAttr,
+                                                format!(
+                                                    "`@verify` fallback '{fallback_name}' maps `via` contract parameters in a different order than candidate '{}'",
+                                                    cand.name
+                                                ),
+                                                Some(fallback_span),
+                                            ));
+                                            fb_ok = false;
+                                        }
+                                    }
+                                    (Some(_), None) => {
+                                        self.diags.push(Diagnostic::new(
+                                            DiagCode::E0216InvalidVerifyAttr,
+                                            format!(
+                                                "`@verify` candidate '{}' uses `via`, so fallback '{fallback_name}' must also use `via` for contract '{}'",
+                                                cand.name, csig.name
+                                            ),
+                                            Some(fallback_span),
+                                        ));
+                                        fb_ok = false;
+                                    }
+                                    (None, Some(_)) => {
+                                        self.diags.push(Diagnostic::new(
+                                            DiagCode::E0216InvalidVerifyAttr,
+                                            format!(
+                                                "`@verify` candidate '{}' does not use `via`, so fallback '{fallback_name}' must not use `via`",
+                                                cand.name
+                                            ),
+                                            Some(fallback_span),
+                                        ));
+                                        fb_ok = false;
+                                    }
+                                    (None, None) => {}
+                                }
+                            }
+                        } else {
+                            fb_ok = false;
+                        }
+                        Some(fbsig.id)
+                    }
+                };
+
+                if witness_ok
+                    && fb_ok
+                    && let (Some(witness_fn), Some(fallback_fn)) = (witness_fid, fallback_fid)
+                {
+                    self.program.functions[cand_idx].verify_policy = Some(TypedVerifyPolicy {
+                        witness_fn,
+                        fallback_fn,
+                        contract_id: cid,
+                        span: verify_ast.span,
+                    });
+                }
+            }
+        }
+
+        // Cycle detection across all `@verify` fallback edges (rejects indirect cycles a -> b -> a).
+        let fallback_edges: BTreeMap<FnId, (FnId, Span, String)> = self
+            .program
+            .functions
+            .iter()
+            .filter_map(|f| {
+                f.verify_policy
+                    .as_ref()
+                    .map(|p| (f.id, (p.fallback_fn, p.span, f.name.clone())))
+            })
+            .collect();
+
+        let mut reported_in_cycle: BTreeSet<FnId> = BTreeSet::new();
+        for (&start_id, (_, start_span, start_name)) in &fallback_edges {
+            if reported_in_cycle.contains(&start_id) {
+                continue;
+            }
+            let mut path = Vec::new();
+            let mut on_path = BTreeSet::new();
+            let mut cur = start_id;
+            while let Some(&(next_id, _, _)) = fallback_edges.get(&cur) {
+                if !on_path.insert(cur) {
+                    let cycle_start = path.iter().position(|&id| id == cur).unwrap_or(0);
+                    let cycle_nodes = &path[cycle_start..];
+                    if cycle_nodes.iter().any(|id| !reported_in_cycle.contains(id)) {
+                        for &node_id in cycle_nodes {
+                            reported_in_cycle.insert(node_id);
+                        }
+                        let cycle_names: Vec<&str> = cycle_nodes
+                            .iter()
+                            .filter_map(|id| fallback_edges.get(id).map(|(_, _, n)| n.as_str()))
+                            .collect();
+                        let (span, head_name) = fallback_edges
+                            .get(&cur)
+                            .map(|(_, s, n)| (*s, n.as_str()))
+                            .unwrap_or((*start_span, start_name.as_str()));
+                        self.diags.push(Diagnostic::new(
+                            DiagCode::E0216InvalidVerifyAttr,
+                            format!(
+                                "cyclic `@verify` fallback chain detected: {} -> {head_name}",
+                                cycle_names.join(" -> ")
+                            ),
+                            Some(span),
+                        ));
+                    }
+                    break;
+                }
+                path.push(cur);
+                cur = next_id;
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2057,9 +2485,52 @@ impl Checker {
                 typed_inputs.push(ti);
             }
         }
-        let Some(texpect) = self.check_expr_expect(&d.expect, &empty_scope, ctx, &csig.ret_ty)
-        else {
-            return;
+        let texpect = match &d.expect {
+            DecisionExpectAst::Exact(expr) => {
+                let Some(te) = self.check_expr_expect(expr, &empty_scope, ctx, &csig.ret_ty) else {
+                    return;
+                };
+                TypedDecisionExpect::Exact(te)
+            }
+            DecisionExpectAst::Where {
+                binder,
+                predicate,
+                span,
+                ..
+            } => {
+                let binder_id = self.alloc_local();
+                let mut where_scope = BTreeMap::new();
+                if binder != "_" {
+                    where_scope.insert(
+                        binder.clone(),
+                        LocalBinding {
+                            id: binder_id,
+                            ty: csig.ret_ty.clone(),
+                            mutable: false,
+                            closure_depth: 0,
+                        },
+                    );
+                }
+                let Some(tpred) =
+                    self.check_expr_expect(predicate, &where_scope, ctx, &ValType::Bool)
+                else {
+                    return;
+                };
+                if let Some(inout_span) = find_inout_call_in_expr(&tpred) {
+                    self.diags.push(Diagnostic::new(
+                        DiagCode::E0214InvalidInOut,
+                        "`inout` calls are not allowed inside `decision` `expect_where` predicate",
+                        Some(inout_span),
+                    ));
+                    return;
+                }
+                TypedDecisionExpect::Where {
+                    binder_id,
+                    binder_name: binder.clone(),
+                    predicate: tpred,
+                    span: *span,
+                }
+            }
         };
         if typed_inputs.len() != csig.param_tys.len() {
             return;
@@ -4734,6 +5205,107 @@ fn find_any_local_in_expr(
             })
         }
     }
+}
+
+fn find_inout_call_in_expr(expr: &TypedExpr) -> Option<Span> {
+    match &expr.kind {
+        TypedExprKind::IntLit(_)
+        | TypedExprKind::U64Lit(_)
+        | TypedExprKind::BoolLit(_)
+        | TypedExprKind::Local { .. }
+        | TypedExprKind::OptionNone { .. } => None,
+        TypedExprKind::TupleLit(items)
+        | TypedExprKind::ListLit { items, .. }
+        | TypedExprKind::StructLit { fields: items, .. } => {
+            items.iter().find_map(find_inout_call_in_expr)
+        }
+        TypedExprKind::MapLit { entries, .. } => entries
+            .iter()
+            .find_map(|(k, v)| find_inout_call_in_expr(k).or_else(|| find_inout_call_in_expr(v))),
+        TypedExprKind::TupleProj { tuple: inner, .. }
+        | TypedExprKind::OptionSome { value: inner, .. }
+        | TypedExprKind::FieldProj { base: inner, .. }
+        | TypedExprKind::Unary { expr: inner, .. }
+        | TypedExprKind::Return { value: inner } => find_inout_call_in_expr(inner),
+        TypedExprKind::EnumLit { payload, .. } => {
+            payload.as_deref().and_then(find_inout_call_in_expr)
+        }
+        TypedExprKind::Binary { lhs, rhs, .. } => {
+            find_inout_call_in_expr(lhs).or_else(|| find_inout_call_in_expr(rhs))
+        }
+        TypedExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => find_inout_call_in_expr(cond)
+            .or_else(|| find_inout_call_in_expr(then_branch))
+            .or_else(|| else_branch.as_deref().and_then(find_inout_call_in_expr)),
+        TypedExprKind::Match { scrutinee, arms } => {
+            find_inout_call_in_expr(scrutinee).or_else(|| {
+                arms.iter().find_map(|a| {
+                    a.guard
+                        .as_ref()
+                        .and_then(find_inout_call_in_expr)
+                        .or_else(|| find_inout_call_in_expr(&a.body))
+                })
+            })
+        }
+        TypedExprKind::Call { args, .. } => args.iter().find_map(|a| {
+            if a.is_inout {
+                Some(a.span)
+            } else {
+                find_inout_call_in_expr(&a.expr)
+            }
+        }),
+        TypedExprKind::ContainerOp(cop) => match cop {
+            TypedContainerOp::ListLen(a)
+            | TypedContainerOp::ListIsEmpty(a)
+            | TypedContainerOp::ListSumInt(a)
+            | TypedContainerOp::MapLen(a)
+            | TypedContainerOp::MapKeys(a)
+            | TypedContainerOp::MapValues(a) => find_inout_call_in_expr(a),
+            TypedContainerOp::ListGet { list: a, index: b }
+            | TypedContainerOp::ListContains { list: a, elem: b }
+            | TypedContainerOp::ListPush { list: a, elem: b }
+            | TypedContainerOp::MapContains { map: a, key: b }
+            | TypedContainerOp::MapGet { map: a, key: b }
+            | TypedContainerOp::MapRemove { map: a, key: b } => {
+                find_inout_call_in_expr(a).or_else(|| find_inout_call_in_expr(b))
+            }
+            TypedContainerOp::MapInsert { map, key, val } => find_inout_call_in_expr(map)
+                .or_else(|| find_inout_call_in_expr(key))
+                .or_else(|| find_inout_call_in_expr(val)),
+            TypedContainerOp::ListMap { list, body, .. }
+            | TypedContainerOp::ListFilter { list, body, .. } => {
+                find_inout_call_in_expr(list).or_else(|| find_inout_call_in_expr(body))
+            }
+            TypedContainerOp::ListFold {
+                list, init, body, ..
+            } => find_inout_call_in_expr(list)
+                .or_else(|| find_inout_call_in_expr(init))
+                .or_else(|| find_inout_call_in_expr(body)),
+            TypedContainerOp::MapMapValues { map, body, .. } => {
+                find_inout_call_in_expr(map).or_else(|| find_inout_call_in_expr(body))
+            }
+        },
+        TypedExprKind::Quantifier { coll, body, .. } => {
+            find_inout_call_in_expr(coll).or_else(|| find_inout_call_in_expr(body))
+        }
+        TypedExprKind::Block { stmts, tail } => find_inout_call_in_stmts(stmts)
+            .or_else(|| tail.as_deref().and_then(find_inout_call_in_expr)),
+    }
+}
+
+fn find_inout_call_in_stmts(stmts: &[TypedStmt]) -> Option<Span> {
+    stmts.iter().find_map(|s| match s {
+        TypedStmt::Let { value, .. } | TypedStmt::Assign { value, .. } => {
+            find_inout_call_in_expr(value)
+        }
+        TypedStmt::For { iter, body, .. } => {
+            find_inout_call_in_expr(iter).or_else(|| find_inout_call_in_stmts(body))
+        }
+        TypedStmt::Expr { expr, .. } => find_inout_call_in_expr(expr),
+    })
 }
 
 fn find_any_local_in_stmts(
