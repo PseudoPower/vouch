@@ -2927,19 +2927,20 @@ fn check_domain_match(
         let bound: BTreeSet<VarId> = arm_bindings.keys().copied().collect();
         let mut arm_scope = scope.clone();
         arm_scope.extend(arm_bindings);
-        let mut arm_facts = facts.without_vars(&bound);
         let mut arm_reachable = true;
 
         // Refine path facts when matching on `if cond then StepReturn(..) else StepContinue(..)`
         // (and its symmetric forms) emitted for partial early returns.
+        // CRITICAL: evaluate `cond` strictly in the OUTER `facts` scope FIRST, then strip all
+        // facts mentioning pattern-bound variables via `without_vars(&bound)` so outer facts can
+        // never leak onto a shadowed pattern binder (even when `cond` is non-canonical).
+        let mut refined_outer_facts: Option<PathFacts> = None;
         if let VclTerm::If {
             cond,
             then_branch,
             else_branch,
             ..
         } = scrutinee
-            && CanonTerm::from_term(cond, &arm_facts.alias_env)
-                .is_none_or(|c| !c.mentions_any(&bound))
         {
             match &arm.pattern {
                 VclPattern::StepContinue(_) => {
@@ -2948,9 +2949,9 @@ fn check_domain_match(
                     if tr && er {
                         arm_reachable = false;
                     } else if tr {
-                        arm_facts = arm_facts.with_false_cond(cond);
+                        refined_outer_facts = Some(facts.with_false_cond(cond));
                     } else if er {
-                        arm_facts = arm_facts.with_true_cond(cond);
+                        refined_outer_facts = Some(facts.with_true_cond(cond));
                     }
                 }
                 VclPattern::StepReturn(_) => {
@@ -2959,14 +2960,18 @@ fn check_domain_match(
                     if tc && ec {
                         arm_reachable = false;
                     } else if tc {
-                        arm_facts = arm_facts.with_false_cond(cond);
+                        refined_outer_facts = Some(facts.with_false_cond(cond));
                     } else if ec {
-                        arm_facts = arm_facts.with_true_cond(cond);
+                        refined_outer_facts = Some(facts.with_true_cond(cond));
                     }
                 }
                 _ => {}
             }
         }
+        let mut arm_facts = match refined_outer_facts {
+            Some(ref outer) => outer.without_vars(&bound),
+            None => facts.without_vars(&bound),
+        };
 
         if let Some(g) = &arm.guard {
             check_domain(def_name, g, &arm_scope, &arm_facts, reg)?;

@@ -6832,4 +6832,137 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn k1_2_2_t42_step_shadowing_and_partial_nonshadowed_preservation() {
+        let x = VarId(0);
+        let y = VarId(1);
+        let zero = || VclTerm::u64_lit(0);
+        let x_ne_0 = bin(VclBinOp::Ne, VclTerm::var(x), zero());
+        let y_ne_0 = bin(VclBinOp::Ne, VclTerm::var(y), zero());
+
+        // Non-canonical `if (x != 0 && y != 0) then (match true { _ => true }) else false`
+        let opaque_both_nonzero = VclTerm::If {
+            cond: Box::new(VclTerm::and_short_circuit(x_ne_0.clone(), y_ne_0, None)),
+            then_branch: Box::new(VclTerm::Match {
+                scrutinee: Box::new(VclTerm::bool_lit(true)),
+                arms: vec![VclMatchArm {
+                    pattern: VclPattern::Wildcard,
+                    guard: None,
+                    body: VclTerm::bool_lit(true),
+                }],
+                origin: None,
+            }),
+            else_branch: Box::new(VclTerm::bool_lit(false)),
+            origin: None,
+        };
+
+        let make_env = |div_var: VarId, on_return_arm: bool| {
+            let step = if on_return_arm {
+                VclTerm::If {
+                    cond: Box::new(opaque_both_nonzero.clone()),
+                    then_branch: Box::new(VclTerm::StepReturn {
+                        ret_ty: VclType::U64,
+                        state_ty: VclType::U64,
+                        value: Box::new(zero()),
+                        origin: None,
+                    }),
+                    else_branch: Box::new(VclTerm::StepContinue {
+                        ret_ty: VclType::U64,
+                        state_ty: VclType::U64,
+                        state: Box::new(zero()),
+                        origin: None,
+                    }),
+                    origin: None,
+                }
+            } else {
+                VclTerm::If {
+                    cond: Box::new(opaque_both_nonzero.clone()),
+                    then_branch: Box::new(VclTerm::StepContinue {
+                        ret_ty: VclType::U64,
+                        state_ty: VclType::U64,
+                        state: Box::new(zero()),
+                        origin: None,
+                    }),
+                    else_branch: Box::new(VclTerm::StepReturn {
+                        ret_ty: VclType::U64,
+                        state_ty: VclType::U64,
+                        value: Box::new(zero()),
+                        origin: None,
+                    }),
+                    origin: None,
+                }
+            };
+            let arm_div = bin(VclBinOp::Div, VclTerm::u64_lit(1), VclTerm::var(div_var));
+            let arms = if on_return_arm {
+                vec![
+                    VclMatchArm {
+                        pattern: VclPattern::StepReturn(Box::new(VclPattern::Bind(x))),
+                        guard: None,
+                        body: arm_div,
+                    },
+                    VclMatchArm {
+                        pattern: VclPattern::StepContinue(Box::new(VclPattern::Wildcard)),
+                        guard: None,
+                        body: zero(),
+                    },
+                ]
+            } else {
+                vec![
+                    VclMatchArm {
+                        pattern: VclPattern::StepContinue(Box::new(VclPattern::Bind(x))),
+                        guard: None,
+                        body: arm_div,
+                    },
+                    VclMatchArm {
+                        pattern: VclPattern::StepReturn(Box::new(VclPattern::Wildcard)),
+                        guard: None,
+                        body: zero(),
+                    },
+                ]
+            };
+            VclEnv {
+                defs: vec![VclDef {
+                    id: DefId(0),
+                    name: "g".into(),
+                    version: None,
+                    origin: None,
+                    params: vec![(x, "x".into(), VclType::U64), (y, "y".into(), VclType::U64)],
+                    ret_ty: VclType::U64,
+                    requires: None,
+                    body: VclTerm::Match {
+                        scrutinee: Box::new(step),
+                        arms,
+                        origin: None,
+                    },
+                }],
+                ..Default::default()
+            }
+        };
+
+        // 1. Dividing by shadowed binder `x` MUST be rejected on both `StepContinue(x)` and `StepReturn(x)`.
+        assert!(matches!(
+            admit_env(&make_env(x, false)),
+            Err(KernelError::UnresolvedDomainCheck { op: "u64_div", .. })
+        ));
+        assert!(matches!(
+            admit_env(&make_env(x, true)),
+            Err(KernelError::UnresolvedDomainCheck { op: "u64_div", .. })
+        ));
+
+        // 2. Dividing by unshadowed outer variable `y` MUST still be admitted (facts about `y` survive `without_vars({x})`).
+        let adm_cont_y = admit_env(&make_env(y, false)).expect("unshadowed y != 0 must survive");
+        let (v1, _) = eval_closed(
+            &adm_cont_y,
+            &VclTerm::Call {
+                callee: DefId(0),
+                args: vec![VclTerm::u64_lit(1), VclTerm::u64_lit(1)],
+                origin: None,
+            },
+            1000,
+        )
+        .unwrap();
+        assert_eq!(v1, VclValue::U64(1));
+        assert!(admit_env(&make_env(y, true)).is_ok());
+    }
 }

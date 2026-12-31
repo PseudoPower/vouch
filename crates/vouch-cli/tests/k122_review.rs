@@ -93,7 +93,6 @@ fn reject_incorrect_seven(label: &str, law: &str, body: &str, proof: &str) {
 }
 
 #[test]
-#[ignore = "T40: guard writes are lost before StepReturn"]
 fn t40_true_guard_write_reaches_return_in_match_initializer() {
     reject_incorrect_seven(
         "return",
@@ -104,7 +103,6 @@ fn t40_true_guard_write_reaches_return_in_match_initializer() {
 }
 
 #[test]
-#[ignore = "T41: guard writes are lost on fallthrough"]
 fn t41_false_guard_write_survives_fallthrough() {
     reject_incorrect_seven(
         "fallthrough",
@@ -193,7 +191,6 @@ fn shadowing_def(opaque: bool) -> VclDef {
 }
 
 #[test]
-#[ignore = "T42: Step refinement imports shadowed facts for noncanonical conditions"]
 fn t42_step_shadowing_must_not_reintroduce_outer_facts() {
     for opaque in [false, true] {
         let result = admit_env(&VclEnv {
@@ -236,7 +233,6 @@ fn t42_step_shadowing_must_not_reintroduce_outer_facts() {
 }
 
 #[test]
-#[ignore = "T43: recursive list lowering overflows the debug CLI stack on macOS arm64"]
 fn t43_flat_list_with_one_early_return() {
     let values = vec!["1"; 1023].join(", ");
     for (label, first) in [
@@ -255,7 +251,6 @@ fn t43_flat_list_with_one_early_return() {
 }
 
 #[test]
-#[ignore = "T44: the VclEnv-only DEC API leaves stale lifted closure metadata"]
 fn t44_vpf_compiles_after_both_decision_lowering_entry_points() {
     let (sm, m) = compile_single(
         "g.vch",
