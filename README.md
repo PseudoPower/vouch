@@ -6,7 +6,9 @@ Vouch 面向需要明确行为保证的业务核心。人类审查允许的结�
 
 **Design v5 · S0/K0 + S1/K1 + K1.2.2 (`vcl-k1-v2`)** · 当前仓库已包含完整的设计评审文档与可运行的 11-crate Rust 工作区（`vouch-front`、`vouch-sir`、`vouch-smt`、`vouch-explore`、`vouch-lower`、`vouch-kernel`、`vouch-proof`、`vouch-vir`、`vouch-codegen-rust`、`vouch-rt`、`vouch-cli`）。
 
-> **评审基线与回归状态**　针对 K1.1（基线 `0737fc2`，[评审报告](docs/k1.1-kernel-review.md)）与 K1.2.1（基线 `95dee61`，[复审报告](docs/k1.2.1-lowering-review.md)）发现的问题，[K1.2.2 实施计划](docs/k1.2.2-implementation-plan.md) 已完成并验收：[T26–T34](crates/vouch-cli/tests/kernel_soundness_review.rs)、[K1.2.1 定义域回归](crates/vouch-cli/tests/k1_2_1_definedness_review.rs) 与 [T35–T39](crates/vouch-cli/tests/k121_review.rs) 全部默认运行并通过（`k121_review`：`5 passed, 0 failed, 0 ignored`）。
+> **K1.2.2 复审**　[复审报告](docs/k1.2.2-review.md) 记录了两项阻断验收的问题。带写入的 `match` 守卫可能导致错误的源码 Law 获证，直接构造的 VCL 也可能因 `Step` 模式绑定遮蔽而错误通过定义域检查。建议暂停使用受影响的证书验收。新增 [T40–T44](crates/vouch-cli/tests/k122_review.rs) 暂时忽略，可用 `cargo test --locked -p vouch-cli --test k122_review -- --include-ignored` 复现。
+>
+> **评审基线与回归状态**　针对 K1.1（基线 `0737fc2`，[评审报告](docs/k1.1-kernel-review.md)）与 K1.2.1（基线 `95dee61`，[复审报告](docs/k1.2.1-lowering-review.md)）发现的问题，[K1.2.2 实施计划](docs/k1.2.2-implementation-plan.md) 中的已知用例已修复。[T26–T34](crates/vouch-cli/tests/kernel_soundness_review.rs)、[K1.2.1 定义域回归](crates/vouch-cli/tests/k1_2_1_definedness_review.rs) 与 [T35–T39](crates/vouch-cli/tests/k121_review.rs) 全部默认运行并通过（`k121_review`：`5 passed, 0 failed, 0 ignored`）。
 
 **验证范围与已知受限边界**　把 VCL 结论解释为源码 Contract/Law 仍依赖 `vouch-front`、`vouch-sir`、`vouch-lower` 与 `vouch-kernel`（`vcl-k1-v2`）的正确性；回归套件验证已知反例，但不构成前端与降级器的形式化正确性证明。当前明确受限并采取**默认拒绝（fail-closed）**的边界包括：
 - **控制流**：`match` 守卫内部提前 `return`、跨越闭包或量词边界的 `return` 均会在降级阶段拒绝并返回带源码 `Span` 的错误；
@@ -59,6 +61,7 @@ spec sum(xs: List<Int>) -> Int {
 
 ## 文档
 
+- [K1.2.2 可靠性复审](docs/k1.2.2-review.md) — 守卫写入、Step 路径事实、列表降级和 DEC 闭包元数据
 - [K1.2.1 可靠性复审](docs/k1.2.1-lowering-review.md) — 两条源码反例、回调前提、闭包绑定与 [T35–T39 回归测试](crates/vouch-cli/tests/k121_review.rs)
 - [K1.2.2 实施计划](docs/k1.2.2-implementation-plan.md) — 严格求值、提前返回、回调前提消解和稳定的闭包引用
 - [K1.1 证明小核可靠性评审](docs/k1.1-kernel-review.md) — 两条错误推导、守恒 Law 变异与 [T26–T34 回归测试](crates/vouch-cli/tests/kernel_soundness_review.rs)
