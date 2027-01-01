@@ -4,7 +4,7 @@
 
 **Contract 定义对外语义，Model 是可选候选，`spec` 是确定性契约的语法糖。** 本版在 [v4](https://github.com/PseudoPower/vouch/blob/d274edec7f746188ec7a0dbb04a6574ddda4a9eb/docs/mvp-architecture.md) 基础上采纳 [R5 评审](design-r5-review.md)，补齐观察完整性、短路求值和非确定性调用规则，增加覆盖提前拒绝的 DEC-003。早期决策见 [R1](mvp-architecture-review.md)、[R2](design-r2-review.md)、[R3](design-r3-review.md) 和 [R4](design-r4-review.md)。
 
-仓库处于 Pre-MVP。下文是目标设计，命令、证书与示例账本尚未实现。第一阶段的具体范围、依赖与验收步骤见 [S0/K0 原型实施计划](s0-k0-implementation-plan.md)。
+仓库已落地 S0/K0 至 S2.2/K2.1 的可运行工作区：命令、证书、示例账本、`.vpf` 小核与 Alethe 2.0 重建均已实现。下文仍是目标设计；尚未完成的是 Stage 3（跨函数 `Checked<T, P>`）与联合验收。第一阶段的具体范围、依赖与验收步骤见 [S0/K0 原型实施计划](s0-k0-implementation-plan.md)。S2.2/K2.1 的落地范围与评审见 [实施计划](s2-k2-part2-implementation-plan.md) 与 [评审记录](s2-2-k2-1-review.md)。
 
 ## 1. 一份契约，两种写法
 
@@ -556,7 +556,7 @@ contract plan(before: Ledger, target: Ledger) -> List<Transfer>
 | --- | --- | --- |
 | S0 / K0 | 先演示 `abs` 欠约束、补约束和错误候选，再接入 `spec` 展开、单点 `probe`、候选 `diff`、DEC 重放和跨输入样本检查 | 固定 VCL 值语义、定义域检查、`fold_until`、闭包提升和 `EvalEq`，独立重算 DEC-001/002/003，拒绝循环方程 |
 | S1 / K1 | MVS、`implements ... via` 与 `AdapterOk` 检查、历史反例与缩减、基于 SAT/SMT 的有限行为表探索、版本化契约差异、`SIR → VIR → 安全 Rust` 转译 | 可检查的结构归纳、线性算术证书、列表和有限 Map 引理。先用手写 `.vpf` 验证结算守恒 |
-| S2 / K2 | CoW/增量暂存隔离、差分校验、原子提交与回退、多解 `plan` 的全函数 `executes_to` Witness。实测成本后再决定专用净额 Checker | 核验 `AdapterOk` 与 Checker 可靠性义务，打印脱糖后实际 VCL 项。逐片段支持 Alethe 重建，破坏证书必须被拒绝 |
+| S2 / K2 | CoW/增量暂存隔离、差分校验、原子提交与回退、多解 `plan` 的全函数 `executes_to` Witness。实测成本后再决定专用净额 Checker。S2.1 已落地隔离与包装壳；S2.2 已落地不受信 `vouch-alethe` | 核验 `AdapterOk` 与 Checker 可靠性义务，打印脱糖后实际 VCL 项。S2.2/K2.1 已支持 Alethe 2.0 Core + QF_UF + QF_LIA 重建并由 `vouch-kernel`（`vcl-k2-v1`）复核；破坏证书必须被拒绝。含 `Match` / `fold_until` 的守恒义务仍走 `.vpf`，Alethe/SMT 导出对该片段 fail-closed 为 `Unknown` |
 | 联合验收 | 局部反例诊断、按性质发布门槛、Agent 澄清流程、WASM 集成与 `VIR` 多后端边界冻结 | 全量重验和依赖审计，确保未支持的证明、`DomainCheck` 或资源义务不会静默通过 |
 
 ### S0/K0 的退出条件
@@ -572,3 +572,4 @@ contract plan(before: Ledger, target: Ledger) -> List<Transfer>
 
 - S1 对未回滚的 DEC-003 实现分别使用完整守卫、非负守卫和无守卫。三种写法都要产生同一条自动账本相等义务并抓到错误。
 - S2 记录发布事件，验证隔离和回退。回退成功时仍保留对原始候选的反例，拒绝路径不得发布任何暂存状态。
+- S2.2/K2.1 对 QF Alethe 证明重建后必须经小核复核；`trust` / `hole` / 未知规则、缺求解器与非 QF 义务返回 `Unknown`，篡改证明不得签发证书。`VCL_VERSION` 保持 `vcl-k2-v1`。

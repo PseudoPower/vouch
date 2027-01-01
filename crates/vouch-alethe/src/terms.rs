@@ -465,6 +465,57 @@ impl<'a> TermEnv<'a> {
         }
     }
 
+    fn current_scope_mut(
+        &mut self,
+        step_id: Option<&str>,
+    ) -> Result<&mut BTreeMap<String, VarBinding>, AletheError> {
+        self.scopes
+            .last_mut()
+            .ok_or_else(|| AletheError::InvalidStep {
+                step_id: step_id.unwrap_or("<term-env>").to_string(),
+                message: "term translation scope stack is empty".to_string(),
+            })
+    }
+
+    fn admitted_def(
+        &self,
+        def_id: DefId,
+        step_id: Option<&str>,
+    ) -> Result<&vouch_kernel::AdmittedDef, AletheError> {
+        self.admitted
+            .get(def_id)
+            .ok_or_else(|| AletheError::UnknownSymbol {
+                step_id: step_id.map(str::to_string),
+                symbol: format!("def#{}", def_id.0),
+            })
+    }
+
+    fn admitted_enum(
+        &self,
+        enum_id: EnumId,
+        step_id: Option<&str>,
+    ) -> Result<&vouch_kernel::VclEnumDecl, AletheError> {
+        self.admitted
+            .get_enum(enum_id)
+            .ok_or_else(|| AletheError::UnknownSymbol {
+                step_id: step_id.map(str::to_string),
+                symbol: format!("enum#{}", enum_id.0),
+            })
+    }
+
+    fn admitted_struct(
+        &self,
+        struct_id: StructId,
+        step_id: Option<&str>,
+    ) -> Result<&vouch_kernel::VclStructDecl, AletheError> {
+        self.admitted
+            .get_struct(struct_id)
+            .ok_or_else(|| AletheError::UnknownSymbol {
+                step_id: step_id.map(str::to_string),
+                symbol: format!("struct#{}", struct_id.0),
+            })
+    }
+
     pub fn apply_anchor_args(
         &mut self,
         args: &[AnchorArg],
@@ -487,7 +538,7 @@ impl<'a> TermEnv<'a> {
             }
         }
 
-        let scope = self.scopes.last_mut().expect("scope exists");
+        let scope = self.current_scope_mut(Some(step_id))?;
         for (var, val) in evaluated_assigns {
             scope.insert(var, VarBinding::Alias(Box::new(val)));
         }
@@ -743,7 +794,7 @@ impl<'a> TermEnv<'a> {
         }
 
         if let Some(&def_id) = self.defs_by_name.get(sym) {
-            let def = &self.admitted.get(def_id).expect("admitted def").def;
+            let def = &self.admitted_def(def_id, step_id)?.def;
             if !def.params.is_empty() {
                 return Err(AletheError::TypeMismatch {
                     step_id: step_id.map(str::to_string),
@@ -762,7 +813,7 @@ impl<'a> TermEnv<'a> {
         }
 
         if let Some(&(enum_id, variant_idx)) = self.enum_variants_by_name.get(sym) {
-            let ed = self.admitted.get_enum(enum_id).expect("admitted enum");
+            let ed = self.admitted_enum(enum_id, step_id)?;
             if ed.variants[variant_idx].1.is_some() {
                 return Err(AletheError::TypeMismatch {
                     step_id: step_id.map(str::to_string),
@@ -946,9 +997,7 @@ impl<'a> TermEnv<'a> {
             for (vname, val) in evaluated {
                 let (vterm, vty) = val.as_term(step_id)?;
                 let fresh = self.alloc_fresh_var()?;
-                self.scopes
-                    .last_mut()
-                    .unwrap()
+                self.current_scope_mut(step_id)?
                     .insert(vname, VarBinding::Var(fresh, vty.clone()));
                 subst.insert(fresh, vterm.clone());
                 let_vars.push((fresh, vty, vterm));
@@ -992,9 +1041,7 @@ impl<'a> TermEnv<'a> {
             }
         } else {
             for (vname, val) in evaluated {
-                self.scopes
-                    .last_mut()
-                    .unwrap()
+                self.current_scope_mut(step_id)?
                     .insert(vname, VarBinding::Alias(Box::new(val)));
             }
             self.translate_unified(&args[1], step_id)
@@ -1048,9 +1095,7 @@ impl<'a> TermEnv<'a> {
                     .to_string();
                 let ty = self.parse_sort(&pair[1], step_id)?;
                 let fresh = self.alloc_fresh_var()?;
-                self.scopes
-                    .last_mut()
-                    .unwrap()
+                self.current_scope_mut(step_id)?
                     .insert(vname, VarBinding::Var(fresh, ty.clone()));
                 binders.push((fresh, ty));
             }
@@ -1256,7 +1301,12 @@ impl<'a> TermEnv<'a> {
                     props.push(prop);
                     terms = None;
                 }
-                TranslatedExpr::Value(_, _) => unreachable!(),
+                TranslatedExpr::Value(_, _) => {
+                    return Err(AletheError::TypeMismatch {
+                        step_id: step_id.map(str::to_string),
+                        message: "equality translation produced a non-Boolean value".to_string(),
+                    });
+                }
             }
         }
         let prop = fold_and_props(&props);
@@ -1359,7 +1409,10 @@ impl<'a> TermEnv<'a> {
             TranslatedExpr::PropOnly(prop) => {
                 Ok(TranslatedExpr::PropOnly(VclProp::Not(Box::new(prop))))
             }
-            TranslatedExpr::Value(_, _) => unreachable!(),
+            TranslatedExpr::Value(_, _) => Err(AletheError::TypeMismatch {
+                step_id: step_id.map(str::to_string),
+                message: "equality translation produced a non-Boolean value".to_string(),
+            }),
         }
     }
 
@@ -1914,7 +1967,9 @@ impl<'a> TermEnv<'a> {
                     mty,
                 )
             }
-            _ => unreachable!(),
+            other => {
+                return Err(mk_err(format!("unsupported container operator '{other}'")));
+            }
         };
 
         let term = VclTerm::Container { op, origin: None };
@@ -1954,9 +2009,7 @@ impl<'a> TermEnv<'a> {
             }
             self.push_scope();
             for (pname, val) in eval_args {
-                self.scopes
-                    .last_mut()
-                    .unwrap()
+                self.current_scope_mut(step_id)?
                     .insert(pname, VarBinding::Alias(Box::new(val)));
             }
             let expanded = self.translate_unified(&macro_def.body, step_id);
@@ -1967,7 +2020,7 @@ impl<'a> TermEnv<'a> {
         }
 
         if let Some(&def_id) = self.defs_by_name.get(head) {
-            let def = &self.admitted.get(def_id).expect("admitted def").def;
+            let def = self.admitted_def(def_id, step_id)?.def.clone();
             if args.len() != def.params.len() {
                 return Err(AletheError::TypeMismatch {
                     step_id: step_id.map(str::to_string),
@@ -2002,19 +2055,19 @@ impl<'a> TermEnv<'a> {
         }
 
         if let Some(&sid) = self.structs_by_name.get(head) {
-            let sd = self.admitted.get_struct(sid).expect("admitted struct");
-            if args.len() != sd.fields.len() {
+            let fields_decl = self.admitted_struct(sid, step_id)?.fields.clone();
+            if args.len() != fields_decl.len() {
                 return Err(AletheError::TypeMismatch {
                     step_id: step_id.map(str::to_string),
                     message: format!(
                         "struct '{head}' expects {} field(s), got {}",
-                        sd.fields.len(),
+                        fields_decl.len(),
                         args.len()
                     ),
                 });
             }
             let mut fields = Vec::with_capacity(args.len());
-            for (arg_expr, (fname, fty)) in args.iter().zip(&sd.fields) {
+            for (arg_expr, (fname, fty)) in args.iter().zip(&fields_decl) {
                 let (ft, actual_ty) = self
                     .translate_with_hint(arg_expr, Some(fty), step_id)?
                     .as_term(step_id)?;
@@ -2039,7 +2092,7 @@ impl<'a> TermEnv<'a> {
         }
 
         if let Some(&(eid, vidx)) = self.enum_variants_by_name.get(head) {
-            let ed = self.admitted.get_enum(eid).expect("admitted enum");
+            let ed = self.admitted_enum(eid, step_id)?;
             let payload_ty = ed.variants[vidx].1.clone();
             match payload_ty {
                 None => {

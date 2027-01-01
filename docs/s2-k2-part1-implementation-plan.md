@@ -5,7 +5,7 @@
 本计划是 **S2 / K2 三阶段路线**的 **Stage 1**：
 
 - **Stage 1（本计划 · `S2.1 + K2.0`）**：`DeltaMap` / `CowStage` 增量隔离运行时、`@verify(witness, fallback)` 运行时包装壳与失败回退、多解 `@nondet` `plan` 与 `expect_where` 裁决、K2 源码独立义务扩展（`ContractEnsures` / `AdapterOk` / `CheckerSoundness` / 确定性跨输入与 `via` `ContractLaw`）、函数内路径值级 Witness（L1）以及 `audit` `RuntimeChecked` 证据账本。
-- **Stage 2（后续 · `S2.2 + K2.1`）**：新增不受信 crate `crates/vouch-alethe`，支持 Alethe 2.0（Core + QF_UF + QF_LIA）外部证明重建为 VCL `ProofStep` 并交由 `vouch-kernel` 复核。
+- **Stage 2（已落地 · `S2.2 + K2.1`）**：新增不受信 crate `crates/vouch-alethe`，支持 Alethe 2.0（Core + QF_UF + QF_LIA）外部证明重建为 VCL `ProofStep` 并交由 `vouch-kernel` 复核。详见 [S2.2/K2.1 实施计划](s2-k2-part2-implementation-plan.md) 与 [评审记录](s2-2-k2-1-review.md)。
 - **Stage 3（后续 · `S2.3 + K2.2`）**：跨函数一等值级 Witness（`Checked<T, P>`），统一接通运行期 `check` 与静态 `from_proved`（由 `.vpf` 或 Alethe 消解）。
 
 ---
@@ -95,7 +95,7 @@ pub total fn checked_search(xs: List<Int>, target: Int) -> Option<Int> {
 
 ## 2. 工程边界、版本升级与 Crate 拓扑
 
-本阶段保持现有 **11-crate** 工作区结构不变（`crates/vouch-alethe` 留待 Stage 2 引入），全工作区维持 `edition = "2024"` 与 `#![forbid(unsafe_code)]`：
+本阶段（S2.1/K2.0）保持当时的 **11-crate** 工作区结构不变；`crates/vouch-alethe` 已在后续 Stage 2（S2.2/K2.1）引入，当前工作区为 12 crate。全工作区维持 `edition = "2024"` 与 `#![forbid(unsafe_code)]`：
 
 ```text
 crates/
@@ -430,7 +430,7 @@ cargo run --locked -p vouch-cli -- audit --no-cache --show plan_buggy_overdraft 
 
 ---
 
-## 6. 与 Stage 2 / Stage 3 的接口预留
+## 6. 与 Stage 2 / Stage 3 的接口
 
-- **面向 Stage 2（`S2.2 + K2.1` Alethe 重建）**：本阶段将 `VCL_VERSION` 统一至 `vcl-k2-v1` 并在 `UniversalCertificate` 中预留可选字段 `proof_source: Option<String>`（默认 `"vpf"`，Stage 2 对 Alethe 填 `"alethe-reconstructed"`），避免 Stage 2 再次破坏证书结构。
+- **面向 Stage 2（`S2.2 + K2.1` Alethe 重建，已落地）**：本阶段将 `VCL_VERSION` 统一至 `vcl-k2-v1` 并在 `UniversalCertificate` 中预留可选字段 `proof_source: Option<String>`（默认 `"vpf"`）。Stage 2 已按该预留对 Alethe 证书填写 `"alethe-reconstructed"`，且未再提升 `VCL_VERSION`。
 - **面向 Stage 3（`S2.3 + K2.2` 跨函数 `Checked<T, P>`）**：本阶段打通 L1 `PathFacts` 对一般 `total fn` 布尔谓词、短路合取/析取与 `match bool` 的路径事实消解，Stage 3 引入 `Checked<T, P>` 类型后可直接复用同一套 `PathFacts` 与 `ProofObligation` 基础设施。

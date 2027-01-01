@@ -468,7 +468,10 @@ impl<'a, 'env> ReconstructCtx<'a, 'env> {
                         args: close_args,
                     } = &commands[close_idx]
                     else {
-                        unreachable!()
+                        return Err(invalid_step(
+                            step_id,
+                            "anchor close index does not point to a matching step",
+                        ));
                     };
 
                     if close_rule != "subproof" {
@@ -1645,7 +1648,12 @@ impl<'a, 'env> ReconstructCtx<'a, 'env> {
                 (inner, false)
             }
             "equiv_neg1" | "equiv_neg2" => (&raw_clause[0], true),
-            _ => unreachable!(),
+            other => {
+                return Err(AletheError::UnsupportedRule {
+                    step_id: step_id.to_string(),
+                    rule: other.to_string(),
+                });
+            }
         };
 
         let (raw_p, raw_q) = unwrap_raw_eq(eq_expr).ok_or_else(|| {
@@ -1675,7 +1683,12 @@ impl<'a, 'env> ReconstructCtx<'a, 'env> {
                 VclProp::Not(Box::new(pq.clone())),
             ),
             "equiv_neg2" => (eq_prop.clone(), pp.clone(), pq.clone()),
-            _ => unreachable!(),
+            other => {
+                return Err(AletheError::UnsupportedRule {
+                    step_id: step_id.to_string(),
+                    rule: other.to_string(),
+                });
+            }
         };
 
         if !props_alpha_eq(&clause[0], &exp0)
@@ -1877,7 +1890,12 @@ impl<'a, 'env> ReconstructCtx<'a, 'env> {
                 VclProp::Not(Box::new(pp.clone())),
                 VclProp::Not(Box::new(pq.clone())),
             ),
-            _ => unreachable!(),
+            other => {
+                return Err(AletheError::UnsupportedRule {
+                    step_id: step_id.to_string(),
+                    rule: other.to_string(),
+                });
+            }
         };
         if !props_alpha_eq(&clause[0], &exp0) || !props_alpha_eq(&clause[1], &exp1) {
             return Err(invalid_step(
@@ -2029,7 +2047,10 @@ impl<'a, 'env> ReconstructCtx<'a, 'env> {
                         apply_clause(ProofStep::Assume(prem_hyp), vec![dni_eq]),
                     ))
                 }
-                _ => unreachable!(),
+                other => Err(AletheError::UnsupportedRule {
+                    step_id: step_id.to_string(),
+                    rule: other.to_string(),
+                }),
             })
     }
 
@@ -2731,18 +2752,23 @@ impl<'a, 'env> ReconstructCtx<'a, 'env> {
                     "premise equality does not contain matching `(ite c a b)` term",
                 ));
             };
-            let VclTerm::If {
-                then_branch,
-                else_branch,
-                ..
-            } = &ite_t
-            else {
-                unreachable!()
+            let (then_branch, else_branch) = match &ite_t {
+                VclTerm::If {
+                    then_branch,
+                    else_branch,
+                    ..
+                } => ((**then_branch).clone(), (**else_branch).clone()),
+                _ => {
+                    return Err(invalid_step(
+                        step_id,
+                        "matched `ite` term is not an `If` value",
+                    ));
+                }
             };
             let expected_val = if is_then_branch {
-                (**then_branch).clone()
+                then_branch.clone()
             } else {
-                (**else_branch).clone()
+                else_branch.clone()
             };
             let reversed =
                 if terms_alpha_eq(eq_lhs, &y_term) && terms_alpha_eq(eq_rhs, &expected_val) {
@@ -2758,8 +2784,8 @@ impl<'a, 'env> ReconstructCtx<'a, 'env> {
             let prem_eq_prop = VclProp::Eq(pl, pr);
             (
                 ite_t.clone(),
-                (**then_branch).clone(),
-                (**else_branch).clone(),
+                then_branch.clone(),
+                else_branch.clone(),
                 Box::new(move |pgen, eq_ite_to_val| {
                     let prem_eq =
                         pgen.extract_unit(ProofStep::Assume(prem_hyp.clone()), &prem_eq_prop);
@@ -2791,18 +2817,23 @@ impl<'a, 'env> ReconstructCtx<'a, 'env> {
                     "term `ite` clause equality does not contain `(ite c a b)` matching condition",
                 ));
             };
-            let VclTerm::If {
-                then_branch,
-                else_branch,
-                ..
-            } = &ite_t
-            else {
-                unreachable!()
+            let (then_branch, else_branch) = match &ite_t {
+                VclTerm::If {
+                    then_branch,
+                    else_branch,
+                    ..
+                } => ((**then_branch).clone(), (**else_branch).clone()),
+                _ => {
+                    return Err(invalid_step(
+                        step_id,
+                        "matched `ite` term is not an `If` value",
+                    ));
+                }
             };
             let expected_val = if is_then_branch {
-                (**then_branch).clone()
+                then_branch.clone()
             } else {
-                (**else_branch).clone()
+                else_branch.clone()
             };
             if !terms_alpha_eq(&target_val, &expected_val) {
                 return Err(invalid_step(
@@ -2812,8 +2843,8 @@ impl<'a, 'env> ReconstructCtx<'a, 'env> {
             }
             (
                 ite_t.clone(),
-                (**then_branch).clone(),
-                (**else_branch).clone(),
+                then_branch.clone(),
+                else_branch.clone(),
                 Box::new(move |_, eq_ite_to_val| {
                     if reversed {
                         ProofStep::Sym(Box::new(eq_ite_to_val))
@@ -3072,14 +3103,8 @@ impl<'a, 'env> ReconstructCtx<'a, 'env> {
             let dedup_step = self.pgen.wrap_clause_intros(dedup_lits, |_, hyps| {
                 let args = orig_lits
                     .iter()
-                    .map(|l| {
-                        let pos = dedup_lits
-                            .iter()
-                            .position(|d| props_alpha_eq(d, l))
-                            .unwrap();
-                        ProofStep::Assume(hyps[pos].clone())
-                    })
-                    .collect();
+                    .map(|l| assume_clause_lit(hyps, dedup_lits, l))
+                    .collect::<Result<Vec<_>, _>>()?;
                 Ok(apply_clause(ProofStep::Assume(orig_hyp.clone()), args))
             })?;
             let h = self.pgen.fresh_hyp("res_init");
@@ -3107,11 +3132,8 @@ impl<'a, 'env> ReconstructCtx<'a, 'env> {
         let final_proof = self.pgen.wrap_clause_intros(clause, |_, hyps| {
             let args = acc_lits
                 .iter()
-                .map(|l| {
-                    let pos = clause.iter().position(|c| props_alpha_eq(c, l)).unwrap();
-                    ProofStep::Assume(hyps[pos].clone())
-                })
-                .collect();
+                .map(|l| assume_clause_lit(hyps, clause, l))
+                .collect::<Result<Vec<_>, _>>()?;
             Ok(apply_clause(ProofStep::Assume(cur_hyp.clone()), args))
         })?;
 
@@ -3320,7 +3342,13 @@ impl<'a, 'env> ReconstructCtx<'a, 'env> {
                 "`eq_transitive` requires at least 2 negated equalities and 1 positive equality",
             ));
         }
-        let VclProp::Eq(goal_l, goal_r) = clause.last().unwrap() else {
+        let Some(last_lit) = clause.last() else {
+            return Err(invalid_step(
+                step_id,
+                "`eq_transitive` requires at least 2 negated equalities and 1 positive equality",
+            ));
+        };
+        let VclProp::Eq(goal_l, goal_r) = last_lit else {
             return Err(invalid_step(
                 step_id,
                 "`eq_transitive` final literal must be a positive equality",
@@ -3412,7 +3440,13 @@ impl<'a, 'env> ReconstructCtx<'a, 'env> {
                 "`eq_congruent` expects at least 1 negated equality and 1 positive equality",
             ));
         }
-        let VclProp::Eq(lhs, rhs) = clause.last().unwrap() else {
+        let Some(last_lit) = clause.last() else {
+            return Err(invalid_step(
+                step_id,
+                "`eq_congruent` expects at least 1 negated equality and 1 positive equality",
+            ));
+        };
+        let VclProp::Eq(lhs, rhs) = last_lit else {
             return Err(invalid_step(
                 step_id,
                 "`eq_congruent` final literal must be a positive equality",
@@ -4188,7 +4222,10 @@ impl<'a, 'env> ReconstructCtx<'a, 'env> {
                 )
             })?;
         let VclProp::Eq(a, b) = &clause[eq_idx] else {
-            unreachable!()
+            return Err(invalid_step(
+                step_id,
+                "`la_disequality` equality index did not point to `(= a b)`",
+            ));
         };
         let other_indices: Vec<usize> = (0..3).filter(|&i| i != eq_idx).collect();
         let i1 = other_indices[0];
@@ -5601,6 +5638,29 @@ fn invalid_step(step_id: &str, msg: impl Into<String>) -> AletheError {
     }
 }
 
+fn assume_clause_lit(
+    hyps: &[String],
+    lits: &[VclProp],
+    lit: &VclProp,
+) -> Result<ProofStep, AletheError> {
+    let pos = lits
+        .iter()
+        .position(|candidate| props_alpha_eq(candidate, lit))
+        .ok_or_else(|| {
+            invalid_step(
+                "<clause-encoding>",
+                "reconstructed clause literal is missing from the encoded hypothesis list",
+            )
+        })?;
+    let hyp = hyps.get(pos).ok_or_else(|| {
+        invalid_step(
+            "<clause-encoding>",
+            "clause hypothesis index is out of range",
+        )
+    })?;
+    Ok(ProofStep::Assume(hyp.clone()))
+}
+
 fn expect_no_premises(
     step_id: &str,
     rule: &str,
@@ -5856,13 +5916,12 @@ fn build_binary_resolution_step(
             .iter()
             .map(|l| {
                 if props_alpha_eq(l, pivot) {
-                    ProofStep::Assume(h_np.clone())
+                    Ok(ProofStep::Assume(h_np.clone()))
                 } else {
-                    let idx = out_lits.iter().position(|o| props_alpha_eq(o, l)).unwrap();
-                    ProofStep::Assume(hyps[idx].clone())
+                    assume_clause_lit(hyps, out_lits, l)
                 }
             })
-            .collect();
+            .collect::<Result<Vec<_>, _>>()?;
         let nnp_proof = ProofStep::NotIntro {
             hyp_name: h_np,
             prop: Box::new(not_pivot.clone()),
@@ -5879,13 +5938,12 @@ fn build_binary_resolution_step(
             .iter()
             .map(|l| {
                 if props_alpha_eq(l, &not_pivot) {
-                    ProofStep::Assume(h_nnp.clone())
+                    Ok(ProofStep::Assume(h_nnp.clone()))
                 } else {
-                    let idx = out_lits.iter().position(|o| props_alpha_eq(o, l)).unwrap();
-                    ProofStep::Assume(hyps[idx].clone())
+                    assume_clause_lit(hyps, out_lits, l)
                 }
             })
-            .collect();
+            .collect::<Result<Vec<_>, _>>()?;
 
         Ok(ProofStep::Cut {
             name: h_nnp,

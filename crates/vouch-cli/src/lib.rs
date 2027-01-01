@@ -57,7 +57,7 @@ pub enum ProveSolverChoice {
 #[command(
     name = "vouch",
     version,
-    about = "Vouch S0/K0 Contract-first prototype verifier"
+    about = "Vouch Contract-first verifier (S2.2/K2.1, vcl-k2-v1)"
 )]
 pub struct Cli {
     #[arg(long, value_enum, default_value_t = OutputFormat::Text, global = true)]

@@ -1276,6 +1276,38 @@ fn smt2_export_rejects_unsupported_non_qf_goal_matrix() {
     assert!(err.is_unknown());
 }
 
+#[test]
+fn parse_cvc5_wrapped_and_duplicate_dump_proofs() {
+    let wrapped = r#"
+unsat
+(
+(assume a0 (not (>= (abs_ok x) 0)))
+(step t1 (cl (>= (abs_ok x) 0)) :rule hole)
+)
+"#;
+    let parsed = parse_alethe(wrapped).expect("single wrapped cvc5 proof must parse");
+    assert_eq!(parsed.commands.len(), 2);
+
+    let duplicated = format!(
+        "{wrapped}\n(\n(assume a0 (not (>= (abs_ok x) 0)))\n(step t1 (cl (>= (abs_ok x) 0)) :rule hole)\n)\n"
+    );
+    let parsed_dup =
+        parse_alethe(&duplicated).expect("duplicate --dump-proofs wrappers must parse");
+    assert_eq!(parsed_dup.commands.len(), 2);
+
+    let typed_assign = r#"
+unsat
+(
+(anchor :step t1 :args ((x Int) (:= (x Int) x)))
+(assume t1.a0 (>= x 0))
+(step t1.t0 (cl (= x x)) :rule refl)
+(step t1 (cl (= x x)) :rule subproof :discharge (t1.a0))
+)
+"#;
+    let parsed_typed = parse_alethe(typed_assign).expect("cvc5 typed anchor assign must parse");
+    assert_eq!(parsed_typed.commands.len(), 4);
+}
+
 fn assert_balanced_parens(src: &str) {
     let mut depth = 0i64;
     for ch in src.chars() {

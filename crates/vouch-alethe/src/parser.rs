@@ -63,7 +63,12 @@ fn tokenize(src: &str) -> Result<Vec<Token>, AletheError> {
     };
 
     while i < len {
-        let ch = src[i..].chars().next().unwrap();
+        let Some(ch) = src[i..].chars().next() else {
+            return Err(parse_err(
+                Span { line, col },
+                "invalid UTF-8 boundary in Alethe input",
+            ));
+        };
         if ch.is_whitespace() {
             advance_char(&mut i, &mut line, &mut col);
             continue;
@@ -146,7 +151,12 @@ fn tokenize(src: &str) -> Result<Vec<Token>, AletheError> {
             _ => {
                 let mut raw = String::new();
                 while i < len {
-                    let c = src[i..].chars().next().unwrap();
+                    let Some(c) = src[i..].chars().next() else {
+                        return Err(parse_err(
+                            Span { line, col },
+                            "invalid UTF-8 boundary in Alethe input",
+                        ));
+                    };
                     if c.is_whitespace() || matches!(c, '(' | ')' | ';' | '"' | '|') {
                         break;
                     }
@@ -328,6 +338,32 @@ fn is_unsat_header(item: &SpannedSExpr) -> bool {
     }
 }
 
+fn is_wrapped_proof_list(item: &SpannedSExpr) -> bool {
+    match &item.expr {
+        SExpr::List(inner) => inner
+            .first()
+            .is_some_and(|first| matches!(first, SExpr::List(_))),
+        _ => false,
+    }
+}
+
+fn unwrap_wrapped_proof(form: SpannedSExpr) -> Result<Vec<SpannedSExpr>, AletheError> {
+    let outer_span = form.span;
+    let SExpr::List(inner_items) = form.expr else {
+        return Err(parse_err(
+            outer_span,
+            "expected wrapped Alethe proof list `(...)`",
+        ));
+    };
+    Ok(inner_items
+        .into_iter()
+        .map(|expr| SpannedSExpr {
+            expr,
+            span: outer_span,
+        })
+        .collect())
+}
+
 /// Parse an Alethe 2.0 proof stream and strictly validate command syntax, step ID
 /// uniqueness, premise visibility (forbidding forward/cyclic references), and
 /// `anchor` open/close scoping.
@@ -342,24 +378,12 @@ pub fn parse_alethe(src: &str) -> Result<AletheProof, AletheError> {
         forms.remove(0);
     }
 
-    // Unwrap optional outer `((assume ...) (step ...))` list emitted by `cvc5`'s `(get-proof)`.
-    if forms.len() == 1
-        && let SExpr::List(inner) = &forms[0].expr
-        && inner
-            .first()
-            .is_some_and(|first| matches!(first, SExpr::List(_)))
-    {
-        let outer_span = forms[0].span;
-        let SExpr::List(inner_items) = forms.pop().unwrap().expr else {
-            unreachable!()
-        };
-        forms = inner_items
-            .into_iter()
-            .map(|expr| SpannedSExpr {
-                expr,
-                span: outer_span,
-            })
-            .collect();
+    // Unwrap optional outer `((assume ...) (step ...))` list emitted by `cvc5`.
+    // `(get-proof)` yields one wrapped proof; `--dump-proofs` plus an SMT `(get-proof)`
+    // command can emit the same wrapped proof twice. Keep the first complete proof.
+    if !forms.is_empty() && forms.iter().all(is_wrapped_proof_list) {
+        let first = forms.remove(0);
+        forms = unwrap_wrapped_proof(first)?;
     }
 
     if forms.is_empty() {
@@ -408,7 +432,7 @@ pub fn parse_alethe(src: &str) -> Result<AletheProof, AletheError> {
                 all_step_ids.insert(id.clone());
                 visible_scopes
                     .last_mut()
-                    .expect("root scope exists")
+                    .ok_or_else(|| parse_err(span, "parser scope stack is empty"))?
                     .insert(id.clone());
                 commands.push(AletheCommand::Assume { id, term });
             }
@@ -432,11 +456,14 @@ pub fn parse_alethe(src: &str) -> Result<AletheProof, AletheError> {
 
                 if !closes_innermost_anchor {
                     if open_anchors.iter().any(|(a, _)| a == &id) {
+                        let innermost = open_anchors
+                            .last()
+                            .map(|(anchor_id, _)| anchor_id.as_str())
+                            .unwrap_or("<none>");
                         return Err(parse_err(
                             span,
                             format!(
-                                "step '{id}' attempts to close an outer anchor before closing innermost anchor '{}'",
-                                open_anchors.last().unwrap().0
+                                "step '{id}' attempts to close an outer anchor before closing innermost anchor '{innermost}'"
                             ),
                         ));
                     }
@@ -475,7 +502,7 @@ pub fn parse_alethe(src: &str) -> Result<AletheProof, AletheError> {
                 }
                 visible_scopes
                     .last_mut()
-                    .expect("root scope exists")
+                    .ok_or_else(|| parse_err(span, "parser scope stack is empty"))?
                     .insert(id.clone());
 
                 commands.push(AletheCommand::Step {
@@ -612,12 +639,20 @@ fn parse_anchor(items: &[SExpr], span: Span) -> Result<(String, Vec<AnchorArg>),
                         )
                     })?;
                     if list.len() == 3 && list[0].as_symbol() == Some(":=") {
-                        let var = list[1]
-                            .as_symbol()
-                            .ok_or_else(|| {
-                                parse_err(span, "anchor `(:= var term)` variable must be a symbol")
-                            })?
-                            .to_string();
+                        // Alethe `(:= var term)` and cvc5's typed `(:= (var Sort) term)`.
+                        let var = if let Some(sym) = list[1].as_symbol() {
+                            sym.to_string()
+                        } else if let Some(typed) = list[1].as_list()
+                            && typed.len() == 2
+                            && let Some(sym) = typed[0].as_symbol()
+                        {
+                            sym.to_string()
+                        } else {
+                            return Err(parse_err(
+                                span,
+                                "anchor `(:= var term)` variable must be a symbol or `(var Sort)`",
+                            ));
+                        };
                         parsed.push(AnchorArg::Assign {
                             var,
                             term: list[2].clone(),
@@ -680,13 +715,17 @@ fn parse_step(
 
     let mut rule: Option<String> = None;
     let mut premises: Option<Vec<String>> = None;
+    let mut discharge: Option<Vec<String>> = None;
     let mut args: Option<Vec<SExpr>> = None;
 
     let mut idx = 3usize;
     while idx < items.len() {
-        let kw = items[idx]
-            .as_symbol()
-            .ok_or_else(|| parse_err(span, "expected keyword (:rule, :premises, :args) in step"))?;
+        let kw = items[idx].as_symbol().ok_or_else(|| {
+            parse_err(
+                span,
+                "expected keyword (:rule, :premises, :discharge, :args) in step",
+            )
+        })?;
         if idx + 1 >= items.len() {
             return Err(parse_err(
                 span,
@@ -719,6 +758,22 @@ fn parse_step(
                 }
                 premises = Some(ids);
             }
+            ":discharge" => {
+                if discharge.is_some() {
+                    return Err(parse_err(span, "duplicate `:discharge` in step"));
+                }
+                let dlist = items[idx + 1]
+                    .as_list()
+                    .ok_or_else(|| parse_err(span, "step `:discharge` value must be a list"))?;
+                let mut ids = Vec::with_capacity(dlist.len());
+                for p in dlist {
+                    let pid = p
+                        .as_symbol()
+                        .ok_or_else(|| parse_err(span, "step `:discharge` id must be a symbol"))?;
+                    ids.push(pid.to_string());
+                }
+                discharge = Some(ids);
+            }
             ":args" => {
                 if args.is_some() {
                     return Err(parse_err(span, "duplicate `:args` in step"));
@@ -736,11 +791,13 @@ fn parse_step(
     }
 
     let rule = rule.ok_or_else(|| parse_err(span, "step is missing required `:rule <name>`"))?;
-    Ok((
-        id,
-        clause,
-        rule,
-        premises.unwrap_or_default(),
-        args.unwrap_or_default(),
-    ))
+    let mut premises = premises.unwrap_or_default();
+    if let Some(discharged) = discharge {
+        for id in discharged {
+            if !premises.iter().any(|prem| prem == &id) {
+                premises.push(id);
+            }
+        }
+    }
+    Ok((id, clause, rule, premises, args.unwrap_or_default()))
 }

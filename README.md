@@ -68,6 +68,7 @@ spec sum(xs: List<Int>) -> Int {
 ## 文档
 
 - [S2.2/K2.1 实施计划 · Alethe 2.0 外部证明重建与防伪验收](docs/s2-k2-part2-implementation-plan.md) — 不受信 `vouch-alethe`（Core + QF_UF + QF_LIA）、`vouch-kernel` 独立复核、`--alethe`/`--solver cvc5` 与 [T74–T83 防伪回归矩阵](crates/vouch-cli/tests/s2_k2_part2_alethe_matrix.rs)
+- [S2.2/K2.1 落地评审](docs/s2-2-k2-1-review.md) — Stage 2 对照计划、信任边界、实时 `cvc5` 路径与后续修复记录
 - [S2.1/K2.0 代码评审](docs/s2-k2-part1-review.md) — 包装卫生性、策略依赖、回退一致与 [T63–T73 回归测试](crates/vouch-cli/tests/s2_k2_part1_review.rs)
 - [S2.1/K2.0 实施计划 · 增量隔离、Witness 包装壳、多解 `plan` 与 K2 义务扩展](docs/s2-k2-part1-implementation-plan.md) — `DeltaMap`/`CowStage`、`@verify` 包装壳与回退、`expect_where`、`CheckerSoundness`/`AdapterOk`/跨输入义务、L1 路径值级 Witness 与 [T51–T62 回归矩阵](crates/vouch-cli/tests/s2_k2_part1_matrix.rs)
 - [K1.2.2 修复复审](docs/k1.2.2-followup-review.md) — T40–T44 验收、闭合 DEC 证据与长列表准入
