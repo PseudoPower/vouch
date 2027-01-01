@@ -1,0 +1,11 @@
+; Alethe 2.0 proof of `checker_soundness:plan@v1/ensures_0@plan_buggy_overdraft`
+; Reconstructed by untrusted `vouch-alethe` into VCL ProofSteps and independently checked by `vouch-kernel`.
+unsat
+(
+  (assume a_req0 (and (nonnegative before) (nonnegative target)))
+  (assume a0 (plan_witness before target steps))
+  (assume a1 (not (executes_to before steps target)))
+  (step t1 (cl (= (plan_witness before target steps) (executes_to before steps target))) :rule def_unfold)
+  (step t2 (cl (not (= (plan_witness before target steps) (executes_to before steps target))) (not (plan_witness before target steps)) (executes_to before steps target)) :rule equiv_pos2)
+  (step t3 (cl) :rule resolution :premises (t2 t1 a0 a1))
+)

@@ -329,6 +329,27 @@ pub fn verify_universal_cert_binding(
     expected_target_def: DefId,
     expected_proof_digest: Option<&str>,
 ) -> Result<(), String> {
+    verify_universal_cert_binding_with_source(
+        cert,
+        admitted,
+        obligations,
+        expected_target_def,
+        expected_proof_digest,
+        None,
+    )
+}
+
+/// Like [`verify_universal_cert_binding`], also enforcing `expected_proof_source`
+/// (e.g. `"vpf"` or `"alethe-reconstructed"`) when provided so `.vpf` and `.alethe`
+/// certificates cannot be cross-replayed.
+pub fn verify_universal_cert_binding_with_source(
+    cert: &UniversalCertificate,
+    admitted: &AdmittedEnv,
+    obligations: &[ProofObligation],
+    expected_target_def: DefId,
+    expected_proof_digest: Option<&str>,
+    expected_proof_source: Option<&str>,
+) -> Result<(), String> {
     if cert.vcl_version != VCL_VERSION {
         return Err(format!(
             "certificate VCL version mismatch: cert has '{}', expected '{VCL_VERSION}'; re-run `vouch prove` to issue a '{VCL_VERSION}' certificate",
@@ -448,6 +469,14 @@ pub fn verify_universal_cert_binding(
             "certificate proof_digest mismatch: cert has '{}', freshly compiled has '{expected_pd}'",
             cert.proof_digest
         ));
+    }
+    if let Some(expected_src) = expected_proof_source {
+        let actual_src = cert.proof_source.as_deref().unwrap_or("vpf");
+        if actual_src != expected_src {
+            return Err(format!(
+                "certificate proof_source mismatch: cert has '{actual_src}', replay expects '{expected_src}'"
+            ));
+        }
     }
     Ok(())
 }

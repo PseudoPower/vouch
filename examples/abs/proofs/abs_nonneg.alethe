@@ -1,0 +1,18 @@
+; Alethe 2.0 proof of `ensures:abs/ensures_0@abs_ok`: forall x: Int. abs_ok(x) >= 0
+; Reconstructed by untrusted `vouch-alethe` into VCL ProofSteps and independently checked by `vouch-kernel`.
+unsat
+(
+  (assume a0 (not (>= (abs_ok x) 0)))
+  (step t1 (cl (= (abs_ok x) (ite (< x 0) (- x) x))) :rule def_unfold)
+  (step t2 (cl (not (< x 0)) (= (ite (< x 0) (- x) x) (- x))) :rule ite1)
+  (step t3 (cl (< x 0) (= (ite (< x 0) (- x) x) x)) :rule ite2)
+  (step t4 (cl (not (= (abs_ok x) (ite (< x 0) (- x) x))) (not (= (ite (< x 0) (- x) x) (- x))) (= (abs_ok x) (- x))) :rule eq_transitive)
+  (step t5 (cl (not (= (abs_ok x) (ite (< x 0) (- x) x))) (not (= (ite (< x 0) (- x) x) x)) (= (abs_ok x) x)) :rule eq_transitive)
+  (step t6 (cl (not (= (abs_ok x) (- x))) (not (< x 0)) (>= (abs_ok x) 0)) :rule la_generic :args (1 1 1))
+  (step t7 (cl (not (= (abs_ok x) x)) (< x 0) (>= (abs_ok x) 0)) :rule la_generic :args (1 1 1))
+  (step t8 (cl (not (< x 0)) (= (abs_ok x) (- x))) :rule resolution :premises (t4 t1 t2) :args ((= (abs_ok x) (ite (< x 0) (- x) x)) false (= (ite (< x 0) (- x) x) (- x)) false))
+  (step t9 (cl (< x 0) (= (abs_ok x) x)) :rule resolution :premises (t5 t1 t3))
+  (step t10 (cl (not (< x 0))) :rule resolution :premises (t6 t8 a0))
+  (step t11 (cl (< x 0)) :rule resolution :premises (t7 t9 a0))
+  (step t12 (cl) :rule resolution :premises (t10 t11))
+)

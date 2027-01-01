@@ -8,6 +8,7 @@ members = [
     "crates/vouch-smt",
     "crates/vouch-explore",
     "crates/vouch-proof",
+    "crates/vouch-alethe",
     "crates/vouch-rt",
     "crates/vouch-vir",
     "crates/vouch-codegen-rust",
@@ -38,6 +39,7 @@ vouch-lower = { path = "crates/vouch-lower" }
 vouch-smt = { path = "crates/vouch-smt" }
 vouch-explore = { path = "crates/vouch-explore" }
 vouch-proof = { path = "crates/vouch-proof" }
+vouch-alethe = { path = "crates/vouch-alethe" }
 vouch-rt = { path = "crates/vouch-rt" }
 vouch-vir = { path = "crates/vouch-vir" }
 vouch-codegen-rust = { path = "crates/vouch-codegen-rust" }

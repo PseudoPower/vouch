@@ -48,6 +48,11 @@ pub enum SolverChoice {
     Smtlib,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ProveSolverChoice {
+    Cvc5,
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "vouch",
@@ -229,7 +234,7 @@ pub enum Command {
         fuel: u64,
     },
 
-    /// Inspect or re-audit VCL kernel terms, closed DEC goals, and universal `.vpf` / `.vcert` proofs.
+    /// Inspect or re-audit VCL kernel terms, closed DEC goals, and universal `.vpf` / `.alethe` / `.vcert` proofs.
     Audit {
         #[arg(long)]
         show: Option<String>,
@@ -240,6 +245,14 @@ pub enum Command {
         /// Re-check a `.vpf` proof script from source through `vouch-kernel`.
         #[arg(long)]
         proof: Option<PathBuf>,
+
+        /// Reconstruct and re-check an external Alethe 2.0 proof file through `vouch-kernel`.
+        #[arg(long)]
+        alethe: Option<PathBuf>,
+
+        /// Select a specific source obligation (display ID, theorem key, or unique suffix) for `--alethe`.
+        #[arg(long)]
+        obligation: Option<String>,
 
         /// Verify an existing `.vcert` certificate file against freshly re-verified kernel digests.
         #[arg(long)]
@@ -255,13 +268,45 @@ pub enum Command {
         files: Vec<PathBuf>,
     },
 
-    /// Check a `.vpf` proof script in `vouch-kernel` (`vcl-k2-v1`) and optionally emit a `.vcert` certificate.
+    /// Check a `.vpf` or Alethe 2.0 proof in `vouch-kernel` (`vcl-k2-v1`) and optionally emit a `.vcert` certificate.
     Prove {
         #[arg(required = true)]
         files: Vec<PathBuf>,
 
         #[arg(long)]
-        proof: PathBuf,
+        proof: Option<PathBuf>,
+
+        /// External Alethe 2.0 proof file to reconstruct via untrusted `vouch-alethe` and verify in `vouch-kernel`.
+        #[arg(long)]
+        alethe: Option<PathBuf>,
+
+        /// Target function or `spec` name (required with `--alethe`, `--solver`, or `--emit-smt2`).
+        #[arg(long)]
+        target: Option<String>,
+
+        /// Source obligation selector (display ID, theorem key, or unique suffix) for `--alethe` / `--solver`.
+        #[arg(long)]
+        obligation: Option<String>,
+
+        /// Optional external SMT solver producing Alethe 2.0 proofs (e.g. `cvc5`).
+        #[arg(long, value_enum)]
+        solver: Option<ProveSolverChoice>,
+
+        /// Explicit command path for `--solver cvc5` (default: `cvc5`).
+        #[arg(long)]
+        solver_cmd: Option<String>,
+
+        /// External solver timeout in milliseconds.
+        #[arg(long, default_value_t = 10_000)]
+        solver_timeout_ms: u64,
+
+        /// Write the exported SMT-LIB2 obligation query to a file.
+        #[arg(long)]
+        emit_smt2: Option<PathBuf>,
+
+        /// Write the solver-produced Alethe proof text to a file.
+        #[arg(long)]
+        emit_alethe: Option<PathBuf>,
 
         #[arg(long)]
         cert_out: Option<PathBuf>,
@@ -494,6 +539,8 @@ fn execute_cli(cli: Cli) -> CliOutcome {
             show,
             decisions,
             proof,
+            alethe,
+            obligation,
             cert,
             fuel,
             no_cache,
@@ -504,6 +551,8 @@ fn execute_cli(cli: Cli) -> CliOutcome {
             decisions.as_deref(),
             show.as_deref(),
             proof.as_deref(),
+            alethe.as_deref(),
+            obligation.as_deref(),
             cert.as_deref(),
             no_cache,
             fuel,
@@ -511,9 +560,31 @@ fn execute_cli(cli: Cli) -> CliOutcome {
         Command::Prove {
             files,
             proof,
+            alethe,
+            target,
+            obligation,
+            solver,
+            solver_cmd,
+            solver_timeout_ms,
+            emit_smt2,
+            emit_alethe,
             cert_out,
             fuel,
-        } => exec_prove(format, &files, &proof, cert_out.as_deref(), fuel),
+        } => exec_prove(
+            format,
+            &files,
+            proof.as_deref(),
+            alethe.as_deref(),
+            target.as_deref(),
+            obligation.as_deref(),
+            solver,
+            solver_cmd.as_deref(),
+            solver_timeout_ms,
+            emit_smt2.as_deref(),
+            emit_alethe.as_deref(),
+            cert_out.as_deref(),
+            fuel,
+        ),
         Command::Codegen {
             files,
             target,
@@ -2519,6 +2590,32 @@ fn render_divergence(format: OutputFormat, reason: &str) -> CliOutcome {
     }
 }
 
+fn render_unknown(format: OutputFormat, command: &str, target: &str, reason: &str) -> CliOutcome {
+    match format {
+        OutputFormat::Text => CliOutcome {
+            exit_code: 3,
+            stdout: format!("{command} {target} => Unknown: {reason}\n"),
+            stderr: String::new(),
+        },
+        OutputFormat::Json => {
+            let payload = serde_json::json!({
+                "command": command,
+                "target": target,
+                "status": "Unknown",
+                "finding": "Unknown",
+                "reason": reason,
+                "certificates": [],
+                "exit_code": 3,
+            });
+            CliOutcome {
+                exit_code: 3,
+                stdout: serde_json::to_string_pretty(&payload).unwrap() + "\n",
+                stderr: String::new(),
+            }
+        }
+    }
+}
+
 fn render_check_output(
     format: OutputFormat,
     sm: &SourceMap,
@@ -2952,21 +3049,31 @@ fn exec_audit(
     decisions_path: Option<&Path>,
     show_target: Option<&str>,
     proof_path: Option<&Path>,
+    alethe_path: Option<&Path>,
+    obligation_selector: Option<&str>,
     cert_path: Option<&Path>,
     no_cache: bool,
     fuel: u64,
 ) -> CliOutcome {
-    // Validate the file even in show-only mode. A valid certificate still
-    // needs its proof script for independent replay.
+    if proof_path.is_some() && alethe_path.is_some() {
+        let d = Diagnostic::new(
+            DiagCode::E0001IoOrCli,
+            "`audit` accepts at most one of `--proof <file.vpf>` or `--alethe <file.alethe>`",
+            None,
+        );
+        return render_diagnostics(format, None, &[d]);
+    }
+    // Validate the certificate file even in show-only mode (T68). A valid certificate still
+    // needs its proof script (`.vpf` or `.alethe`) for independent no-cache replay.
     let loaded_certs_opt = if let Some(cp) = cert_path {
         let certs = match vouch_proof::read_universal_certs(cp) {
             Ok(certs) => certs,
             Err(e) => return render_divergence(format, &e),
         };
-        if proof_path.is_none() {
+        if proof_path.is_none() && alethe_path.is_none() {
             let d = Diagnostic::new(
                 DiagCode::E0001IoOrCli,
-                "`audit --cert` requires `--proof <file.vpf>` to replay the certificate",
+                "`audit --cert` requires `--proof <file.vpf>` or `--alethe <file.alethe>` to replay the certificate",
                 None,
             );
             return render_diagnostics(format, None, &[d]);
@@ -2978,7 +3085,7 @@ fn exec_audit(
     if show_target.is_none() && proof_path.is_none() {
         let d = Diagnostic::new(
             DiagCode::E0001IoOrCli,
-            "`audit` requires `--show <target>` and/or `--proof <file.vpf>`",
+            "`audit` requires `--show <target>` and/or `--proof <file.vpf>` (use `--show <target>` with `--alethe`)",
             None,
         );
         return render_diagnostics(format, None, &[d]);
@@ -3061,16 +3168,17 @@ fn exec_audit(
             }
         };
 
-        // Pre-validate `--cert` against `vcl-k2-v1` and freshly generated source obligations
-        // BEFORE re-verifying the proof, so stale/legacy certificates immediately exit 4.
+        // Pre-validate `--cert` against `vcl-k2-v1`, `proof_source == "vpf"`, and freshly generated
+        // source obligations BEFORE re-verifying the proof, so stale/legacy/cross-source certs exit 4.
         if let Some((_, loaded_certs)) = &loaded_certs_opt {
             for loaded_c in loaded_certs {
-                if let Err(bind_err) = vouch_proof::verify_universal_cert_binding(
+                if let Err(bind_err) = vouch_proof::verify_universal_cert_binding_with_source(
                     loaded_c,
                     &admitted_p,
                     &lowered_with_ob.obligations,
                     lowered_with_ob.lowered.target_def,
                     None,
+                    Some("vpf"),
                 ) {
                     return render_divergence(format, &bind_err);
                 }
@@ -3188,12 +3296,13 @@ fn exec_audit(
                         ),
                     );
                 }
-                if let Err(bind_err) = vouch_proof::verify_universal_cert_binding(
+                if let Err(bind_err) = vouch_proof::verify_universal_cert_binding_with_source(
                     loaded_c,
                     &admitted_p,
                     &lowered_with_ob.obligations,
                     lowered_with_ob.lowered.target_def,
                     Some(&fresh_c.proof_digest),
+                    Some("vpf"),
                 ) {
                     return render_divergence(format, &bind_err);
                 }
@@ -3202,6 +3311,145 @@ fn exec_audit(
         }
 
         proof_target_name = Some(compiled.target_name.clone());
+        proof_lowered_cache = Some((p_target_fn_id, lowered_with_ob, admitted_p));
+        universal_certs = fresh_certs;
+    } else if let Some(ap) = alethe_path {
+        let target_name = show_target.expect("validated above: --alethe requires --show <target>");
+        let Some(p_target_fn_id) = vouch_proof::resolve_target_fn(&module, target_name) else {
+            let d = Diagnostic::new(
+                DiagCode::E0202UnknownSymbol,
+                format!("unknown function or spec '{target_name}' for `audit --alethe`"),
+                None,
+            );
+            return render_diagnostics(format, Some(&sm), &[d]);
+        };
+        let alethe_src = match fs::read_to_string(ap) {
+            Ok(s) => s,
+            Err(e) => {
+                let d = Diagnostic::new(
+                    DiagCode::E0001IoOrCli,
+                    format!("failed to read Alethe proof file '{}': {e}", ap.display()),
+                    None,
+                );
+                return render_diagnostics(format, Some(&sm), &[d]);
+            }
+        };
+        let lowered_with_ob =
+            match lower_function_env_with_obligations(&module, &sm, p_target_fn_id) {
+                Ok(l) => l,
+                Err(e) => {
+                    let d = Diagnostic::new(
+                        DiagCode::E0301KernelAdmission,
+                        format!("lowering failed: {e}"),
+                        Some(e.span()),
+                    );
+                    return render_diagnostics(format, Some(&sm), &[d]);
+                }
+            };
+        let admitted_p = match admit_env(&lowered_with_ob.lowered.env) {
+            Ok(a) => a,
+            Err(ke) => {
+                let d = Diagnostic::new(
+                    DiagCode::E0301KernelAdmission,
+                    format!("kernel admission failed: {ke}"),
+                    None,
+                );
+                return render_diagnostics(format, Some(&sm), &[d]);
+            }
+        };
+
+        // Pre-validate `--cert` against `vcl-k2-v1`, `proof_source == "alethe-reconstructed"`,
+        // and freshly generated source obligations BEFORE replaying Alethe reconstruction.
+        if let Some((_, loaded_certs)) = &loaded_certs_opt {
+            for loaded_c in loaded_certs {
+                if let Err(bind_err) = vouch_proof::verify_universal_cert_binding_with_source(
+                    loaded_c,
+                    &admitted_p,
+                    &lowered_with_ob.obligations,
+                    lowered_with_ob.lowered.target_def,
+                    None,
+                    Some("alethe-reconstructed"),
+                ) {
+                    return render_divergence(format, &bind_err);
+                }
+            }
+        }
+
+        let ob = match vouch_alethe::resolve_obligation(
+            &lowered_with_ob.obligations,
+            obligation_selector,
+        ) {
+            Ok(ob) => ob,
+            Err(e) => {
+                let d = Diagnostic::new(DiagCode::E0301KernelAdmission, e.to_string(), None);
+                return render_diagnostics(format, Some(&sm), &[d]);
+            }
+        };
+
+        let alethe_out = match vouch_alethe::prove_alethe_obligation(
+            &alethe_src,
+            &module,
+            &lowered_with_ob.lowered,
+            &admitted_p,
+            &lowered_with_ob.obligations,
+            ob,
+            fuel,
+        ) {
+            Ok(out) => out,
+            Err(e) if e.is_unknown() => {
+                return render_unknown(format, "audit", target_name, &e.to_string());
+            }
+            Err(e) if e.is_binding_divergence() => {
+                return render_divergence(format, &e.to_string());
+            }
+            Err(e) => {
+                let d = Diagnostic::new(DiagCode::E0301KernelAdmission, e.to_string(), None);
+                return render_diagnostics(format, Some(&sm), &[d]);
+            }
+        };
+        let fresh_certs = alethe_out.certs;
+        if let Some((cp, loaded_certs)) = loaded_certs_opt {
+            if loaded_certs.len() != fresh_certs.len() {
+                return render_divergence(
+                    format,
+                    &format!(
+                        "certificate count mismatch in '{}': file has {}, fresh Alethe replay produced {}",
+                        cp.display(),
+                        loaded_certs.len(),
+                        fresh_certs.len()
+                    ),
+                );
+            }
+            for (loaded_c, fresh_c) in loaded_certs.iter().zip(&fresh_certs) {
+                if loaded_c.theorem_id != fresh_c.theorem_id
+                    || loaded_c.property_kind != fresh_c.property_kind
+                    || loaded_c.obligation_id != fresh_c.obligation_id
+                    || loaded_c.obligation_digest != fresh_c.obligation_digest
+                    || loaded_c.proved_proposition != fresh_c.proved_proposition
+                {
+                    return render_divergence(
+                        format,
+                        &format!(
+                            "certificate '{}' does not match freshly reconstructed Alethe proof",
+                            loaded_c.theorem_id
+                        ),
+                    );
+                }
+                if let Err(bind_err) = vouch_proof::verify_universal_cert_binding_with_source(
+                    loaded_c,
+                    &admitted_p,
+                    &lowered_with_ob.obligations,
+                    lowered_with_ob.lowered.target_def,
+                    Some(&fresh_c.proof_digest),
+                    Some("alethe-reconstructed"),
+                ) {
+                    return render_divergence(format, &bind_err);
+                }
+            }
+            verified_cert_file = Some(cp.display().to_string());
+        }
+
+        proof_target_name = Some(target_name.to_string());
         proof_lowered_cache = Some((p_target_fn_id, lowered_with_ob, admitted_p));
         universal_certs = fresh_certs;
     }
@@ -3849,13 +4097,15 @@ fn exec_audit(
                     .as_ref()
                     .map(|id| format!(" obligation={}", id.display_id()))
                     .unwrap_or_default();
+                let src_tag = uc.proof_source.as_deref().unwrap_or("vpf");
                 let _ = writeln!(
                     &mut out,
-                    "  universal theorem {} [{}]{}: {} [rules: {}, proof_digest={}]",
+                    "  universal theorem {} [{}]{}: {} [source={}, rules: {}, proof_digest={}]",
                     uc.theorem_id,
                     uc.property_kind,
                     ob_tag,
                     uc.scope,
+                    src_tag,
                     uc.rules_used.join(", "),
                     &uc.proof_digest[..12]
                 );
@@ -3909,13 +4159,42 @@ fn exec_audit(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn exec_prove(
     format: OutputFormat,
     files: &[PathBuf],
-    proof_path: &Path,
+    proof_path: Option<&Path>,
+    alethe_path: Option<&Path>,
+    target: Option<&str>,
+    obligation_selector: Option<&str>,
+    solver: Option<ProveSolverChoice>,
+    solver_cmd: Option<&str>,
+    solver_timeout_ms: u64,
+    emit_smt2: Option<&Path>,
+    emit_alethe: Option<&Path>,
     cert_out: Option<&Path>,
     fuel: u64,
 ) -> CliOutcome {
+    let mode_count = usize::from(proof_path.is_some())
+        + usize::from(alethe_path.is_some())
+        + usize::from(solver.is_some());
+    if mode_count == 0 {
+        let d = Diagnostic::new(
+            DiagCode::E0001IoOrCli,
+            "`prove` requires one of `--proof <file.vpf>`, `--alethe <file.alethe>`, or `--solver cvc5`",
+            None,
+        );
+        return render_diagnostics(format, None, &[d]);
+    }
+    if mode_count > 1 {
+        let d = Diagnostic::new(
+            DiagCode::E0001IoOrCli,
+            "`prove` accepts only one of `--proof`, `--alethe`, or `--solver` at a time",
+            None,
+        );
+        return render_diagnostics(format, None, &[d]);
+    }
+
     let sources = match load_source_files(files) {
         Ok(s) => s,
         Err(d) => return render_diagnostics(format, None, &[d]),
@@ -3926,32 +4205,328 @@ fn exec_prove(
         Err(diags) => return render_diagnostics(format, Some(&sm), &diags),
     };
 
-    let vpf_src = match fs::read_to_string(proof_path) {
-        Ok(s) => s,
+    if let Some(pp) = proof_path {
+        let vpf_src = match fs::read_to_string(pp) {
+            Ok(s) => s,
+            Err(e) => {
+                let d = Diagnostic::new(
+                    DiagCode::E0001IoOrCli,
+                    format!("failed to read proof file '{}': {e}", pp.display()),
+                    None,
+                );
+                return render_diagnostics(format, Some(&sm), &[d]);
+            }
+        };
+
+        let prove_out = match vouch_proof::prove_vpf_with_obligations(&vpf_src, &module, &sm, fuel)
+        {
+            Ok(res) => res,
+            Err(vouch_proof::ProveError::Kernel(KernelError::GoalBindingMismatch { reason })) => {
+                return render_divergence(format, &reason);
+            }
+            Err(vouch_proof::ProveError::Kernel(KernelError::BudgetExhausted { limit })) => {
+                let d = Diagnostic::new(
+                    DiagCode::E0301KernelAdmission,
+                    format!(
+                        "incomplete proof verification: kernel evaluation budget exhausted ({limit} steps)"
+                    ),
+                    None,
+                );
+                return render_diagnostics(format, Some(&sm), &[d]);
+            }
+            Err(e) => {
+                let d = Diagnostic::new(DiagCode::E0301KernelAdmission, e.to_string(), None);
+                return render_diagnostics(format, Some(&sm), &[d]);
+            }
+        };
+
+        if prove_out.certs.is_empty() {
+            let d = Diagnostic::new(
+                DiagCode::E0301KernelAdmission,
+                "proof module produced 0 universal certificates; at least one theorem is required",
+                None,
+            );
+            return render_diagnostics(format, Some(&sm), &[d]);
+        }
+
+        for cert in &prove_out.certs {
+            if let Err(bind_err) = vouch_proof::verify_universal_cert_binding_with_source(
+                cert,
+                &prove_out.admitted,
+                &prove_out.obligations,
+                prove_out.lowered.target_def,
+                None,
+                Some("vpf"),
+            ) {
+                return render_divergence(format, &bind_err);
+            }
+        }
+
+        let mut cert_written: Option<String> = None;
+        if let Some(co) = cert_out {
+            if let Err(e) = vouch_proof::write_universal_certs(co, &prove_out.certs) {
+                let d = Diagnostic::new(DiagCode::E0001IoOrCli, e, None);
+                return render_diagnostics(format, Some(&sm), &[d]);
+            }
+            cert_written = Some(co.display().to_string());
+        }
+
+        let empty_var_names = BTreeMap::new();
+        let source_obligations_json: Vec<serde_json::Value> = prove_out
+            .obligations
+            .iter()
+            .map(|ob| {
+                let ob_digest = compute_obligation_digest(&prove_out.admitted, ob);
+                let covered = prove_out.certs.iter().any(|c| {
+                    c.property_kind != PropertyKind::UserTheorem
+                        && c.obligation_id.as_ref() == Some(&ob.id)
+                        && c.obligation_digest.as_deref() == Some(ob_digest.as_str())
+                });
+                serde_json::json!({
+                    "obligation_id": ob.id.display_id(),
+                    "property": format!("law {}", ob.id.law_name),
+                    "property_kind": ob.id.property_kind,
+                    "obligation_digest": ob_digest,
+                    "goal": format_prop(&ob.goal, &prove_out.lowered.env, &empty_var_names),
+                    "status": if covered { "UniversalProved" } else { "Pending" },
+                })
+            })
+            .collect();
+        let unsupported_obligations_json: Vec<serde_json::Value> = prove_out
+            .unsupported_obligations
+            .iter()
+            .map(|u| {
+                serde_json::json!({
+                    "property": format!("law {}", u.law_name),
+                    "contract": u.contract_name,
+                    "contract_version": u.contract_version,
+                    "reason": u.reason,
+                })
+            })
+            .collect();
+
+        return match format {
+            OutputFormat::Json => {
+                let payload = serde_json::json!({
+                    "command": "prove",
+                    "target": prove_out.compiled.target_name,
+                    "proof_source": "vpf",
+                    "proof_file": pp.display().to_string(),
+                    "vcl_version": vouch_kernel::VCL_VERSION,
+                    "trusted_dependencies": [
+                        format!("vouch-kernel ({})", vouch_kernel::VCL_VERSION),
+                        "vouch-front + vouch-sir (source-to-SIR frontend)",
+                        "vouch-lower (first-order SIR->VCL + source obligation lowering)",
+                    ],
+                    "certificates": prove_out.certs,
+                    "source_obligations": source_obligations_json,
+                    "unsupported_obligations": unsupported_obligations_json,
+                    "cert_out": cert_written,
+                    "exit_code": 0,
+                });
+                CliOutcome {
+                    exit_code: 0,
+                    stdout: serde_json::to_string_pretty(&payload).unwrap() + "\n",
+                    stderr: String::new(),
+                }
+            }
+            OutputFormat::Text => {
+                let mut out = String::new();
+                use std::fmt::Write;
+                let _ = writeln!(
+                    &mut out,
+                    "prove {} [{}] => UniversalProved ({} theorem(s))",
+                    prove_out.compiled.target_name,
+                    vouch_kernel::VCL_VERSION,
+                    prove_out.certs.len()
+                );
+                for cert in &prove_out.certs {
+                    let ob_tag = cert
+                        .obligation_id
+                        .as_ref()
+                        .map(|id| format!(" obligation={}", id.display_id()))
+                        .unwrap_or_default();
+                    let _ = writeln!(
+                        &mut out,
+                        "  theorem {} [{}]{}: {} [target_digest={}, proof_digest={}, rules: {}]",
+                        cert.theorem_id,
+                        cert.property_kind,
+                        ob_tag,
+                        cert.scope,
+                        &cert.target_digest[..12],
+                        &cert.proof_digest[..12],
+                        cert.rules_used.join(", ")
+                    );
+                    let _ = writeln!(&mut out, "    proved: {}", cert.proved_proposition);
+                    let _ = writeln!(&mut out, "    assumptions: {}", cert.assumptions.join("; "));
+                }
+                if let Some(co) = &cert_written {
+                    let _ = writeln!(&mut out, "  certificate written: {co}");
+                }
+                CliOutcome {
+                    exit_code: 0,
+                    stdout: out,
+                    stderr: String::new(),
+                }
+            }
+        };
+    }
+
+    // Alethe 2.0 proof reconstruction path (`--alethe <file.alethe>` or `--solver cvc5`)
+    let Some(target_name) = target else {
+        let d = Diagnostic::new(
+            DiagCode::E0001IoOrCli,
+            "`prove --alethe` and `prove --solver` require `--target <fn>`",
+            None,
+        );
+        return render_diagnostics(format, Some(&sm), &[d]);
+    };
+    let Some(target_fn_id) = vouch_proof::resolve_target_fn(&module, target_name) else {
+        let d = Diagnostic::new(
+            DiagCode::E0202UnknownSymbol,
+            format!("unknown function or spec '{target_name}' for `prove`"),
+            None,
+        );
+        return render_diagnostics(format, Some(&sm), &[d]);
+    };
+    let lowered_with_ob = match lower_function_env_with_obligations(&module, &sm, target_fn_id) {
+        Ok(l) => l,
         Err(e) => {
             let d = Diagnostic::new(
-                DiagCode::E0001IoOrCli,
-                format!("failed to read proof file '{}': {e}", proof_path.display()),
+                DiagCode::E0301KernelAdmission,
+                format!("lowering failed: {e}"),
+                Some(e.span()),
+            );
+            return render_diagnostics(format, Some(&sm), &[d]);
+        }
+    };
+    let admitted = match admit_env(&lowered_with_ob.lowered.env) {
+        Ok(a) => a,
+        Err(ke) => {
+            let d = Diagnostic::new(
+                DiagCode::E0301KernelAdmission,
+                format!("kernel admission failed: {ke}"),
                 None,
             );
             return render_diagnostics(format, Some(&sm), &[d]);
         }
     };
+    let ob =
+        match vouch_alethe::resolve_obligation(&lowered_with_ob.obligations, obligation_selector) {
+            Ok(ob) => ob,
+            Err(e) => {
+                let d = Diagnostic::new(DiagCode::E0301KernelAdmission, e.to_string(), None);
+                return render_diagnostics(format, Some(&sm), &[d]);
+            }
+        };
 
-    let prove_out = match vouch_proof::prove_vpf_with_obligations(&vpf_src, &module, &sm, fuel) {
-        Ok(res) => res,
-        Err(vouch_proof::ProveError::Kernel(KernelError::GoalBindingMismatch { reason })) => {
-            return render_divergence(format, &reason);
+    let mut smt2_written: Option<String> = None;
+    let exported_smt2 = if emit_smt2.is_some() || solver.is_some() {
+        match vouch_alethe::emit_obligation_smt2(&module, &admitted, ob) {
+            Ok(s) => {
+                if let Some(sp) = emit_smt2 {
+                    if let Some(parent) = sp.parent()
+                        && !parent.as_os_str().is_empty()
+                        && let Err(e) = fs::create_dir_all(parent)
+                    {
+                        let d = Diagnostic::new(
+                            DiagCode::E0001IoOrCli,
+                            format!("failed to create directory '{}': {e}", parent.display()),
+                            None,
+                        );
+                        return render_diagnostics(format, None, &[d]);
+                    }
+                    if let Err(e) = fs::write(sp, &s) {
+                        let d = Diagnostic::new(
+                            DiagCode::E0001IoOrCli,
+                            format!("failed to write '{}': {e}", sp.display()),
+                            None,
+                        );
+                        return render_diagnostics(format, None, &[d]);
+                    }
+                    smt2_written = Some(sp.display().to_string());
+                }
+                Some(s)
+            }
+            Err(e) if e.is_unknown() => {
+                return render_unknown(format, "prove", target_name, &e.to_string());
+            }
+            Err(e) => {
+                let d = Diagnostic::new(DiagCode::E0301KernelAdmission, e.to_string(), None);
+                return render_diagnostics(format, Some(&sm), &[d]);
+            }
         }
-        Err(vouch_proof::ProveError::Kernel(KernelError::BudgetExhausted { limit })) => {
-            let d = Diagnostic::new(
-                DiagCode::E0301KernelAdmission,
-                format!(
-                    "incomplete proof verification: kernel evaluation budget exhausted ({limit} steps)"
-                ),
-                None,
-            );
-            return render_diagnostics(format, Some(&sm), &[d]);
+    } else {
+        None
+    };
+
+    let (alethe_src, proof_file_label) = if let Some(ap) = alethe_path {
+        let s = match fs::read_to_string(ap) {
+            Ok(s) => s,
+            Err(e) => {
+                let d = Diagnostic::new(
+                    DiagCode::E0001IoOrCli,
+                    format!("failed to read Alethe proof file '{}': {e}", ap.display()),
+                    None,
+                );
+                return render_diagnostics(format, Some(&sm), &[d]);
+            }
+        };
+        (s, ap.display().to_string())
+    } else {
+        let smt2 = exported_smt2.as_deref().unwrap_or("");
+        let cmd = match solver.expect("validated solver mode") {
+            ProveSolverChoice::Cvc5 => solver_cmd.unwrap_or("cvc5"),
+        };
+        let raw_alethe = match vouch_alethe::run_cvc5_alethe(smt2, cmd, solver_timeout_ms) {
+            Ok(s) => s,
+            Err(e) if e.is_unknown() => {
+                return render_unknown(format, "prove", target_name, &e.to_string());
+            }
+            Err(e) => {
+                let d = Diagnostic::new(DiagCode::E0301KernelAdmission, e.to_string(), None);
+                return render_diagnostics(format, Some(&sm), &[d]);
+            }
+        };
+        if let Some(ep) = emit_alethe {
+            if let Some(parent) = ep.parent()
+                && !parent.as_os_str().is_empty()
+                && let Err(e) = fs::create_dir_all(parent)
+            {
+                let d = Diagnostic::new(
+                    DiagCode::E0001IoOrCli,
+                    format!("failed to create directory '{}': {e}", parent.display()),
+                    None,
+                );
+                return render_diagnostics(format, None, &[d]);
+            }
+            if let Err(e) = fs::write(ep, &raw_alethe) {
+                let d = Diagnostic::new(
+                    DiagCode::E0001IoOrCli,
+                    format!("failed to write '{}': {e}", ep.display()),
+                    None,
+                );
+                return render_diagnostics(format, None, &[d]);
+            }
+        }
+        (raw_alethe, format!("solver:{cmd}"))
+    };
+
+    let alethe_out = match vouch_alethe::prove_alethe_obligation(
+        &alethe_src,
+        &module,
+        &lowered_with_ob.lowered,
+        &admitted,
+        &lowered_with_ob.obligations,
+        ob,
+        fuel,
+    ) {
+        Ok(res) => res,
+        Err(e) if e.is_unknown() => {
+            return render_unknown(format, "prove", target_name, &e.to_string());
+        }
+        Err(e) if e.is_binding_divergence() => {
+            return render_divergence(format, &e.to_string());
         }
         Err(e) => {
             let d = Diagnostic::new(DiagCode::E0301KernelAdmission, e.to_string(), None);
@@ -3959,22 +4534,14 @@ fn exec_prove(
         }
     };
 
-    if prove_out.certs.is_empty() {
-        let d = Diagnostic::new(
-            DiagCode::E0301KernelAdmission,
-            "proof module produced 0 universal certificates; at least one theorem is required",
-            None,
-        );
-        return render_diagnostics(format, Some(&sm), &[d]);
-    }
-
-    for cert in &prove_out.certs {
-        if let Err(bind_err) = vouch_proof::verify_universal_cert_binding(
+    for cert in &alethe_out.certs {
+        if let Err(bind_err) = vouch_proof::verify_universal_cert_binding_with_source(
             cert,
-            &prove_out.admitted,
-            &prove_out.obligations,
-            prove_out.lowered.target_def,
+            &admitted,
+            &lowered_with_ob.obligations,
+            lowered_with_ob.lowered.target_def,
             None,
+            Some("alethe-reconstructed"),
         ) {
             return render_divergence(format, &bind_err);
         }
@@ -3982,7 +4549,7 @@ fn exec_prove(
 
     let mut cert_written: Option<String> = None;
     if let Some(co) = cert_out {
-        if let Err(e) = vouch_proof::write_universal_certs(co, &prove_out.certs) {
+        if let Err(e) = vouch_proof::write_universal_certs(co, &alethe_out.certs) {
             let d = Diagnostic::new(DiagCode::E0001IoOrCli, e, None);
             return render_diagnostics(format, Some(&sm), &[d]);
         }
@@ -3990,35 +4557,23 @@ fn exec_prove(
     }
 
     let empty_var_names = BTreeMap::new();
-    let source_obligations_json: Vec<serde_json::Value> = prove_out
+    let source_obligations_json: Vec<serde_json::Value> = lowered_with_ob
         .obligations
         .iter()
-        .map(|ob| {
-            let ob_digest = compute_obligation_digest(&prove_out.admitted, ob);
-            let covered = prove_out.certs.iter().any(|c| {
-                c.property_kind == PropertyKind::ContractLaw
-                    && c.obligation_id.as_ref() == Some(&ob.id)
+        .map(|o| {
+            let ob_digest = compute_obligation_digest(&admitted, o);
+            let covered = alethe_out.certs.iter().any(|c| {
+                c.property_kind != PropertyKind::UserTheorem
+                    && c.obligation_id.as_ref() == Some(&o.id)
                     && c.obligation_digest.as_deref() == Some(ob_digest.as_str())
             });
             serde_json::json!({
-                "obligation_id": ob.id.display_id(),
-                "property": format!("law {}", ob.id.law_name),
-                "property_kind": ob.id.property_kind,
+                "obligation_id": o.id.display_id(),
+                "property": o.id.display_id(),
+                "property_kind": o.id.property_kind,
                 "obligation_digest": ob_digest,
-                "goal": format_prop(&ob.goal, &prove_out.lowered.env, &empty_var_names),
+                "goal": format_prop(&o.goal, &lowered_with_ob.lowered.env, &empty_var_names),
                 "status": if covered { "UniversalProved" } else { "Pending" },
-            })
-        })
-        .collect();
-    let unsupported_obligations_json: Vec<serde_json::Value> = prove_out
-        .unsupported_obligations
-        .iter()
-        .map(|u| {
-            serde_json::json!({
-                "property": format!("law {}", u.law_name),
-                "contract": u.contract_name,
-                "contract_version": u.contract_version,
-                "reason": u.reason,
             })
         })
         .collect();
@@ -4027,12 +4582,21 @@ fn exec_prove(
         OutputFormat::Json => {
             let payload = serde_json::json!({
                 "command": "prove",
-                "target": prove_out.compiled.target_name,
-                "proof_file": proof_path.display().to_string(),
+                "target": target_name,
+                "proof_source": "alethe-reconstructed",
+                "proof_file": proof_file_label,
+                "obligation_id": ob.id.display_id(),
                 "vcl_version": vouch_kernel::VCL_VERSION,
-                "certificates": prove_out.certs,
+                "trusted_dependencies": [
+                    format!("vouch-kernel ({})", vouch_kernel::VCL_VERSION),
+                    "vouch-front + vouch-sir (source-to-SIR frontend)",
+                    "vouch-lower (first-order SIR->VCL + source obligation lowering)",
+                ],
+                "alethe_steps_reconstructed": alethe_out.reconstructed.steps_reconstructed,
+                "alethe_rules_used": alethe_out.reconstructed.alethe_rules_used,
+                "smt2_out": smt2_written,
+                "certificates": alethe_out.certs,
                 "source_obligations": source_obligations_json,
-                "unsupported_obligations": unsupported_obligations_json,
                 "cert_out": cert_written,
                 "exit_code": 0,
             });
@@ -4047,12 +4611,13 @@ fn exec_prove(
             use std::fmt::Write;
             let _ = writeln!(
                 &mut out,
-                "prove {} [{}] => UniversalProved ({} theorem(s))",
-                prove_out.compiled.target_name,
+                "prove {} [{} / alethe-reconstructed] => UniversalProved ({} theorem(s), {} Alethe steps)",
+                target_name,
                 vouch_kernel::VCL_VERSION,
-                prove_out.certs.len()
+                alethe_out.certs.len(),
+                alethe_out.reconstructed.steps_reconstructed
             );
-            for cert in &prove_out.certs {
+            for cert in &alethe_out.certs {
                 let ob_tag = cert
                     .obligation_id
                     .as_ref()
@@ -4060,7 +4625,7 @@ fn exec_prove(
                     .unwrap_or_default();
                 let _ = writeln!(
                     &mut out,
-                    "  theorem {} [{}]{}: {} [target_digest={}, proof_digest={}, rules: {}]",
+                    "  theorem {} [{}]{}: {} [source=alethe-reconstructed, target_digest={}, proof_digest={}, rules: {}]",
                     cert.theorem_id,
                     cert.property_kind,
                     ob_tag,

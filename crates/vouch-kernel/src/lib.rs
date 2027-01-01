@@ -8668,4 +8668,168 @@ mod tests {
             Err(KernelError::UnresolvedCalleePrecondition { .. })
         ));
     }
+
+    #[test]
+    fn k2_1_classical_nd_and_int_antisym_rules() {
+        let a = VarId(0);
+        let b = VarId(1);
+        let env = admit_env(&VclEnv {
+            defs: vec![VclDef {
+                id: DefId(0),
+                name: "id_int".into(),
+                version: None,
+                origin: None,
+                params: vec![(a, "a".into(), VclType::Int)],
+                ret_ty: VclType::Int,
+                requires: None,
+                body: VclTerm::var(a),
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+
+        let le_ab = VclProp::BoolTrue(bin(VclBinOp::Le, VclTerm::var(a), VclTerm::var(b)));
+        let le_ba = VclProp::BoolTrue(bin(VclBinOp::Le, VclTerm::var(b), VclTerm::var(a)));
+        let eq_ab = VclProp::Eq(VclTerm::var(a), VclTerm::var(b));
+        let absurd = VclProp::BoolTrue(VclTerm::bool_lit(false));
+
+        // 1. Positive: (a <= b) ==> (b <= a) ==> (a == b) via IntAntisym + ByContradiction + NotIntro.
+        let stmt = VclProp::Implies(
+            Box::new(le_ab.clone()),
+            Box::new(VclProp::Implies(
+                Box::new(le_ba.clone()),
+                Box::new(eq_ab.clone()),
+            )),
+        );
+        let proof = ProofStep::ImplIntro {
+            hyp_name: "h1".into(),
+            antecedent: le_ab.clone(),
+            body: Box::new(ProofStep::ImplIntro {
+                hyp_name: "h2".into(),
+                antecedent: le_ba.clone(),
+                body: Box::new(ProofStep::ByContradiction {
+                    hyp_name: "h_ne".into(),
+                    target: Box::new(eq_ab.clone()),
+                    proof_of_false: Box::new(ProofStep::Contradiction {
+                        hyp_a: Box::new(ProofStep::IntAntisym {
+                            le_proof: Box::new(ProofStep::Assume("h1".into())),
+                            ge_proof: Box::new(ProofStep::Assume("h2".into())),
+                        }),
+                        hyp_b: Box::new(ProofStep::Assume("h_ne".into())),
+                        target: absurd.clone(),
+                    }),
+                }),
+            }),
+        };
+
+        // Also test NotIntro: a <= b ==> Not(Not(a <= b))
+        let dne_stmt = VclProp::Implies(
+            Box::new(le_ab.clone()),
+            Box::new(VclProp::Not(Box::new(VclProp::Not(Box::new(
+                le_ab.clone(),
+            ))))),
+        );
+        let dne_proof = ProofStep::ImplIntro {
+            hyp_name: "h".into(),
+            antecedent: le_ab.clone(),
+            body: Box::new(ProofStep::NotIntro {
+                hyp_name: "h_not".into(),
+                prop: Box::new(VclProp::Not(Box::new(le_ab.clone()))),
+                proof_of_false: Box::new(ProofStep::Contradiction {
+                    hyp_a: Box::new(ProofStep::Assume("h".into())),
+                    hyp_b: Box::new(ProofStep::Assume("h_not".into())),
+                    target: absurd.clone(),
+                }),
+            }),
+        };
+
+        let pm = ProofModule {
+            module_name: "k21_classical".into(),
+            helper_defs: vec![],
+            lemmas: vec![],
+            theorems: vec![
+                TheoremDecl {
+                    theorem_id: "id_int::antisym".into(),
+                    target_def: DefId(0),
+                    expected_target_digest: None,
+                    params: vec![(a, "a".into(), VclType::Int), (b, "b".into(), VclType::Int)],
+                    statement: stmt,
+                    proof,
+                },
+                TheoremDecl {
+                    theorem_id: "id_int::double_neg".into(),
+                    target_def: DefId(0),
+                    expected_target_digest: None,
+                    params: vec![(a, "a".into(), VclType::Int), (b, "b".into(), VclType::Int)],
+                    statement: dne_stmt,
+                    proof: dne_proof,
+                },
+            ],
+        };
+        let certs = check_proof_against_obligations_with_source(
+            &env,
+            &[],
+            &pm,
+            1_000,
+            "alethe-reconstructed",
+        )
+        .expect("classical rules must verify");
+        assert_eq!(certs.len(), 2);
+        assert_eq!(
+            certs[0].proof_source.as_deref(),
+            Some("alethe-reconstructed")
+        );
+        assert!(certs[0].rules_used.iter().any(|r| r == "ByContradiction"));
+        assert!(certs[0].rules_used.iter().any(|r| r == "IntAntisym"));
+        assert!(certs[1].rules_used.iter().any(|r| r == "NotIntro"));
+
+        // 2. Negative: ByContradiction with non-absurd body MUST be rejected!
+        let bad_bc = ProofModule {
+            module_name: "bad_bc".into(),
+            helper_defs: vec![],
+            lemmas: vec![],
+            theorems: vec![TheoremDecl {
+                theorem_id: "id_int::bogus".into(),
+                target_def: DefId(0),
+                expected_target_digest: None,
+                params: vec![],
+                statement: VclProp::Eq(VclTerm::int_lit(0), VclTerm::int_lit(1)),
+                proof: ProofStep::ByContradiction {
+                    hyp_name: "h".into(),
+                    target: Box::new(VclProp::Eq(VclTerm::int_lit(0), VclTerm::int_lit(1))),
+                    proof_of_false: Box::new(ProofStep::Refl(VclTerm::int_lit(0))),
+                },
+            }],
+        };
+        assert!(matches!(
+            check_proof(&env, &bad_bc, 1_000),
+            Err(KernelError::ProofRejected { .. })
+        ));
+
+        // 3. Negative: IntAntisym with mismatched variables (`a <= b` and `a <= b`) MUST be rejected!
+        let bad_anti = ProofModule {
+            module_name: "bad_anti".into(),
+            helper_defs: vec![],
+            lemmas: vec![],
+            theorems: vec![TheoremDecl {
+                theorem_id: "id_int::bogus_anti".into(),
+                target_def: DefId(0),
+                expected_target_digest: None,
+                params: vec![(a, "a".into(), VclType::Int), (b, "b".into(), VclType::Int)],
+                statement: VclProp::Implies(Box::new(le_ab.clone()), Box::new(eq_ab.clone())),
+                proof: ProofStep::ImplIntro {
+                    hyp_name: "h1".into(),
+                    antecedent: le_ab,
+                    body: Box::new(ProofStep::IntAntisym {
+                        le_proof: Box::new(ProofStep::Assume("h1".into())),
+                        ge_proof: Box::new(ProofStep::Assume("h1".into())),
+                    }),
+                },
+            }],
+        };
+        assert!(matches!(
+            check_proof(&env, &bad_anti, 1_000),
+            Err(KernelError::ProofRejected { .. })
+        ));
+    }
 }

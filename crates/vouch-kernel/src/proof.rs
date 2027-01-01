@@ -181,6 +181,23 @@ pub enum ProofStep {
         hyp_b: Box<ProofStep>,
         target: VclProp,
     },
+    /// Classical negation introduction: from `hyp_name: prop |- absurd` derive `Not(prop)`.
+    NotIntro {
+        hyp_name: String,
+        prop: Box<VclProp>,
+        proof_of_false: Box<ProofStep>,
+    },
+    /// Classical proof by contradiction: from `hyp_name: Not(target) |- absurd` derive `target`.
+    ByContradiction {
+        hyp_name: String,
+        target: Box<VclProp>,
+        proof_of_false: Box<ProofStep>,
+    },
+    /// Integer order antisymmetry: from `a <= b` and `b <= a` over `Int` derive `Eq(a, b)`.
+    IntAntisym {
+        le_proof: Box<ProofStep>,
+        ge_proof: Box<ProofStep>,
+    },
 
     // 3. Branching
     CaseSplit {
@@ -643,6 +660,41 @@ impl<'a> ProofChecker<'a> {
 
     fn check_step(
         &mut self,
+        mut step: &ProofStep,
+        scope: &BTreeMap<VarId, VclType>,
+        hyps: &BTreeMap<String, VclProp>,
+    ) -> Result<VclProp, KernelError> {
+        // Peel right-nested `Cut` chains iteratively so arbitrarily long sequential proofs
+        // (including Alethe reconstructions with hundreds/thousands of steps) run in O(1) stack.
+        let mut owned_hyps: Option<BTreeMap<String, VclProp>> = None;
+        while let ProofStep::Cut {
+            name,
+            prop,
+            proof,
+            cont,
+        } = step
+        {
+            self.rules_used.insert("Cut".to_string());
+            let cur_hyps = owned_hyps.as_ref().unwrap_or(hyps);
+            self.tc_prop(prop, scope)?;
+            self.check_prop_defined_in_hyps(prop, scope, cur_hyps)?;
+            let derived = self.check_step(proof, scope, cur_hyps)?;
+            if !props_alpha_eq(&derived, prop) {
+                return Err(self.reject(format!(
+                    "Cut '{name}' proof does not match declared proposition"
+                )));
+            }
+            let hmap = owned_hyps.get_or_insert_with(|| hyps.clone());
+            hmap.insert(name.clone(), prop.clone());
+            step = cont;
+        }
+        let active_hyps = owned_hyps.as_ref().unwrap_or(hyps);
+        self.check_step_non_cut(step, scope, active_hyps)
+    }
+
+    #[inline(never)]
+    fn check_step_non_cut(
+        &mut self,
         step: &ProofStep,
         scope: &BTreeMap<VarId, VclType>,
         hyps: &BTreeMap<String, VclProp>,
@@ -918,24 +970,8 @@ impl<'a> ProofChecker<'a> {
                 self.subst_prop_checked(&body, var, witness, scope, hyps)
             }
 
-            ProofStep::Cut {
-                name,
-                prop,
-                proof,
-                cont,
-            } => {
-                self.rules_used.insert("Cut".to_string());
-                self.tc_prop(prop, scope)?;
-                self.check_prop_defined_in_hyps(prop, scope, hyps)?;
-                let derived = self.check_step(proof, scope, hyps)?;
-                if !props_alpha_eq(&derived, prop) {
-                    return Err(self.reject(format!(
-                        "Cut '{name}' proof does not match declared proposition"
-                    )));
-                }
-                let mut inner_hyps = hyps.clone();
-                inner_hyps.insert(name.clone(), prop.clone());
-                self.check_step(cont, scope, &inner_hyps)
+            ProofStep::Cut { .. } => {
+                unreachable!("Cut chains are peeled iteratively in check_step")
             }
 
             ProofStep::UseLemma { name, args } => {
@@ -984,6 +1020,67 @@ impl<'a> ProofChecker<'a> {
                     Ok(target.clone())
                 } else {
                     Err(self.reject("Contradiction hypotheses do not form a valid contradiction"))
+                }
+            }
+
+            ProofStep::NotIntro {
+                hyp_name,
+                prop,
+                proof_of_false,
+            } => {
+                self.rules_used.insert("NotIntro".to_string());
+                self.tc_prop(prop, scope)?;
+                self.check_prop_defined_in_hyps(prop, scope, hyps)?;
+                let mut inner_hyps = hyps.clone();
+                inner_hyps.insert(hyp_name.clone(), (**prop).clone());
+                let derived = self.check_step(proof_of_false, scope, &inner_hyps)?;
+                if is_absurd_prop(&derived) {
+                    Ok(VclProp::Not(prop.clone()))
+                } else {
+                    Err(self.reject("NotIntro proof_of_false did not derive an absurd proposition"))
+                }
+            }
+
+            ProofStep::ByContradiction {
+                hyp_name,
+                target,
+                proof_of_false,
+            } => {
+                self.rules_used.insert("ByContradiction".to_string());
+                self.tc_prop(target, scope)?;
+                self.check_prop_defined_in_hyps(target, scope, hyps)?;
+                let mut inner_hyps = hyps.clone();
+                inner_hyps.insert(hyp_name.clone(), VclProp::Not(target.clone()));
+                let derived = self.check_step(proof_of_false, scope, &inner_hyps)?;
+                if is_absurd_prop(&derived) {
+                    Ok((**target).clone())
+                } else {
+                    Err(self.reject(
+                        "ByContradiction proof_of_false did not derive an absurd proposition",
+                    ))
+                }
+            }
+
+            ProofStep::IntAntisym { le_proof, ge_proof } => {
+                self.rules_used.insert("IntAntisym".to_string());
+                let le_prop = self.check_step(le_proof, scope, hyps)?;
+                let ge_prop = self.check_step(ge_proof, scope, hyps)?;
+                let Some((a1, b1)) = self.extract_int_le_pair(&le_prop, scope) else {
+                    return Err(
+                        self.reject("IntAntisym first premise must prove an Int `a <= b` bound")
+                    );
+                };
+                let Some((b2, a2)) = self.extract_int_le_pair(&ge_prop, scope) else {
+                    return Err(
+                        self.reject("IntAntisym second premise must prove an Int `b <= a` bound")
+                    );
+                };
+                if terms_alpha_eq(&a1, &a2) && terms_alpha_eq(&b1, &b2) {
+                    Ok(VclProp::Eq(a1, b1))
+                } else {
+                    Err(self.reject(
+                        "IntAntisym premises do not match opposite `a <= b` and `b <= a` bounds",
+                    ))
                 }
             }
 
@@ -2424,6 +2521,27 @@ impl<'a> ProofChecker<'a> {
         }
     }
 
+    fn extract_int_le_pair(
+        &self,
+        prop: &VclProp,
+        scope: &BTreeMap<VarId, VclType>,
+    ) -> Option<(VclTerm, VclTerm)> {
+        let (inner_term, truth_val) = unwrap_bool_prop(prop)?;
+        let VclTerm::Binary { op, lhs, rhs, .. } = inner_term else {
+            return None;
+        };
+        if self.tc_term(&lhs, scope, "IntAntisym lhs").ok()? != VclType::Int
+            || self.tc_term(&rhs, scope, "IntAntisym rhs").ok()? != VclType::Int
+        {
+            return None;
+        }
+        match (op, truth_val) {
+            (VclBinOp::Le, true) | (VclBinOp::Gt, false) => Some((*lhs, *rhs)),
+            (VclBinOp::Ge, true) | (VclBinOp::Lt, false) => Some((*rhs, *lhs)),
+            _ => None,
+        }
+    }
+
     fn extract_linear_constraint(
         &self,
         prop: &VclProp,
@@ -2590,6 +2708,19 @@ pub fn check_proof_against_obligations(
     obligations: &[ProofObligation],
     proof_mod: &ProofModule,
     max_eval_steps: u64,
+) -> Result<Vec<UniversalCertificate>, KernelError> {
+    check_proof_against_obligations_with_source(env, obligations, proof_mod, max_eval_steps, "vpf")
+}
+
+/// Like [`check_proof_against_obligations`], tagging emitted certificates with an explicit
+/// `proof_source` label (e.g. `"vpf"` or `"alethe-reconstructed"`). Every step is still
+/// independently verified by the kernel with identical soundness rules.
+pub fn check_proof_against_obligations_with_source(
+    env: &AdmittedEnv,
+    obligations: &[ProofObligation],
+    proof_mod: &ProofModule,
+    max_eval_steps: u64,
+    proof_source: &str,
 ) -> Result<Vec<UniversalCertificate>, KernelError> {
     // 0. Validate every obligation strictly in the original program `env`
     //    (closed, well-typed, well-defined, non-duplicate, non-ambiguous, no helper_defs).
@@ -2907,7 +3038,7 @@ pub fn check_proof_against_obligations(
             scope: "UniversalProved".to_string(),
             assumptions,
             rules_used: checker.rules_used.into_iter().collect(),
-            proof_source: Some("vpf".to_string()),
+            proof_source: Some(proof_source.to_string()),
         });
     }
 
@@ -5696,151 +5827,174 @@ fn collect_all_vars_prop(prop: &VclProp, out: &mut BTreeSet<VarId>) {
     }
 }
 
-fn collect_all_vars_step(step: &ProofStep, out: &mut BTreeSet<VarId>) {
-    match step {
-        ProofStep::Refl(t) => collect_all_vars_term(t, out),
-        ProofStep::Sym(p)
-        | ProofStep::BoolTrueIntro(p)
-        | ProofStep::BoolTrueElim(p)
-        | ProofStep::BoolEqElim(p)
-        | ProofStep::BoolEqIntro(p)
-        | ProofStep::AndElimLeft(p)
-        | ProofStep::AndElimRight(p) => collect_all_vars_step(p, out),
-        ProofStep::Trans(a, b) | ProofStep::AndIntro(a, b) => {
-            collect_all_vars_step(a, out);
-            collect_all_vars_step(b, out);
-        }
-        ProofStep::Cong { template, holes } => {
-            collect_all_vars_term(template, out);
-            for (v, p) in holes {
-                out.insert(*v);
-                collect_all_vars_step(p, out);
+fn collect_all_vars_step(root: &ProofStep, out: &mut BTreeSet<VarId>) {
+    let mut stack = vec![root];
+    while let Some(step) = stack.pop() {
+        match step {
+            ProofStep::Refl(t) => collect_all_vars_term(t, out),
+            ProofStep::Sym(p)
+            | ProofStep::BoolTrueIntro(p)
+            | ProofStep::BoolTrueElim(p)
+            | ProofStep::BoolEqElim(p)
+            | ProofStep::BoolEqIntro(p)
+            | ProofStep::AndElimLeft(p)
+            | ProofStep::AndElimRight(p) => stack.push(p),
+            ProofStep::Trans(a, b) | ProofStep::AndIntro(a, b) => {
+                stack.push(b);
+                stack.push(a);
             }
-        }
-        ProofStep::EvalEq { lhs, rhs } => {
-            collect_all_vars_term(lhs, out);
-            collect_all_vars_term(rhs, out);
-        }
-        ProofStep::StepReduce { from, to, .. } => {
-            collect_all_vars_term(from, out);
-            collect_all_vars_term(to, out);
-        }
-        ProofStep::Assume(_) => {}
-        ProofStep::ImplIntro {
-            antecedent, body, ..
-        } => {
-            collect_all_vars_prop(antecedent, out);
-            collect_all_vars_step(body, out);
-        }
-        ProofStep::ModusPonens { imp, ant } => {
-            collect_all_vars_step(imp, out);
-            collect_all_vars_step(ant, out);
-        }
-        ProofStep::ForallIntro { var, body, .. } => {
-            out.insert(*var);
-            collect_all_vars_step(body, out);
-        }
-        ProofStep::ForallElim {
-            forall_proof,
-            witness,
-        } => {
-            collect_all_vars_step(forall_proof, out);
-            collect_all_vars_term(witness, out);
-        }
-        ProofStep::Cut {
-            prop, proof, cont, ..
-        } => {
-            collect_all_vars_prop(prop, out);
-            collect_all_vars_step(proof, out);
-            collect_all_vars_step(cont, out);
-        }
-        ProofStep::UseLemma { args, .. } => {
-            for a in args {
-                collect_all_vars_term(a, out);
+            ProofStep::Cong { template, holes } => {
+                collect_all_vars_term(template, out);
+                for (v, p) in holes {
+                    out.insert(*v);
+                    stack.push(p);
+                }
             }
-        }
-        ProofStep::Contradiction {
-            hyp_a,
-            hyp_b,
-            target,
-        } => {
-            collect_all_vars_step(hyp_a, out);
-            collect_all_vars_step(hyp_b, out);
-            collect_all_vars_prop(target, out);
-        }
-        ProofStep::CaseSplit {
-            cond,
-            then_proof,
-            else_proof,
-            ..
-        } => {
-            collect_all_vars_term(cond, out);
-            collect_all_vars_step(then_proof, out);
-            collect_all_vars_step(else_proof, out);
-        }
-        ProofStep::MatchSplit { scrutinee, arms } => {
-            collect_all_vars_term(scrutinee, out);
-            for a in arms {
-                collect_pattern_vars(&a.pattern, out);
-                collect_all_vars_step(&a.proof, out);
+            ProofStep::EvalEq { lhs, rhs } => {
+                collect_all_vars_term(lhs, out);
+                collect_all_vars_term(rhs, out);
             }
-        }
-        ProofStep::DefUnfold {
-            args,
-            precond_proofs,
-            ..
-        } => {
-            for a in args {
-                collect_all_vars_term(a, out);
+            ProofStep::StepReduce { from, to, .. } => {
+                collect_all_vars_term(from, out);
+                collect_all_vars_term(to, out);
             }
-            for p in precond_proofs {
-                collect_all_vars_step(p, out);
+            ProofStep::Assume(_) => {}
+            ProofStep::ImplIntro {
+                antecedent, body, ..
+            } => {
+                collect_all_vars_prop(antecedent, out);
+                stack.push(body);
             }
-        }
-        ProofStep::Rewrite {
-            eq_proof,
-            base_proof,
-            result_prop,
-            ..
-        } => {
-            collect_all_vars_step(eq_proof, out);
-            collect_all_vars_step(base_proof, out);
-            collect_all_vars_prop(result_prop, out);
-        }
-        ProofStep::LinearArith { goal, .. } => collect_all_vars_prop(goal, out),
-        ProofStep::ListInduct {
-            var,
-            predicate,
-            base,
-            head_var,
-            tail_var,
-            step,
-            ..
-        } => {
-            out.insert(*var);
-            out.insert(*head_var);
-            out.insert(*tail_var);
-            collect_all_vars_prop(predicate, out);
-            collect_all_vars_step(base, out);
-            collect_all_vars_step(step, out);
-        }
-        ProofStep::MapInduct {
-            var,
-            predicate,
-            base,
-            rest_var,
-            key_var,
-            val_var,
-            step,
-            ..
-        } => {
-            out.insert(*var);
-            out.insert(*rest_var);
-            out.insert(*key_var);
-            out.insert(*val_var);
-            collect_all_vars_prop(predicate, out);
-            collect_all_vars_step(base, out);
-            collect_all_vars_step(step, out);
+            ProofStep::ModusPonens { imp, ant } => {
+                stack.push(ant);
+                stack.push(imp);
+            }
+            ProofStep::ForallIntro { var, body, .. } => {
+                out.insert(*var);
+                stack.push(body);
+            }
+            ProofStep::ForallElim {
+                forall_proof,
+                witness,
+            } => {
+                stack.push(forall_proof);
+                collect_all_vars_term(witness, out);
+            }
+            ProofStep::Cut {
+                prop, proof, cont, ..
+            } => {
+                collect_all_vars_prop(prop, out);
+                stack.push(cont);
+                stack.push(proof);
+            }
+            ProofStep::UseLemma { args, .. } => {
+                for a in args {
+                    collect_all_vars_term(a, out);
+                }
+            }
+            ProofStep::Contradiction {
+                hyp_a,
+                hyp_b,
+                target,
+            } => {
+                stack.push(hyp_b);
+                stack.push(hyp_a);
+                collect_all_vars_prop(target, out);
+            }
+            ProofStep::NotIntro {
+                prop,
+                proof_of_false,
+                ..
+            } => {
+                collect_all_vars_prop(prop, out);
+                stack.push(proof_of_false);
+            }
+            ProofStep::ByContradiction {
+                target,
+                proof_of_false,
+                ..
+            } => {
+                collect_all_vars_prop(target, out);
+                stack.push(proof_of_false);
+            }
+            ProofStep::IntAntisym { le_proof, ge_proof } => {
+                stack.push(ge_proof);
+                stack.push(le_proof);
+            }
+            ProofStep::CaseSplit {
+                cond,
+                then_proof,
+                else_proof,
+                ..
+            } => {
+                collect_all_vars_term(cond, out);
+                stack.push(else_proof);
+                stack.push(then_proof);
+            }
+            ProofStep::MatchSplit { scrutinee, arms } => {
+                collect_all_vars_term(scrutinee, out);
+                for a in arms {
+                    collect_pattern_vars(&a.pattern, out);
+                    stack.push(&a.proof);
+                }
+            }
+            ProofStep::DefUnfold {
+                args,
+                precond_proofs,
+                ..
+            } => {
+                for a in args {
+                    collect_all_vars_term(a, out);
+                }
+                for p in precond_proofs {
+                    stack.push(p);
+                }
+            }
+            ProofStep::Rewrite {
+                eq_proof,
+                base_proof,
+                result_prop,
+                ..
+            } => {
+                stack.push(base_proof);
+                stack.push(eq_proof);
+                collect_all_vars_prop(result_prop, out);
+            }
+            ProofStep::LinearArith { goal, .. } => collect_all_vars_prop(goal, out),
+            ProofStep::ListInduct {
+                var,
+                predicate,
+                base,
+                head_var,
+                tail_var,
+                step,
+                ..
+            } => {
+                out.insert(*var);
+                out.insert(*head_var);
+                out.insert(*tail_var);
+                collect_all_vars_prop(predicate, out);
+                stack.push(step);
+                stack.push(base);
+            }
+            ProofStep::MapInduct {
+                var,
+                predicate,
+                base,
+                rest_var,
+                key_var,
+                val_var,
+                step,
+                ..
+            } => {
+                out.insert(*var);
+                out.insert(*rest_var);
+                out.insert(*key_var);
+                out.insert(*val_var);
+                collect_all_vars_prop(predicate, out);
+                stack.push(step);
+                stack.push(base);
+            }
         }
     }
 }
@@ -6448,7 +6602,21 @@ fn encode_reduce_rule(rule: &ReduceRule, out: &mut Vec<u8>) {
     }
 }
 
-fn encode_step(step: &ProofStep, out: &mut Vec<u8>) {
+fn encode_step(mut step: &ProofStep, out: &mut Vec<u8>) {
+    // Tail-iterate right-nested `Cut` chains to preserve the exact byte stream in O(1) stack.
+    while let ProofStep::Cut {
+        name,
+        prop,
+        proof,
+        cont,
+    } = step
+    {
+        out.push(18);
+        push_bytes(out, name.as_bytes());
+        encode_prop_canon(prop, out);
+        encode_step(proof, out);
+        step = cont;
+    }
     let mut next_idx = 0u32;
     let empty = BTreeMap::new();
     match step {
@@ -6547,18 +6715,7 @@ fn encode_step(step: &ProofStep, out: &mut Vec<u8>) {
             encode_step(forall_proof, out);
             encode_term_canon(witness, &empty, &mut next_idx, out);
         }
-        ProofStep::Cut {
-            name,
-            prop,
-            proof,
-            cont,
-        } => {
-            out.push(18);
-            push_bytes(out, name.as_bytes());
-            encode_prop_canon(prop, out);
-            encode_step(proof, out);
-            encode_step(cont, out);
-        }
+        ProofStep::Cut { .. } => unreachable!("Cut chains are peeled iteratively in encode_step"),
         ProofStep::UseLemma { name, args } => {
             out.push(19);
             push_bytes(out, name.as_bytes());
@@ -6687,6 +6844,31 @@ fn encode_step(step: &ProofStep, out: &mut Vec<u8>) {
             push_bytes(out, fresh_name.as_bytes());
             push_bytes(out, ih_name.as_bytes());
             encode_step(step, out);
+        }
+        ProofStep::NotIntro {
+            hyp_name,
+            prop,
+            proof_of_false,
+        } => {
+            out.push(28);
+            push_bytes(out, hyp_name.as_bytes());
+            encode_prop_canon(prop, out);
+            encode_step(proof_of_false, out);
+        }
+        ProofStep::ByContradiction {
+            hyp_name,
+            target,
+            proof_of_false,
+        } => {
+            out.push(29);
+            push_bytes(out, hyp_name.as_bytes());
+            encode_prop_canon(target, out);
+            encode_step(proof_of_false, out);
+        }
+        ProofStep::IntAntisym { le_proof, ge_proof } => {
+            out.push(30);
+            encode_step(le_proof, out);
+            encode_step(ge_proof, out);
         }
     }
 }

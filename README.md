@@ -4,9 +4,9 @@
 
 Vouch 面向需要明确行为保证的业务核心。人类审查允许的结果和关键场景，AI 可以生成候选模型、生产实现和证明。工具按性质说明检查了什么、依赖哪些假设、还缺哪些证据。
 
-**Design v5 · S0/K0 + S1/K1 + S2.1/K2.0 (`vcl-k2-v1`, `vir-s2-v0`)** · 当前仓库已包含完整的设计评审文档与可运行的 11-crate Rust 工作区（`vouch-front`、`vouch-sir`、`vouch-smt`、`vouch-explore`、`vouch-lower`、`vouch-kernel`、`vouch-proof`、`vouch-vir`、`vouch-codegen-rust`、`vouch-rt`、`vouch-cli`）。
+**Design v5 · S0/K0 + S1/K1 + S2.1–S2.2 / K2.0–K2.1 (`vcl-k2-v1`, `vir-s2-v0`)** · 当前仓库已包含完整的设计评审文档与可运行的 12-crate Rust 工作区（`vouch-front`、`vouch-sir`、`vouch-smt`、`vouch-explore`、`vouch-lower`、`vouch-kernel`、`vouch-proof`、`vouch-alethe`、`vouch-vir`、`vouch-codegen-rust`、`vouch-rt`、`vouch-cli`）。
 
-> **评审基线与回归状态**　K1.1（基线 `0737fc2`，[评审报告](docs/k1.1-kernel-review.md)）、K1.2.1（基线 `95dee61`，[复审报告](docs/k1.2.1-lowering-review.md)）、K1.2.2（基线 `46dce79`，[复审报告](docs/k1.2.2-review.md)）与 K1.2.2 修复复审（基线 `db7fb3e`，[复审报告](docs/k1.2.2-followup-review.md)）的全部反例均已修复并纳入默认回归套件；S2.1/K2.0（[实施计划](docs/s2-k2-part1-implementation-plan.md)）已完成 `DeltaMap`/`CowStage` 增量隔离、`@verify` 运行时包装壳与失败回退、多解 `plan` (`expect_where`)、K2.0 义务扩展、`RuntimeChecked` 账本及 L1 路径值级 Witness（[T51–T62 回归矩阵](crates/vouch-cli/tests/s2_k2_part1_matrix.rs)）。
+> **评审基线与回归状态**　K1.1（基线 `0737fc2`，[评审报告](docs/k1.1-kernel-review.md)）、K1.2.1（基线 `95dee61`，[复审报告](docs/k1.2.1-lowering-review.md)）、K1.2.2（基线 `46dce79`，[复审报告](docs/k1.2.2-review.md)）、K1.2.2 修复复审（基线 `db7fb3e`，[复审报告](docs/k1.2.2-followup-review.md)）与 S2.1/K2.0 评审（基线 `a2f8a35`，[评审报告](docs/s2-k2-part1-review.md)，[T63–T73](crates/vouch-cli/tests/s2_k2_part1_review.rs)）的全部反例均已修复并纳入默认回归套件；S2.2/K2.1（[实施计划](docs/s2-k2-part2-implementation-plan.md)）已落地不受信 Alethe 2.0 证明重建 crate `vouch-alethe`（Core + QF_UF + QF_LIA → `vouch-kernel` 独立复核，[T74–T83 防伪回归矩阵](crates/vouch-cli/tests/s2_k2_part2_alethe_matrix.rs)）。
 
 **验证范围与已知受限边界**　把 VCL 结论解释为源码 Contract/Law/Ensures/AdapterOk/CheckerSoundness 仍依赖 `vouch-front`、`vouch-sir`、`vouch-lower` 与 `vouch-kernel`（`vcl-k2-v1`）的正确性；回归套件验证已知反例，但不构成前端与降级器的形式化正确性证明。当前明确受限并采取**默认拒绝（fail-closed）**的边界包括：
 - **控制流与守卫副作用**：`match` 守卫内部提前 `return`、修改外层可变变量或通过 `inout` 实参产生写入的 `match` 守卫，以及跨越闭包或量词边界的 `return`，均会在降级阶段拒绝并返回带源码 `Span` 的错误；
@@ -42,6 +42,9 @@ cargo run -p vouch-cli -- codegen examples/settlement/v1.vch examples/settlement
 cargo run -p vouch-cli -- diff --semantic --contracts examples/abs/loose.vch examples/abs/strict.vch --target abs --input 'x=-2..=2' --output '-2..=2'
 cargo run -p vouch-cli -- prove examples/settlement/v1.vch --proof examples/settlement/proofs/conservation.vpf --cert-out target/certs/settlement_conservation.vcert
 cargo run -p vouch-cli -- audit --no-cache --proof examples/settlement/proofs/conservation.vpf --cert target/certs/settlement_conservation.vcert examples/settlement/v1.vch
+cargo run -p vouch-cli -- prove examples/abs/strict.vch --alethe examples/abs/proofs/abs_nonneg.alethe --target abs_ok --obligation ensures:abs/ensures_0@abs_ok --cert-out target/certs/abs_alethe.vcert
+cargo run -p vouch-cli -- audit --no-cache --show abs_ok --alethe examples/abs/proofs/abs_nonneg.alethe --obligation ensures:abs/ensures_0@abs_ok --cert target/certs/abs_alethe.vcert examples/abs/strict.vch
+cargo run -p vouch-cli -- prove examples/plan/v1.vch examples/plan/candidates.vch --alethe examples/plan/proofs/checker_soundness.alethe --target plan_buggy_overdraft --obligation checker_soundness:plan@v1/ensures_0@plan_buggy_overdraft --cert-out target/certs/plan_alethe.vcert
 ```
 
 ## 一份契约，两种写法
@@ -64,6 +67,8 @@ spec sum(xs: List<Int>) -> Int {
 
 ## 文档
 
+- [S2.2/K2.1 实施计划 · Alethe 2.0 外部证明重建与防伪验收](docs/s2-k2-part2-implementation-plan.md) — 不受信 `vouch-alethe`（Core + QF_UF + QF_LIA）、`vouch-kernel` 独立复核、`--alethe`/`--solver cvc5` 与 [T74–T83 防伪回归矩阵](crates/vouch-cli/tests/s2_k2_part2_alethe_matrix.rs)
+- [S2.1/K2.0 代码评审](docs/s2-k2-part1-review.md) — 包装卫生性、策略依赖、回退一致与 [T63–T73 回归测试](crates/vouch-cli/tests/s2_k2_part1_review.rs)
 - [S2.1/K2.0 实施计划 · 增量隔离、Witness 包装壳、多解 `plan` 与 K2 义务扩展](docs/s2-k2-part1-implementation-plan.md) — `DeltaMap`/`CowStage`、`@verify` 包装壳与回退、`expect_where`、`CheckerSoundness`/`AdapterOk`/跨输入义务、L1 路径值级 Witness 与 [T51–T62 回归矩阵](crates/vouch-cli/tests/s2_k2_part1_matrix.rs)
 - [K1.2.2 修复复审](docs/k1.2.2-followup-review.md) — T40–T44 验收、闭合 DEC 证据与长列表准入
 - [K1.2.2 可靠性复审](docs/k1.2.2-review.md) — 守卫写入、Step 路径事实、列表降级和 DEC 闭包元数据
@@ -82,4 +87,4 @@ spec sum(xs: List<Int>) -> Int {
 - [第二轮评审 · 接上 Spec-First 与可信小核的断点](docs/design-r2-review.md) — 抽象契约、逻辑准入与证据分层
 - [第一轮评审 · 让 Spec 成为第一等开发产物](docs/mvp-architecture-review.md) — 清结算场景、规约探索与语义差异
 
-当前已完成 **S0/K0 + S1/K1 + S2.1/K2.0 (`vcl-k2-v1`, `vir-s2-v0`)** 里程碑（含 `DeltaMap`/`CowStage` 增量隔离、`@verify` Witness 包装壳与原子提交/失败回退、`@nondet plan` + `executes_to` + `expect_where` 多解裁决、`ContractEnsures`/`AdapterOk`/`CheckerSoundness`/跨输入/`via` 全量源码义务生成、`RuntimeChecked` 账本与 L1 函数内路径值级 Witness）。Alethe 外部证明重建（`crates/vouch-alethe`，S2.2/K2.1）与跨函数一等值级 Witness（`Checked<T, P>`，S2.3/K2.2）留待后续阶段。
+当前已完成 **S0/K0 + S1/K1 + S2.1–S2.2 / K2.0–K2.1 (`vcl-k2-v1`, `vir-s2-v0`)** 里程碑（含 `DeltaMap`/`CowStage` 增量隔离、`@verify` Witness 包装壳与原子提交/失败回退、`@nondet plan` + `executes_to` + `expect_where` 多解裁决、`ContractEnsures`/`AdapterOk`/`CheckerSoundness`/跨输入/`via` 全量源码义务生成、`RuntimeChecked` 账本、L1 函数内路径值级 Witness，以及不受信 `vouch-alethe` Alethe 2.0 外部证明重建与小核独立复核）。跨函数一等值级 Witness（`Checked<T, P>`，S2.3/K2.2）与 WASM 集成留待下一阶段。
