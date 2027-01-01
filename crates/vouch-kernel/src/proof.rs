@@ -2565,6 +2565,7 @@ pub fn close_theorem_prop(params: &[(VarId, String, VclType)], statement: &VclPr
 
 fn admitted_to_vcl_env(env: &AdmittedEnv) -> VclEnv {
     VclEnv {
+        source_policy_digest: env.source_policy_digest.clone(),
         structs: env.structs.values().cloned().collect(),
         enums: env.enums.values().cloned().collect(),
         defs: env.defs.values().map(|a| a.def.clone()).collect(),
@@ -2696,6 +2697,7 @@ pub fn check_proof_against_obligations(
             all_defs.push(helper.clone());
         }
         let extended_raw = VclEnv {
+            source_policy_digest: env.source_policy_digest.clone(),
             structs: env.structs.values().cloned().collect(),
             enums: env.enums.values().cloned().collect(),
             defs: all_defs,

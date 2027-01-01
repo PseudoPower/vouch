@@ -2759,6 +2759,27 @@ fn map_domain_point_to_contract_order(
         .collect()
 }
 
+// A domain error makes the predicate false. Running out of fuel or failing
+// to evaluate is inconclusive, including during corpus replay and shrinking.
+fn eval_decision_predicate(
+    module: &SirModule,
+    predicate: &SirExpr,
+    binder_id: LocalId,
+    actual: &SirValue,
+    fuel: u64,
+) -> Result<bool, SirEvalError> {
+    let locals = BTreeMap::from([(binder_id, actual.clone())]);
+    match evaluate_expr_with_locals(module, predicate, &locals, fuel, None) {
+        Ok(SirValue::Bool(passed)) => Ok(passed),
+        Err(SirEvalError::DomainError { .. }) => Ok(false),
+        Err(e) => Err(e),
+        Ok(_) => Err(SirEvalError::InternalError {
+            message: "expect_where did not evaluate to bool".into(),
+            span: predicate.span,
+        }),
+    }
+}
+
 /// Check a candidate function (pure or stateful with `implements ... via`) against its bound
 /// contract (`requires`/`ensures`), pointwise & cross-input laws, and decision cases.
 ///
@@ -2951,22 +2972,27 @@ pub fn check_candidate_with_corpus(
     if let Some(contract) = bound_contract {
         let empty = BTreeMap::new();
         for dec in all_decs {
+            let incomplete = |e: SirEvalError, invocations, checked| {
+                let (finding, error) = match e {
+                    SirEvalError::BudgetExhausted { .. } => (CheckFinding::BudgetExhausted, None),
+                    e => (CheckFinding::EvalError, Some(e)),
+                };
+                finish(
+                    finding,
+                    inputs_tried,
+                    valid_calls,
+                    invocations,
+                    checked,
+                    cross_laws_checked.clone(),
+                    None,
+                    error,
+                )
+            };
             let mut x_vals = Vec::with_capacity(dec.inputs.len());
             for ie in &dec.inputs {
                 match evaluate_expr_with_locals(module, ie, &empty, budget.fuel_per_eval, None) {
                     Ok(v) => x_vals.push(v),
-                    Err(e) => {
-                        return finish(
-                            CheckFinding::EvalError,
-                            inputs_tried,
-                            valid_calls,
-                            candidate_invocations,
-                            decisions_checked,
-                            cross_laws_checked,
-                            None,
-                            Some(e),
-                        );
-                    }
+                    Err(e) => return incomplete(e, candidate_invocations, decisions_checked),
                 }
             }
             let exp_val_opt = match &dec.expect {
@@ -2979,18 +3005,7 @@ pub fn check_candidate_with_corpus(
                         None,
                     ) {
                         Ok(v) => Some(v),
-                        Err(e) => {
-                            return finish(
-                                CheckFinding::EvalError,
-                                inputs_tried,
-                                valid_calls,
-                                candidate_invocations,
-                                decisions_checked,
-                                cross_laws_checked,
-                                None,
-                                Some(e),
-                            );
-                        }
+                        Err(e) => return incomplete(e, candidate_invocations, decisions_checked),
                     }
                 }
                 DecisionExpect::Where { .. } => None,
@@ -3029,30 +3044,7 @@ pub fn check_candidate_with_corpus(
                             None,
                         );
                     }
-                    Err(SirEvalError::BudgetExhausted { .. }) => {
-                        return finish(
-                            CheckFinding::BudgetExhausted,
-                            inputs_tried,
-                            valid_calls,
-                            candidate_invocations,
-                            decisions_checked,
-                            cross_laws_checked,
-                            None,
-                            None,
-                        );
-                    }
-                    Err(e) => {
-                        return finish(
-                            CheckFinding::EvalError,
-                            inputs_tried,
-                            valid_calls,
-                            candidate_invocations,
-                            decisions_checked,
-                            cross_laws_checked,
-                            None,
-                            Some(e),
-                        );
-                    }
+                    Err(e) => return incomplete(e, candidate_invocations, decisions_checked),
                 };
 
             decisions_checked += 1;
@@ -3096,18 +3088,16 @@ pub fn check_candidate_with_corpus(
                     predicate,
                     ..
                 } => {
-                    let mut pred_locals = BTreeMap::new();
-                    pred_locals.insert(*binder_id, actual.clone());
-                    matches!(
-                        evaluate_expr_with_locals(
-                            module,
-                            predicate,
-                            &pred_locals,
-                            budget.fuel_per_eval,
-                            None,
-                        ),
-                        Ok(SirValue::Bool(true))
-                    )
+                    match eval_decision_predicate(
+                        module,
+                        predicate,
+                        *binder_id,
+                        &actual,
+                        budget.fuel_per_eval,
+                    ) {
+                        Ok(passed) => passed,
+                        Err(e) => return incomplete(e, candidate_invocations, decisions_checked),
+                    }
                 }
             };
             if !dec_passed {

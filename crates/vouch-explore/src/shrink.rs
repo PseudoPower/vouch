@@ -1144,18 +1144,14 @@ fn test_contract_or_fn_reproduction(
                     predicate,
                     ..
                 } => {
-                    let mut pred_locals = BTreeMap::new();
-                    pred_locals.insert(*binder_id, actual.clone());
-                    let passed = matches!(
-                        evaluate_expr_with_locals(
-                            module,
-                            predicate,
-                            &pred_locals,
-                            fuel_per_eval,
-                            None,
-                        ),
-                        Ok(SirValue::Bool(true))
-                    );
+                    let passed = crate::eval_decision_predicate(
+                        module,
+                        predicate,
+                        *binder_id,
+                        &actual,
+                        fuel_per_eval,
+                    )
+                    .ok()?;
                     if !passed {
                         return Some(FailureDetail {
                             kind: "DecisionMismatch",
@@ -1710,6 +1706,7 @@ pub(crate) fn replay_corpus_case(
         for ie in &dec.inputs {
             match evaluate_expr_with_locals(module, ie, &empty, fuel_per_eval, None) {
                 Ok(v) => dec_args.push(v),
+                Err(e @ SirEvalError::BudgetExhausted { .. }) => return Err(e),
                 Err(_) => {
                     ok = false;
                     break;
@@ -1741,18 +1738,13 @@ pub(crate) fn replay_corpus_case(
                     predicate,
                     ..
                 } => {
-                    let mut pred_locals = BTreeMap::new();
-                    pred_locals.insert(*binder_id, actual.clone());
-                    let passed = matches!(
-                        evaluate_expr_with_locals(
-                            module,
-                            predicate,
-                            &pred_locals,
-                            fuel_per_eval,
-                            None,
-                        ),
-                        Ok(SirValue::Bool(true))
-                    );
+                    let passed = crate::eval_decision_predicate(
+                        module,
+                        predicate,
+                        *binder_id,
+                        &actual,
+                        fuel_per_eval,
+                    )?;
                     if !passed {
                         return Ok(Some(FailureDetail {
                             kind: "DecisionMismatch",

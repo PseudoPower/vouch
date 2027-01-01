@@ -66,3 +66,16 @@ decision DEC_PLAN_002 for plan@v1 {
     ),
     rationale: "already balanced ledgers accept an empty or self-cancelling valid plan",
 }
+
+decision DEC_PLAN_003 for plan@v1 {
+    input: (
+        Ledger { 1: 40, 2: 0, 3: 60 },
+        Ledger { 1: 0, 2: 100, 3: 0 },
+    ),
+    expect_where: |steps| executes_to(
+        Ledger { 1: 40, 2: 0, 3: 60 },
+        steps,
+        Ledger { 1: 0, 2: 100, 3: 0 },
+    ) && steps.len() == 2,
+    rationale: "two payers can empty their accounts into one receiver in either order",
+}

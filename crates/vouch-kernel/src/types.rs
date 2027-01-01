@@ -1676,6 +1676,10 @@ pub struct VclDef {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VclEnv {
+    /// Opaque source-level policy binding. This contributes to certificate identity
+    /// only, never to admission facts, computation, or proof rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_policy_digest: Option<String>,
     pub structs: Vec<VclStructDecl>,
     pub enums: Vec<VclEnumDecl>,
     pub defs: Vec<VclDef>,
@@ -1689,6 +1693,7 @@ pub struct AdmittedDef {
 
 #[derive(Debug, Clone)]
 pub struct AdmittedEnv {
+    pub(crate) source_policy_digest: Option<String>,
     pub(crate) structs: BTreeMap<StructId, VclStructDecl>,
     pub(crate) enums: BTreeMap<EnumId, VclEnumDecl>,
     pub(crate) defs: BTreeMap<DefId, AdmittedDef>,

@@ -1108,6 +1108,21 @@ fn exec_check(
             }
         };
 
+        // Either evaluator may run out of fuel first. Only completed comparisons
+        // can contribute evidence when the overall verdict is inconclusive.
+        let budget_exhausted = |certs: &[VclCertificate], checks: &[DecisionDualVerification]| {
+            let incomplete = CheckReport {
+                finding: CheckFinding::BudgetExhausted,
+                failure: None,
+                error: None,
+                ..report.clone()
+            };
+            render_check_output(format, &sm, &incomplete, 3, certs, checks, &rendered_vcl)
+        };
+        if report.finding == CheckFinding::BudgetExhausted {
+            return budget_exhausted(&[], &[]);
+        }
+
         let cert_target_def = lowered.via_dec_eval_def.unwrap_or(lowered.target_def);
         let bound_contract_ret_ty: Option<&ValType> = target_fn
             .via
@@ -1285,17 +1300,7 @@ fn exec_check(
                                 return render_divergence(format, &reason);
                             }
                             Err(KernelError::BudgetExhausted { .. }) => {
-                                let mut budget_report = report.clone();
-                                budget_report.finding = CheckFinding::BudgetExhausted;
-                                return render_check_output(
-                                    format,
-                                    &sm,
-                                    &budget_report,
-                                    3,
-                                    &kernel_certs,
-                                    &dec_verifications,
-                                    &rendered_vcl,
-                                );
+                                return budget_exhausted(&kernel_certs, &dec_verifications);
                             }
                             Err(other) => {
                                 let diag = Diagnostic::new(
@@ -1411,17 +1416,7 @@ fn exec_check(
                             return render_divergence(format, &reason);
                         }
                         Err(KernelError::BudgetExhausted { .. }) => {
-                            let mut budget_report = report.clone();
-                            budget_report.finding = CheckFinding::BudgetExhausted;
-                            return render_check_output(
-                                format,
-                                &sm,
-                                &budget_report,
-                                3,
-                                &kernel_certs,
-                                &dec_verifications,
-                                &rendered_vcl,
-                            );
+                            return budget_exhausted(&kernel_certs, &dec_verifications);
                         }
                         Err(other) => {
                             let diag = Diagnostic::new(
@@ -1560,17 +1555,7 @@ fn exec_check(
                                 return render_divergence(format, &reason);
                             }
                             Err(KernelError::BudgetExhausted { .. }) => {
-                                let mut budget_report = report.clone();
-                                budget_report.finding = CheckFinding::BudgetExhausted;
-                                return render_check_output(
-                                    format,
-                                    &sm,
-                                    &budget_report,
-                                    3,
-                                    &kernel_certs,
-                                    &dec_verifications,
-                                    &rendered_vcl,
-                                );
+                                return budget_exhausted(&kernel_certs, &dec_verifications);
                             }
                             Err(other) => {
                                 let diag = Diagnostic::new(
@@ -1679,17 +1664,7 @@ fn exec_check(
                             return render_divergence(format, &reason);
                         }
                         Err(KernelError::BudgetExhausted { .. }) => {
-                            let mut budget_report = report.clone();
-                            budget_report.finding = CheckFinding::BudgetExhausted;
-                            return render_check_output(
-                                format,
-                                &sm,
-                                &budget_report,
-                                3,
-                                &kernel_certs,
-                                &dec_verifications,
-                                &rendered_vcl,
-                            );
+                            return budget_exhausted(&kernel_certs, &dec_verifications);
                         }
                         Err(other) => {
                             let diag = Diagnostic::new(
@@ -1763,17 +1738,7 @@ fn exec_check(
                                     }
                                 }
                                 Err(KernelError::BudgetExhausted { .. }) => {
-                                    let mut budget_report = report.clone();
-                                    budget_report.finding = CheckFinding::BudgetExhausted;
-                                    return render_check_output(
-                                        format,
-                                        &sm,
-                                        &budget_report,
-                                        3,
-                                        &kernel_certs,
-                                        &dec_verifications,
-                                        &rendered_vcl,
-                                    );
+                                    return budget_exhausted(&kernel_certs, &dec_verifications);
                                 }
                                 Err(e) => {
                                     return render_divergence(
@@ -1812,17 +1777,7 @@ fn exec_check(
                                     );
                                 }
                                 Err(KernelError::BudgetExhausted { .. }) => {
-                                    let mut budget_report = report.clone();
-                                    budget_report.finding = CheckFinding::BudgetExhausted;
-                                    return render_check_output(
-                                        format,
-                                        &sm,
-                                        &budget_report,
-                                        3,
-                                        &kernel_certs,
-                                        &dec_verifications,
-                                        &rendered_vcl,
-                                    );
+                                    return budget_exhausted(&kernel_certs, &dec_verifications);
                                 }
                                 Err(e) => {
                                     return render_divergence(
@@ -1867,17 +1822,7 @@ fn exec_check(
                                 }
                             }
                             Err(KernelError::BudgetExhausted { .. }) => {
-                                let mut budget_report = report.clone();
-                                budget_report.finding = CheckFinding::BudgetExhausted;
-                                return render_check_output(
-                                    format,
-                                    &sm,
-                                    &budget_report,
-                                    3,
-                                    &kernel_certs,
-                                    &dec_verifications,
-                                    &rendered_vcl,
-                                );
+                                return budget_exhausted(&kernel_certs, &dec_verifications);
                             }
                             Err(e) => {
                                 return render_divergence(
@@ -3011,6 +2956,25 @@ fn exec_audit(
     no_cache: bool,
     fuel: u64,
 ) -> CliOutcome {
+    // Validate the file even in show-only mode. A valid certificate still
+    // needs its proof script for independent replay.
+    let loaded_certs_opt = if let Some(cp) = cert_path {
+        let certs = match vouch_proof::read_universal_certs(cp) {
+            Ok(certs) => certs,
+            Err(e) => return render_divergence(format, &e),
+        };
+        if proof_path.is_none() {
+            let d = Diagnostic::new(
+                DiagCode::E0001IoOrCli,
+                "`audit --cert` requires `--proof <file.vpf>` to replay the certificate",
+                None,
+            );
+            return render_diagnostics(format, None, &[d]);
+        }
+        Some((cp, certs))
+    } else {
+        None
+    };
     if show_target.is_none() && proof_path.is_none() {
         let d = Diagnostic::new(
             DiagCode::E0001IoOrCli,
@@ -3099,12 +3063,8 @@ fn exec_audit(
 
         // Pre-validate `--cert` against `vcl-k2-v1` and freshly generated source obligations
         // BEFORE re-verifying the proof, so stale/legacy certificates immediately exit 4.
-        let loaded_certs_opt = if let Some(cp) = cert_path {
-            let loaded_certs = match vouch_proof::read_universal_certs(cp) {
-                Ok(c) => c,
-                Err(e) => return render_divergence(format, &e),
-            };
-            for loaded_c in &loaded_certs {
+        if let Some((_, loaded_certs)) = &loaded_certs_opt {
+            for loaded_c in loaded_certs {
                 if let Err(bind_err) = vouch_proof::verify_universal_cert_binding(
                     loaded_c,
                     &admitted_p,
@@ -3115,10 +3075,7 @@ fn exec_audit(
                     return render_divergence(format, &bind_err);
                 }
             }
-            Some((cp, loaded_certs))
-        } else {
-            None
-        };
+        }
 
         // Recompile and independently replay the proof in `vouch-kernel` (never trusting cached certs).
         let compiled = match vouch_proof::compile_vpf_with_obligations(

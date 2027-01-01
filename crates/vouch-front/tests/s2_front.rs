@@ -536,6 +536,51 @@ pub total fn pair_cand(inout a: Int, inout b: Int) -> Status
             "pair_fb",
         ),
         (
+            "fallback_cycle_through_closure",
+            r#"
+pub total fn indirect(x: Int) -> Int implements c { [x].map(|n| cand(n)).sum() }
+@verify(witness = good_w, fallback = indirect)
+pub total fn cand(x: Int) -> Int implements c { x }
+"#,
+            "@verify(witness = good_w, fallback = indirect)",
+        ),
+        (
+            "witness_through_closure",
+            r#"
+@verify(witness = good_w, fallback = good_fb)
+pub total fn wrapped(x: Int) -> Int implements c { x }
+pub total fn via_map(x: Int, y: Int) -> bool { [x].map(|n| wrapped(n)).sum() == y }
+@verify(witness = via_map, fallback = good_fb)
+pub total fn cand(x: Int) -> Int implements c { x }
+"#,
+            "via_map",
+        ),
+        (
+            "witness_itself_is_wrapped",
+            r#"
+contract predicate(x: Int, y: Int) -> bool
+    ensures |b| b
+pub total fn positive(x: Int, y: Int, b: bool) -> bool { b }
+pub total fn yes(x: Int, y: Int) -> bool implements predicate { true }
+@verify(witness = positive, fallback = yes)
+pub total fn eq(x: Int, y: Int) -> bool implements predicate { x == y }
+@verify(witness = eq, fallback = good_fb)
+pub total fn cand(x: Int) -> Int implements c { x }
+"#,
+            "eq",
+        ),
+        (
+            "witness_inherits_partial_contract",
+            r#"
+contract predicate(x: Int, y: Int) -> bool
+    requires y != 0
+pub total fn partial(x: Int, y: Int) -> bool implements predicate { x / y == 1 }
+@verify(witness = partial, fallback = good_fb)
+pub total fn cand(x: Int) -> Int implements c { x }
+"#,
+            "partial",
+        ),
+        (
             "direct_self_fallback",
             "@verify(witness = good_w, fallback = cand)\npub total fn cand(x: Int) -> Int implements c { x }",
             "cand",
@@ -799,4 +844,34 @@ decision D for plan@v1 {
             "case {label}: expected {expected_code:?}, got {diags:?}"
         );
     }
+}
+
+#[test]
+fn verify_source_layers_follow_indirect_dependencies() {
+    let contract = "contract c(x: Int) -> Int ensures |y| y == x";
+    let wrapper = r#"
+        pub total fn w(x: Int, y: Int) -> bool { x == normalize(y) }
+        pub total fn fb(x: Int) -> Int implements c { x }
+        @verify(witness = w, fallback = fb)
+        pub total fn g(x: Int) -> Int implements c { x }
+    "#;
+    let helper = "pub total fn normalize(y: Int) -> Int { y }";
+    for layer in ["src", "verify"] {
+        let (sm, result) = check_sources(&[
+            ("project/specs/contract.vch".into(), contract.into()),
+            ("project/specs/guard.vch".into(), wrapper.into()),
+            (format!("project/{layer}/helper.vch"), helper.into()),
+        ]);
+        let diagnostics = result.unwrap_err();
+        assert_eq!(diagnostics[0].code, DiagCode::E0216InvalidVerifyAttr);
+        assert_eq!(sm.snippet_text(diagnostics[0].span.unwrap()), Some("w"));
+    }
+    // The production layer may use spec helpers.
+    check_sources(&[
+        ("project/specs/contract.vch".into(), contract.into()),
+        ("project/src/guard.vch".into(), wrapper.into()),
+        ("project/specs/helper.vch".into(), helper.into()),
+    ])
+    .1
+    .unwrap();
 }

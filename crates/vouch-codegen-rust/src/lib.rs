@@ -487,7 +487,7 @@ impl<'a> RustEmitter<'a> {
     }
 
     fn bind_var(&mut self, name: &str, kind: VarBindingKind, ty: Option<VirType>) {
-        self.bind_var_aliased(name, rust_ident(name), kind, ty);
+        self.bind_var_aliased(name, rust_local_ident(name), kind, ty);
     }
 
     fn bind_var_aliased(
@@ -521,7 +521,7 @@ impl<'a> RustEmitter<'a> {
     fn var_rust_name(&self, name: &str) -> String {
         self.lookup_var(name)
             .map(|v| v.rust_name.clone())
-            .unwrap_or_else(|| rust_ident(name))
+            .unwrap_or_else(|| rust_local_ident(name))
     }
 
     fn delta_map_ref_expr(&self, expr: &VirExpr) -> Option<String> {
@@ -624,7 +624,7 @@ impl<'a> RustEmitter<'a> {
             if idx > 0 {
                 self.out.push_str(", ");
             }
-            let pname = rust_ident(&p.name);
+            let pname = rust_local_ident(&p.name);
             let pty = format_type(&p.ty);
             match p.mode {
                 VirPassMode::ByVal => {
@@ -725,7 +725,7 @@ impl<'a> RustEmitter<'a> {
                 let mut_kw = if *mutable { "mut " } else { "" };
                 format!(
                     "{pad}let {mut_kw}{}: {} = {val_code};\n",
-                    rust_ident(name),
+                    rust_local_ident(name),
                     format_type(ty)
                 )
             }
@@ -975,7 +975,7 @@ impl<'a> RustEmitter<'a> {
                         }
                     }
                 }
-                None => format!("{}.clone()", rust_ident(name)),
+                None => format!("{}.clone()", rust_local_ident(name)),
             },
             VirExpr::OldBase(name) => match self.lookup_var(name) {
                 Some(info) if info.kind.is_staged() => {
@@ -1167,7 +1167,7 @@ impl<'a> RustEmitter<'a> {
                         }
                     }
                 }
-                None => format!("&{}", rust_ident(name)),
+                None => format!("&{}", rust_local_ident(name)),
             },
             VirExpr::OldBase(name) => match self.lookup_var(name) {
                 Some(info) if info.kind.is_staged() => format!("{}.base()", info.rust_name),
@@ -1218,7 +1218,7 @@ impl<'a> RustEmitter<'a> {
                         }
                     }
                 }
-                None => format!("{}.as_slice()", rust_ident(name)),
+                None => format!("{}.as_slice()", rust_local_ident(name)),
             },
             VirExpr::OldBase(name) => match self.lookup_var(name) {
                 Some(info) if info.kind.is_staged() => {
@@ -1248,7 +1248,7 @@ impl<'a> RustEmitter<'a> {
                         format!("({}.to_btree_map())", info.rust_name)
                     }
                 },
-                None => rust_ident(name),
+                None => rust_local_ident(name),
             },
             VirExpr::OldBase(name) => match self.lookup_var(name) {
                 Some(info) if info.kind.is_staged() => format!("{}.base()", info.rust_name),
@@ -1550,7 +1550,7 @@ impl<'a> RustEmitter<'a> {
                     "_".to_string()
                 } else {
                     self.bind_var(name, VarBindingKind::Owned, expected_ty.cloned());
-                    rust_ident(name)
+                    rust_local_ident(name)
                 }
             }
             VirPattern::BoolLit(b) => if *b { "true" } else { "false" }.to_string(),
@@ -1674,7 +1674,7 @@ impl<'a> RustEmitter<'a> {
                 body,
             } => {
                 let xs = self.emit_slice_ref(list, indent);
-                let pname = rust_ident(param_name);
+                let pname = rust_local_ident(param_name);
                 let pty = format_type(param_ty);
                 self.push_scope();
                 self.bind_var(
@@ -1693,7 +1693,7 @@ impl<'a> RustEmitter<'a> {
                 body,
             } => {
                 let xs = self.emit_slice_ref(list, indent);
-                let pname = rust_ident(param_name);
+                let pname = rust_local_ident(param_name);
                 let pty = format_type(param_ty);
                 self.push_scope();
                 self.bind_var(
@@ -1716,9 +1716,9 @@ impl<'a> RustEmitter<'a> {
             } => {
                 let xs = self.emit_slice_ref(list, indent);
                 let init_code = self.emit_expr_owned(init, indent);
-                let aname = rust_ident(acc_name);
+                let aname = rust_local_ident(acc_name);
                 let aty = format_type(acc_ty);
-                let ename = rust_ident(elem_name);
+                let ename = rust_local_ident(elem_name);
                 let ety = format_type(elem_ty);
                 self.push_scope();
                 self.bind_var(acc_name, VarBindingKind::Owned, Some(acc_ty.clone()));
@@ -1812,9 +1812,9 @@ impl<'a> RustEmitter<'a> {
                 } else {
                     None
                 };
-                let kname = rust_ident(key_name);
+                let kname = rust_local_ident(key_name);
                 let kty = format_type(key_ty);
-                let vname = rust_ident(val_name);
+                let vname = rust_local_ident(val_name);
                 let vty = format_type(val_ty);
                 self.push_scope();
                 self.bind_var(key_name, VarBindingKind::SharedRef, Some(key_ty.clone()));
@@ -1856,7 +1856,8 @@ impl<'a> RustEmitter<'a> {
             format!("{params_sig}, {obs_param}: &mut __VouchObs")
         };
 
-        let forward_args: Vec<String> = w.params.iter().map(|p| rust_ident(&p.name)).collect();
+        let forward_args: Vec<String> =
+            w.params.iter().map(|p| rust_local_ident(&p.name)).collect();
         let forward_args_str = forward_args.join(", ");
         let forward_with_obs = if forward_args_str.is_empty() {
             obs_param.to_string()
@@ -1901,7 +1902,7 @@ impl<'a> RustEmitter<'a> {
                 format_tuple_str(&commit_pats),
             );
             for (i, sp) in w.staged_params.iter().enumerate() {
-                let pname = rust_ident(&sp.param_name);
+                let pname = rust_local_ident(&sp.param_name);
                 let _ = writeln!(self.out, "            if __vouch_commit_{i} {{");
                 let _ = writeln!(
                     self.out,
@@ -1987,7 +1988,7 @@ impl<'a> RustEmitter<'a> {
                 format_tuple_str(&commit_pats),
             );
             for (i, sp) in w.staged_params.iter().enumerate() {
-                let pname = rust_ident(&sp.param_name);
+                let pname = rust_local_ident(&sp.param_name);
                 let _ = writeln!(self.out, "            if __vouch_commit_{i} {{");
                 let _ = writeln!(
                     self.out,
@@ -2085,6 +2086,122 @@ impl<'a> RustEmitter<'a> {
         self.out.push_str("}\n");
     }
 
+    // The raw status leaves the wrapper unchanged, so a fallback must satisfy
+    // the public adapter as well as its own before any patch can be published.
+    fn emit_via_projection(
+        &mut self,
+        w: &VirWitnessWrapper,
+        via: &VirViaSpec,
+        staged_by_name: &BTreeMap<&str, VirIsolationMode>,
+        binding: &str,
+        indent: usize,
+    ) -> String {
+        let pad = indent_str(indent);
+        let has_staged = !w.staged_params.is_empty();
+        let mut buf = String::new();
+        self.push_scope();
+        for p in &w.params {
+            if let Some(&iso) = staged_by_name.get(p.name.as_str()) {
+                let kind = match iso {
+                    VirIsolationMode::DeltaMap => VarBindingKind::DeltaMapOwned,
+                    VirIsolationMode::CowStage => VarBindingKind::CowStageOwned,
+                };
+                self.bind_var_aliased(&p.name, stage_var_name(&p.name), kind, Some(p.ty.clone()));
+            } else {
+                let kind = match p.mode {
+                    VirPassMode::ByVal => VarBindingKind::Owned,
+                    VirPassMode::ByRef => VarBindingKind::SharedRef,
+                    VirPassMode::InOutMut => VarBindingKind::MutRef,
+                    VirPassMode::DeltaMapMut => VarBindingKind::DeltaMapMutRef,
+                    VirPassMode::CowStageMut => VarBindingKind::CowStageMutRef,
+                };
+                self.bind_var(&p.name, kind, Some(p.ty.clone()));
+            }
+        }
+        if via.ret_binder != "_" {
+            self.bind_var_aliased(
+                &via.ret_binder,
+                "__vouch_ret".to_string(),
+                VarBindingKind::Owned,
+                Some(w.ret_ty.clone()),
+            );
+        }
+
+        let scrut = if w.ret_ty.is_copy_scalar() {
+            "__vouch_ret".to_string()
+        } else {
+            "__vouch_ret.clone()".to_string()
+        };
+        let arm_pad = indent_str(indent + 1);
+        let body_pad = indent_str(indent + 2);
+        let inner_pad = indent_str(indent + 3);
+
+        let _ = writeln!(buf, "{pad}let {binding} = match {scrut} {{");
+        for arm in &via.arms {
+            self.push_scope();
+            let mut extra_guards = Vec::new();
+            let pat_code = self.emit_pattern(&arm.pattern, Some(&w.ret_ty), &mut extra_guards);
+            let pat_guard = if extra_guards.is_empty() {
+                String::new()
+            } else {
+                format!(" if {}", extra_guards.join(" && "))
+            };
+
+            let mut checks = Vec::new();
+            for fp in &arm.frame_preserved_params {
+                if staged_by_name.contains_key(fp.as_str()) {
+                    checks.push(format!("{}.equals_base()", stage_var_name(fp)));
+                }
+            }
+            if let Some(g) = &arm.guard {
+                let gcode = self.emit_expr_owned(g, indent + 2);
+                checks.push(format!("({gcode})"));
+            }
+
+            let obs_code = self.emit_expr_owned(&arm.obs_expr, indent + 3);
+            let some_val = if has_staged {
+                let flags: Vec<String> = w
+                    .staged_params
+                    .iter()
+                    .map(|sp| {
+                        if arm
+                            .exposed_inout_params
+                            .iter()
+                            .any(|ep| ep == &sp.param_name)
+                        {
+                            "true".to_string()
+                        } else {
+                            "false".to_string()
+                        }
+                    })
+                    .collect();
+                format!("Some(({obs_code}, {}))", format_tuple_str(&flags))
+            } else {
+                format!("Some({obs_code})")
+            };
+
+            if checks.is_empty() {
+                let _ = writeln!(buf, "{arm_pad}{pat_code}{pat_guard} => {some_val},");
+            } else {
+                let cond = checks.join(" && ");
+                let _ = writeln!(buf, "{arm_pad}{pat_code}{pat_guard} => {{");
+                let _ = writeln!(buf, "{body_pad}if {cond} {{");
+                let _ = writeln!(buf, "{inner_pad}{some_val}");
+                let _ = writeln!(buf, "{body_pad}}} else {{");
+                let _ = writeln!(buf, "{inner_pad}None");
+                let _ = writeln!(buf, "{body_pad}}}");
+                let _ = writeln!(buf, "{arm_pad}}},");
+            }
+            self.pop_scope();
+        }
+        let _ = writeln!(buf, "{arm_pad}#[allow(unreachable_patterns)]");
+        let _ = writeln!(buf, "{arm_pad}_ => None,");
+        let _ = writeln!(buf, "{pad}}};");
+        self.pop_scope();
+
+        buf
+    }
+
     fn emit_wrapper_attempt_block(
         &mut self,
         w: &VirWitnessWrapper,
@@ -2105,7 +2222,7 @@ impl<'a> RustEmitter<'a> {
         // 1. Open fresh read-only-borrowed isolation stages for every `inout` param.
         for sp in &w.staged_params {
             let sname = stage_var_name(&sp.param_name);
-            let pname = rust_ident(&sp.param_name);
+            let pname = rust_local_ident(&sp.param_name);
             match sp.isolation {
                 VirIsolationMode::DeltaMap => {
                     let _ = writeln!(
@@ -2130,7 +2247,7 @@ impl<'a> RustEmitter<'a> {
                 if staged_by_name.contains_key(p.name.as_str()) {
                     format!("&mut {}", stage_var_name(&p.name))
                 } else {
-                    rust_ident(&p.name)
+                    rust_local_ident(&p.name)
                 }
             })
             .collect();
@@ -2219,7 +2336,7 @@ impl<'a> RustEmitter<'a> {
                     witness_args.push(format!("{sname}.base()"));
                 }
             } else {
-                let pname = rust_ident(&p.name);
+                let pname = rust_local_ident(&p.name);
                 match (p.mode, w_mode) {
                     (VirPassMode::ByVal, VirPassMode::ByVal) => witness_args.push(pname),
                     (VirPassMode::ByVal, VirPassMode::ByRef) => {
@@ -2265,111 +2382,35 @@ impl<'a> RustEmitter<'a> {
 
         // 5. Emit AdapterOk (if `via` present) + witness check.
         if let Some(via) = via_opt {
-            self.push_scope();
-            for p in &w.params {
-                if let Some(&iso) = staged_by_name.get(p.name.as_str()) {
-                    let kind = match iso {
-                        VirIsolationMode::DeltaMap => VarBindingKind::DeltaMapOwned,
-                        VirIsolationMode::CowStage => VarBindingKind::CowStageOwned,
-                    };
-                    self.bind_var_aliased(
-                        &p.name,
-                        stage_var_name(&p.name),
-                        kind,
-                        Some(p.ty.clone()),
-                    );
-                } else {
-                    let kind = match p.mode {
-                        VirPassMode::ByVal => VarBindingKind::Owned,
-                        VirPassMode::ByRef => VarBindingKind::SharedRef,
-                        VirPassMode::InOutMut => VarBindingKind::MutRef,
-                        VirPassMode::DeltaMapMut => VarBindingKind::DeltaMapMutRef,
-                        VirPassMode::CowStageMut => VarBindingKind::CowStageMutRef,
-                    };
-                    self.bind_var(&p.name, kind, Some(p.ty.clone()));
-                }
-            }
-            if via.ret_binder != "_" {
-                self.bind_var_aliased(
-                    &via.ret_binder,
-                    "__vouch_ret".to_string(),
-                    VarBindingKind::Owned,
-                    Some(w.ret_ty.clone()),
-                );
-            }
-
-            let scrut = if w.ret_ty.is_copy_scalar() {
-                "__vouch_ret".to_string()
-            } else {
-                "__vouch_ret.clone()".to_string()
-            };
             let arm_pad = indent_str(indent + 1);
             let body_pad = indent_str(indent + 2);
             let inner_pad = indent_str(indent + 3);
 
-            let _ = writeln!(buf, "{pad}let __vouch_via_opt = match {scrut} {{");
-            for arm in &via.arms {
-                self.push_scope();
-                let mut extra_guards = Vec::new();
-                let pat_code = self.emit_pattern(&arm.pattern, Some(&w.ret_ty), &mut extra_guards);
-                let pat_guard = if extra_guards.is_empty() {
-                    String::new()
-                } else {
-                    format!(" if {}", extra_guards.join(" && "))
-                };
-
-                let mut checks = Vec::new();
-                for fp in &arm.frame_preserved_params {
-                    if staged_by_name.contains_key(fp.as_str()) {
-                        checks.push(format!("{}.equals_base()", stage_var_name(fp)));
-                    }
-                }
-                if let Some(g) = &arm.guard {
-                    let gcode = self.emit_expr_owned(g, indent + 2);
-                    checks.push(format!("({gcode})"));
-                }
-
-                let obs_code = self.emit_expr_owned(&arm.obs_expr, indent + 3);
-                let some_val = if has_staged {
-                    let flags: Vec<String> = w
-                        .staged_params
-                        .iter()
-                        .map(|sp| {
-                            if arm
-                                .exposed_inout_params
-                                .iter()
-                                .any(|ep| ep == &sp.param_name)
-                            {
-                                "true".to_string()
-                            } else {
-                                "false".to_string()
-                            }
-                        })
-                        .collect();
-                    format!("Some(({obs_code}, {}))", format_tuple_str(&flags))
-                } else {
-                    format!("Some({obs_code})")
-                };
-
-                if checks.is_empty() {
-                    let _ = writeln!(buf, "{arm_pad}{pat_code}{pat_guard} => {some_val},");
-                } else {
-                    let cond = checks.join(" && ");
-                    let _ = writeln!(buf, "{arm_pad}{pat_code}{pat_guard} => {{");
-                    let _ = writeln!(buf, "{body_pad}if {cond} {{");
-                    let _ = writeln!(buf, "{inner_pad}{some_val}");
-                    let _ = writeln!(buf, "{body_pad}}} else {{");
-                    let _ = writeln!(buf, "{inner_pad}None");
-                    let _ = writeln!(buf, "{body_pad}}}");
-                    let _ = writeln!(buf, "{arm_pad}}},");
-                }
-                self.pop_scope();
+            buf.push_str(&self.emit_via_projection(
+                w,
+                via,
+                &staged_by_name,
+                "__vouch_via_opt",
+                indent,
+            ));
+            if !is_candidate
+                && let Some(public) = &w.candidate_via
+                && public != via
+            {
+                buf.push_str(&self.emit_via_projection(
+                    w,
+                    public,
+                    &staged_by_name,
+                    "__vouch_public_via",
+                    indent,
+                ));
+                // Compare both the observed value and the per-parameter commit bits.
+                // None on either side takes the existing AdapterOkFailed path.
+                let _ = writeln!(
+                    buf,
+                    "{pad}let __vouch_via_opt = if __vouch_via_opt == __vouch_public_via {{ __vouch_public_via }} else {{ None }};"
+                );
             }
-            let _ = writeln!(buf, "{arm_pad}#[allow(unreachable_patterns)]");
-            let _ = writeln!(buf, "{arm_pad}_ => None,");
-            let _ = writeln!(buf, "{pad}}};");
-            self.pop_scope();
-
             let _ = writeln!(buf, "{pad}match __vouch_via_opt {{");
             let _ = writeln!(buf, "{arm_pad}None => {},", err_expr("AdapterOkFailed"));
             if has_staged {
@@ -2542,7 +2583,7 @@ fn format_tuple_str(items: &[String]) -> String {
 fn format_wrapper_params(params: &[vouch_vir::VirParam]) -> String {
     let mut parts = Vec::with_capacity(params.len());
     for p in params {
-        let pname = rust_ident(&p.name);
+        let pname = rust_local_ident(&p.name);
         let pty = format_type(&p.ty);
         match p.mode {
             VirPassMode::ByVal => parts.push(format!("{pname}: {pty}")),
@@ -2604,6 +2645,17 @@ fn emit_bigint_literal(s: &str) -> String {
 
 fn indent_str(level: usize) -> String {
     "    ".repeat(level)
+}
+
+// Local names with a double underscore can otherwise capture wrapper bindings,
+// stages and expression temporaries. Escape the entire prefix injectively,
+// including source names that already look escaped.
+fn rust_local_ident(name: &str) -> String {
+    if name.starts_with("__") {
+        format!("__vouch_user_{name}")
+    } else {
+        rust_ident(name)
+    }
 }
 
 fn rust_ident(name: &str) -> String {

@@ -10,3 +10,10 @@ workspace = true
 [dependencies]
 num-bigint.workspace = true
 num-traits.workspace = true
+
+[dev-dependencies]
+stats_alloc = "0.1.10"
+
+[[bench]]
+name = "delta_cost"
+harness = false

@@ -2,7 +2,19 @@
 
 对照 [实施计划](s2-k2-part1-implementation-plan.md) 和基线 `21600f8`，评审 [a2f8a35](https://github.com/PseudoPower/vouch/commit/a2f8a355c767acca82aee6af918f89ff4fed2c8e)。
 
-**建议暂缓验收。** T63–T65 均能签发 `CheckerSoundness` 证书，通过 `audit --no-cache --proof --cert`，并显示 `RuntimeChecked (ProvedChecker)`。实际编译执行生成的 Rust 后，两个包装函数接受违约值，另一个在返回拒绝时发布写入。小核验证的 VCL 命题本身成立，错误发生在把该命题用于运行时保证的环节。
+## 修复进展
+
+T63–T72 已修复并加入默认回归，保留 T73 作为正常回退的对照。下文记录评审版本的原始行为。
+
+- **包装与回退**　Rust 生成器为源码局部变量与内部临时变量分配不同的名字。回退与公开入口的 `via` 不同时，发布前要通过两套守卫与状态保持检查，且观察值和各参数的提交标志必须一致。失败时返回 `AdapterOkFailed` 并丢弃暂存状态。
+- **前端**　`E0216` 覆盖经过普通调用和闭包的策略环、`specs/` 对 `src/` 或 `verify/` 的反向依赖，以及自身或传递依赖带包装的 witness。当前还拒绝直接声明或从契约继承 `requires` 的 witness，因为候选的待检输出可能不满足其前提。
+- **证书和审计**　受保护目标的环境摘要绑定 SIR 策略及依赖，已有受保护目标的证书须重新签发。显式传入 `--cert` 会先检查证书，复核还需 `--proof`。同名 Law 的 checker 使用 `g::checker_soundness::law::ensures_0`，后置条件仍用 `g::checker_soundness::ensures_0`。
+- **裁决**　`expect_where` 超出预算返回退出码 3，跳过反例缩减，语料重放同样处理。新增 `DEC_PLAN_003` 覆盖两个付款方清空余额并汇入同一收款方，两种合法候选均需通过三条裁决。
+- **成本对照**　运行 `cargo bench --locked -p vouch-rt --bench delta_cost`，比较 10,000 个账户上每批 10 笔转账的快照、读写、比较和提交。独立进程统计 200 批的平均耗时、分配次数和字节数，分配量纳入断言，耗时仅作本机参考。
+
+## 原始评审结论
+
+**评审时建议暂缓验收。** T63–T65 均能签发 `CheckerSoundness` 证书，通过 `audit --no-cache --proof --cert`，并显示 `RuntimeChecked (ProvedChecker)`。实际编译执行生成的 Rust 后，两个包装函数接受违约值，另一个在返回拒绝时发布写入。小核验证的 VCL 命题本身成立，错误发生在把该命题用于运行时保证的环节。
 
 | 级别 | 回归 | 实际结果 |
 | --- | --- | --- |
@@ -133,7 +145,7 @@ pub total fn w(x: u64, y: u64) -> bool
 - `plan_canonical` 和 `plan_alt` 均通过两条 DEC 的 `check --kernel`。透支候选的 `check --kernel` 和 `falsify` 均在 `DEC_PLAN_001` 报错。清结算守恒和 plan checker 的证书均能重新签发并通过无缓存复核。
 - [T51 规模测试](https://github.com/PseudoPower/vouch/blob/a2f8a355c767acca82aee6af918f89ff4fed2c8e/crates/vouch-rt/src/delta.rs#L806-L884)覆盖触碰键数和克隆次数。[集成测试](https://github.com/PseudoPower/vouch/blob/a2f8a355c767acca82aee6af918f89ff4fed2c8e/crates/vouch-cli/tests/s2_k2_part1_matrix.rs#L70-L139)校验读写结果。尚缺计划 §3.3 要求的增量路径与整表克隆的耗时和分配量对照。示例包含 `DEC_PLAN_001/002`，未包含 §3.4 列出的 `DEC_PLAN_003`。
 
-T73 默认运行。T63–T72 断言修复后的行为，暂标 `#[ignore]`，修复后可逐项启用。在评审版本上，最后一条命令预期报告 1 项通过、10 项失败。
+在评审提交 `dc9b7fa` 上，最后一条命令预期报告 1 项通过、10 项失败。修复后默认执行全部 11 项。
 
 ```sh
 cargo fmt --all -- --check

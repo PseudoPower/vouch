@@ -5,7 +5,7 @@ use num_traits::{Signed, ToPrimitive};
 use serde::{Deserialize, Serialize};
 
 use crate::ast::*;
-use crate::span::{DiagCode, Diagnostic, Span};
+use crate::span::{DiagCode, Diagnostic, SourceMap, Span};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ContractId(pub u32);
@@ -466,6 +466,13 @@ struct CheckCtx<'a> {
 }
 
 pub fn resolve_and_typecheck(files: &[FileAst]) -> Result<TypedProgram, Vec<Diagnostic>> {
+    resolve_with_sources(files, None)
+}
+
+pub(crate) fn resolve_with_sources(
+    files: &[FileAst],
+    sources: Option<&SourceMap>,
+) -> Result<TypedProgram, Vec<Diagnostic>> {
     let mut checker = Checker::default();
     checker.collect_types(files);
     if !checker.diags.is_empty() {
@@ -476,7 +483,7 @@ pub fn resolve_and_typecheck(files: &[FileAst]) -> Result<TypedProgram, Vec<Diag
         return Err(checker.diags);
     }
     checker.check_bodies(files);
-    checker.check_verify_policies(files);
+    checker.check_verify_policies(files, sources);
     if !checker.diags.is_empty() {
         return Err(checker.diags);
     }
@@ -1316,7 +1323,8 @@ impl Checker {
         });
     }
 
-    fn check_verify_policies(&mut self, files: &[FileAst]) {
+    fn check_verify_policies(&mut self, files: &[FileAst], sources: Option<&SourceMap>) {
+        let mut references = BTreeMap::new();
         let fn_idx_by_id: BTreeMap<FnId, usize> = self
             .program
             .functions
@@ -1641,6 +1649,7 @@ impl Checker {
                     && fb_ok
                     && let (Some(witness_fn), Some(fallback_fn)) = (witness_fid, fallback_fid)
                 {
+                    references.insert(cand_fid, (witness_span, fallback_span));
                     self.program.functions[cand_idx].verify_policy = Some(TypedVerifyPolicy {
                         witness_fn,
                         fallback_fn,
@@ -1651,56 +1660,12 @@ impl Checker {
             }
         }
 
-        // Cycle detection across all `@verify` fallback edges (rejects indirect cycles a -> b -> a).
-        let fallback_edges: BTreeMap<FnId, (FnId, Span, String)> = self
-            .program
-            .functions
-            .iter()
-            .filter_map(|f| {
-                f.verify_policy
-                    .as_ref()
-                    .map(|p| (f.id, (p.fallback_fn, p.span, f.name.clone())))
-            })
-            .collect();
-
-        let mut reported_in_cycle: BTreeSet<FnId> = BTreeSet::new();
-        for (&start_id, (_, start_span, start_name)) in &fallback_edges {
-            if reported_in_cycle.contains(&start_id) {
-                continue;
-            }
-            let mut path = Vec::new();
-            let mut on_path = BTreeSet::new();
-            let mut cur = start_id;
-            while let Some(&(next_id, _, _)) = fallback_edges.get(&cur) {
-                if !on_path.insert(cur) {
-                    let cycle_start = path.iter().position(|&id| id == cur).unwrap_or(0);
-                    let cycle_nodes = &path[cycle_start..];
-                    if cycle_nodes.iter().any(|id| !reported_in_cycle.contains(id)) {
-                        for &node_id in cycle_nodes {
-                            reported_in_cycle.insert(node_id);
-                        }
-                        let cycle_names: Vec<&str> = cycle_nodes
-                            .iter()
-                            .filter_map(|id| fallback_edges.get(id).map(|(_, _, n)| n.as_str()))
-                            .collect();
-                        let (span, head_name) = fallback_edges
-                            .get(&cur)
-                            .map(|(_, s, n)| (*s, n.as_str()))
-                            .unwrap_or((*start_span, start_name.as_str()));
-                        self.diags.push(Diagnostic::new(
-                            DiagCode::E0216InvalidVerifyAttr,
-                            format!(
-                                "cyclic `@verify` fallback chain detected: {} -> {head_name}",
-                                cycle_names.join(" -> ")
-                            ),
-                            Some(span),
-                        ));
-                    }
-                    break;
-                }
-                path.push(cur);
-                cur = next_id;
-            }
+        if !references.is_empty() {
+            self.diags.extend(crate::verify::check_dependencies(
+                &self.program,
+                &references,
+                sources,
+            ));
         }
     }
 

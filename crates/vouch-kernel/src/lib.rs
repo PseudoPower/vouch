@@ -1228,6 +1228,7 @@ mod tests {
         let via_dec_eval_dirty_def = make_dec_eval_def(DefId(7), "via_dec_eval_dirty", DefId(3));
 
         let env = admit_env(&VclEnv {
+            source_policy_digest: None,
             structs: vec![VclStructDecl {
                 id: transfer_id,
                 name: "Transfer".to_string(),
@@ -3792,6 +3793,7 @@ mod tests {
         let opt_like_id = EnumId(1);
 
         let base_env = admit_env(&VclEnv {
+            source_policy_digest: None,
             structs: vec![VclStructDecl {
                 id: pair_id,
                 name: "Pair".to_string(),
@@ -5312,6 +5314,7 @@ mod tests {
         let v = VarId(4);
 
         let env = admit_env(&VclEnv {
+            source_policy_digest: None,
             structs: vec![VclStructDecl {
                 id: pair_id,
                 name: "Pair".to_string(),

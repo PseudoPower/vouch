@@ -1258,6 +1258,11 @@ pub fn admit_env(env: &VclEnv) -> Result<AdmittedEnv, KernelError> {
 
     let mut env_hasher = Sha256::new();
     env_hasher.update(VCL_VERSION.as_bytes());
+    if let Some(policy) = &env.source_policy_digest {
+        env_hasher.update(b":source-policy:");
+        env_hasher.update((policy.len() as u64).to_le_bytes());
+        env_hasher.update(policy.as_bytes());
+    }
     for (sid, s) in &reg.structs {
         env_hasher.update(b":S:");
         env_hasher.update(sid.0.to_le_bytes());
@@ -1281,6 +1286,7 @@ pub fn admit_env(env: &VclEnv) -> Result<AdmittedEnv, KernelError> {
     let env_digest = hex_encode(&env_hasher.finalize());
 
     Ok(AdmittedEnv {
+        source_policy_digest: env.source_policy_digest.clone(),
         structs: reg
             .structs
             .into_iter()

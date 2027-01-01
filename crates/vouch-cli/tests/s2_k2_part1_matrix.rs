@@ -440,6 +440,13 @@ fn t55_expect_where_multi_solution_and_t47_anti_self_reference() {
     ]);
     assert_eq!(c1, 0, "plan_canonical failed: {j1}");
     assert_eq!(c2, 0, "plan_alt failed: {j2}");
+    for report in [&j1, &j2] {
+        assert_eq!(
+            report["decision_verifications"].as_array().unwrap().len(),
+            3
+        );
+        assert_eq!(report["kernel_certificates"].as_array().unwrap().len(), 3);
+    }
     let r1 = j1["decision_verifications"][0]["sir_result"]
         .as_str()
         .unwrap();

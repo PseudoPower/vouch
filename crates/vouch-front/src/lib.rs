@@ -3,10 +3,13 @@ pub mod lexer;
 pub mod parser;
 pub mod sema;
 pub mod span;
+mod verify;
+
+pub use verify::collect_fn_callees;
 
 use ast::FileAst;
 use parser::Parser;
-use sema::{TypedProgram, resolve_and_typecheck};
+use sema::{TypedProgram, resolve_with_sources};
 use span::{Diagnostic, FileId, SourceMap};
 
 pub fn parse_source(file_id: FileId, src: &str) -> Result<FileAst, Diagnostic> {
@@ -34,6 +37,6 @@ pub fn check_sources(
         return (sm, Err(diags));
     }
 
-    let res = resolve_and_typecheck(&asts);
+    let res = resolve_with_sources(&asts, Some(&sm));
     (sm, res)
 }

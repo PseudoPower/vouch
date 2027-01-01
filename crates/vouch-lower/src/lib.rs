@@ -7,6 +7,7 @@ use vouch_front::ast::{
     BinOp, Determinism, EnumId as FrontEnumId, FnFlavor, ParamMode, QuantifierKind,
     StructId as FrontStructId, UnaryOp, ValType,
 };
+use vouch_front::collect_fn_callees;
 use vouch_front::sema::{
     CallTarget, FnId, FnRole, LocalId, TypedCallArg, TypedContainerOp, TypedExprKind,
     TypedMatchArm, TypedParam, TypedPattern, TypedStmt,
@@ -320,6 +321,10 @@ fn lower_function_env_inner(
 
     Ok(LoweredEnv {
         env: VclEnv {
+            source_policy_digest: target_fn
+                .verify_policy
+                .as_ref()
+                .map(|_| target_fn.semantic_digest.clone()),
             structs,
             enums,
             defs: all_defs,
@@ -892,6 +897,10 @@ fn lower_function_env_with_obligations_inner(
     Ok(LoweredTargetWithObligations {
         lowered: LoweredEnv {
             env: VclEnv {
+                source_policy_digest: target_fn
+                    .verify_policy
+                    .as_ref()
+                    .map(|_| target_fn.semantic_digest.clone()),
                 structs,
                 enums,
                 defs: all_defs,
@@ -2086,7 +2095,16 @@ impl<'a> LowerBuilder<'a> {
                 target_version: target_fn.version.clone(),
                 contract_name: contract.name.clone(),
                 contract_version: contract.version.clone(),
-                law_name: law.name.clone(),
+                // `ensures_N` is generated for postconditions. A source identifier
+                // cannot contain ::, so this escape is injective and keeps existing
+                // non-conflicting VPF paths and display IDs stable.
+                law_name: if law.name.strip_prefix("ensures_").is_some_and(|suffix| {
+                    !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+                }) {
+                    format!("law::{}", law.name)
+                } else {
+                    law.name.clone()
+                },
             },
             target_def: DefId(target_fn.id.0),
             goal,
@@ -7884,134 +7902,6 @@ fn collect_free_in_stmt(
         }
         TypedStmt::Expr { expr: e, .. } => {
             collect_free_in_expr(e, bound, inout_pack_locals, free_out);
-        }
-    }
-}
-
-fn collect_fn_callees(expr: &SirExpr, out: &mut Vec<FnId>) {
-    match &expr.kind {
-        TypedExprKind::IntLit(_)
-        | TypedExprKind::U64Lit(_)
-        | TypedExprKind::BoolLit(_)
-        | TypedExprKind::Local { .. }
-        | TypedExprKind::OptionNone { .. } => {}
-        TypedExprKind::TupleLit(xs)
-        | TypedExprKind::ListLit { items: xs, .. }
-        | TypedExprKind::StructLit { fields: xs, .. } => {
-            for x in xs {
-                collect_fn_callees(x, out);
-            }
-        }
-        TypedExprKind::MapLit { entries, .. } => {
-            for (k, v) in entries {
-                collect_fn_callees(k, out);
-                collect_fn_callees(v, out);
-            }
-        }
-        TypedExprKind::TupleProj { tuple: inner, .. }
-        | TypedExprKind::OptionSome { value: inner, .. }
-        | TypedExprKind::FieldProj { base: inner, .. }
-        | TypedExprKind::Unary { expr: inner, .. }
-        | TypedExprKind::Return { value: inner } => collect_fn_callees(inner, out),
-        TypedExprKind::EnumLit { payload, .. } => {
-            if let Some(p) = payload {
-                collect_fn_callees(p, out);
-            }
-        }
-        TypedExprKind::Binary { lhs, rhs, .. } => {
-            collect_fn_callees(lhs, out);
-            collect_fn_callees(rhs, out);
-        }
-        TypedExprKind::If {
-            cond,
-            then_branch,
-            else_branch,
-        } => {
-            collect_fn_callees(cond, out);
-            collect_fn_callees(then_branch, out);
-            if let Some(eb) = else_branch {
-                collect_fn_callees(eb, out);
-            }
-        }
-        TypedExprKind::Match { scrutinee, arms } => {
-            collect_fn_callees(scrutinee, out);
-            for a in arms {
-                if let Some(g) = &a.guard {
-                    collect_fn_callees(g, out);
-                }
-                collect_fn_callees(&a.body, out);
-            }
-        }
-        TypedExprKind::Call { target, args, .. } => {
-            if let CallTarget::Function(fid) = target {
-                out.push(*fid);
-            }
-            for a in args {
-                collect_fn_callees(&a.expr, out);
-            }
-        }
-        TypedExprKind::ContainerOp(cop) => match cop {
-            TypedContainerOp::ListLen(a)
-            | TypedContainerOp::ListIsEmpty(a)
-            | TypedContainerOp::ListSumInt(a)
-            | TypedContainerOp::MapLen(a)
-            | TypedContainerOp::MapKeys(a)
-            | TypedContainerOp::MapValues(a) => collect_fn_callees(a, out),
-            TypedContainerOp::ListGet { list: a, index: b }
-            | TypedContainerOp::ListContains { list: a, elem: b }
-            | TypedContainerOp::ListPush { list: a, elem: b }
-            | TypedContainerOp::MapContains { map: a, key: b }
-            | TypedContainerOp::MapGet { map: a, key: b }
-            | TypedContainerOp::MapRemove { map: a, key: b } => {
-                collect_fn_callees(a, out);
-                collect_fn_callees(b, out);
-            }
-            TypedContainerOp::MapInsert { map, key, val } => {
-                collect_fn_callees(map, out);
-                collect_fn_callees(key, out);
-                collect_fn_callees(val, out);
-            }
-            TypedContainerOp::ListMap { list, body, .. }
-            | TypedContainerOp::ListFilter { list, body, .. } => {
-                collect_fn_callees(list, out);
-                collect_fn_callees(body, out);
-            }
-            TypedContainerOp::ListFold {
-                list, init, body, ..
-            } => {
-                collect_fn_callees(list, out);
-                collect_fn_callees(init, out);
-                collect_fn_callees(body, out);
-            }
-            TypedContainerOp::MapMapValues { map, body, .. } => {
-                collect_fn_callees(map, out);
-                collect_fn_callees(body, out);
-            }
-        },
-        TypedExprKind::Quantifier { coll, body, .. } => {
-            collect_fn_callees(coll, out);
-            collect_fn_callees(body, out);
-        }
-        TypedExprKind::Block { stmts, tail } => {
-            collect_fn_callees_stmts(stmts, out);
-            if let Some(t) = tail {
-                collect_fn_callees(t, out);
-            }
-        }
-    }
-}
-
-fn collect_fn_callees_stmts(stmts: &[TypedStmt], out: &mut Vec<FnId>) {
-    for s in stmts {
-        match s {
-            TypedStmt::Let { value, .. } | TypedStmt::Assign { value, .. } => {
-                collect_fn_callees(value, out);
-            }
-            TypedStmt::For { iter, body, .. } => {
-                collect_fn_callees(iter, out);
-                collect_fn_callees_stmts(body, out);
-            }
-            TypedStmt::Expr { expr: e, .. } => collect_fn_callees(e, out),
         }
     }
 }

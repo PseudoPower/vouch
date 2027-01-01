@@ -385,6 +385,7 @@ proof_module standalone for settle_model {
 #[test]
 fn k1_2_malformed_proofs_json_roundtrip_still_rejected_by_kernel() {
     let env = admit_env(&VclEnv {
+        source_policy_digest: None,
         structs: vec![VclStructDecl {
             id: StructId(0),
             name: "Wrap".to_string(),
