@@ -1,0 +1,141 @@
+pub enum WitnessFailureKind {
+    AdapterOkFailed,
+    WitnessRejected,
+}
+
+pub struct WitnessAbortReason {
+    candidate_reason: WitnessFailureKind,
+    final_reason: WitnessFailureKind,
+}
+
+pub enum WitnessDecision {
+    CommitCandidate,
+    CommitFallbackAfterCandidateFail(WitnessFailureKind),
+    AbortBothFailed(WitnessAbortReason),
+}
+
+contract arbitrate_witness_spec(
+    cand_adapter_ok: bool,
+    cand_witness_ok: bool,
+    fb_adapter_ok: bool,
+    fb_witness_ok: bool,
+) -> WitnessDecision
+
+law cand_accepts_commits(fb_adapter_ok: bool, fb_witness_ok: bool) for arbitrate_witness_spec {
+    arbitrate_witness_spec(true, true, fb_adapter_ok, fb_witness_ok)
+        == WitnessDecision::CommitCandidate
+}
+
+law cand_adapter_fail_records_reason(cand_witness_ok: bool) for arbitrate_witness_spec {
+    arbitrate_witness_spec(false, cand_witness_ok, true, true)
+        == WitnessDecision::CommitFallbackAfterCandidateFail(WitnessFailureKind::AdapterOkFailed)
+}
+
+law cand_witness_fail_records_reason() for arbitrate_witness_spec {
+    arbitrate_witness_spec(true, false, true, true)
+        == WitnessDecision::CommitFallbackAfterCandidateFail(WitnessFailureKind::WitnessRejected)
+}
+
+law double_failure_never_commits_and_retains_final(
+    cand_adapter_ok: bool,
+    cand_witness_ok: bool,
+    fb_adapter_ok: bool,
+    fb_witness_ok: bool,
+) for arbitrate_witness_spec
+    requires (!cand_adapter_ok || !cand_witness_ok) && (!fb_adapter_ok || !fb_witness_ok)
+{
+    match arbitrate_witness_spec(cand_adapter_ok, cand_witness_ok, fb_adapter_ok, fb_witness_ok) {
+        WitnessDecision::AbortBothFailed(r) =>
+            r.final_reason == (if !fb_adapter_ok {
+                WitnessFailureKind::AdapterOkFailed
+            } else {
+                WitnessFailureKind::WitnessRejected
+            }),
+        _ => false,
+    }
+}
+
+law adapter_ok_precedes_witness_rejected(
+    fb_adapter_ok: bool,
+    fb_witness_ok: bool,
+) for arbitrate_witness_spec {
+    arbitrate_witness_spec(false, false, fb_adapter_ok, fb_witness_ok)
+        == arbitrate_witness_spec(false, true, fb_adapter_ok, fb_witness_ok)
+}
+
+pub total fn arbitrate_witness(
+    cand_adapter_ok: bool,
+    cand_witness_ok: bool,
+    fb_adapter_ok: bool,
+    fb_witness_ok: bool,
+) -> WitnessDecision
+    implements arbitrate_witness_spec
+{
+    if !cand_adapter_ok {
+        if !fb_adapter_ok {
+            WitnessDecision::AbortBothFailed(WitnessAbortReason {
+                candidate_reason: WitnessFailureKind::AdapterOkFailed,
+                final_reason: WitnessFailureKind::AdapterOkFailed,
+            })
+        } else if !fb_witness_ok {
+            WitnessDecision::AbortBothFailed(WitnessAbortReason {
+                candidate_reason: WitnessFailureKind::AdapterOkFailed,
+                final_reason: WitnessFailureKind::WitnessRejected,
+            })
+        } else {
+            WitnessDecision::CommitFallbackAfterCandidateFail(WitnessFailureKind::AdapterOkFailed)
+        }
+    } else if !cand_witness_ok {
+        if !fb_adapter_ok {
+            WitnessDecision::AbortBothFailed(WitnessAbortReason {
+                candidate_reason: WitnessFailureKind::WitnessRejected,
+                final_reason: WitnessFailureKind::AdapterOkFailed,
+            })
+        } else if !fb_witness_ok {
+            WitnessDecision::AbortBothFailed(WitnessAbortReason {
+                candidate_reason: WitnessFailureKind::WitnessRejected,
+                final_reason: WitnessFailureKind::WitnessRejected,
+            })
+        } else {
+            WitnessDecision::CommitFallbackAfterCandidateFail(WitnessFailureKind::WitnessRejected)
+        }
+    } else {
+        WitnessDecision::CommitCandidate
+    }
+}
+
+decision DEC_WFSM_COMMIT_CANDIDATE for arbitrate_witness_spec {
+    input: (true, true, false, false),
+    expect: WitnessDecision::CommitCandidate,
+    rationale: "Accepted candidate commits immediately regardless of fallback state",
+}
+
+decision DEC_WFSM_FALLBACK_ON_ADAPTER_PRECEDENCE for arbitrate_witness_spec {
+    input: (false, false, true, true),
+    expect: WitnessDecision::CommitFallbackAfterCandidateFail(WitnessFailureKind::AdapterOkFailed),
+    rationale: "AdapterOkFailed takes precedence over WitnessRejected when both fail on candidate",
+}
+
+decision DEC_WFSM_FALLBACK_ON_WITNESS_REJECT for arbitrate_witness_spec {
+    input: (true, false, true, true),
+    expect: WitnessDecision::CommitFallbackAfterCandidateFail(WitnessFailureKind::WitnessRejected),
+    rationale: "Candidate WitnessRejected triggers fallback and preserves candidate failure reason",
+}
+
+decision DEC_WFSM_ABORT_BOTH_FINAL_ADAPTER for arbitrate_witness_spec {
+    input: (true, false, false, false),
+    expect: WitnessDecision::AbortBothFailed(WitnessAbortReason {
+        candidate_reason: WitnessFailureKind::WitnessRejected,
+        final_reason: WitnessFailureKind::AdapterOkFailed,
+    }),
+    rationale: "Double failure aborts without committing and preserves both candidate and final AdapterOkFailed reason",
+}
+
+decision DEC_WFSM_ABORT_BOTH_FINAL_WITNESS for arbitrate_witness_spec {
+    input: (false, true, true, false),
+    expect: WitnessDecision::AbortBothFailed(WitnessAbortReason {
+        candidate_reason: WitnessFailureKind::AdapterOkFailed,
+        final_reason: WitnessFailureKind::WitnessRejected,
+    }),
+    rationale: "Double failure aborts without committing and preserves candidate AdapterOkFailed plus final WitnessRejected reason",
+}

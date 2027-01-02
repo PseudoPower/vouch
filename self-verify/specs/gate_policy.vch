@@ -1,0 +1,201 @@
+pub enum LayerKind {
+    Specs,
+    Witnesses,
+    Src,
+    Other,
+}
+
+pub enum EvidenceKind {
+    Proved,
+    ProvedClosed,
+    RuntimeCheckedProvedChecker,
+    RuntimeCheckedAdapterOk,
+    RuntimeCheckedUnproved,
+    BoundedVerified,
+    Tested,
+    Falsified,
+    Unknown,
+}
+
+pub enum AllowEvidence {
+    Proved,
+    ProvedClosed,
+    RuntimeCheckedProvedChecker,
+    RuntimeCheckedAdapterOk,
+    RuntimeCheckedUnproved,
+    BoundedVerified,
+    Tested,
+    UnknownAllowed,
+}
+
+contract is_forbidden_dep_spec(from_layer: LayerKind, to_layer: LayerKind) -> bool
+
+law specs_cannot_depend_on_src() for is_forbidden_dep_spec {
+    is_forbidden_dep_spec(LayerKind::Specs, LayerKind::Src) == true
+}
+
+law specs_cannot_depend_on_witnesses() for is_forbidden_dep_spec {
+    is_forbidden_dep_spec(LayerKind::Specs, LayerKind::Witnesses) == true
+}
+
+law witnesses_cannot_depend_on_src() for is_forbidden_dep_spec {
+    is_forbidden_dep_spec(LayerKind::Witnesses, LayerKind::Src) == true
+}
+
+law src_and_other_never_forbidden(to_layer: LayerKind) for is_forbidden_dep_spec {
+    !is_forbidden_dep_spec(LayerKind::Src, to_layer)
+        && !is_forbidden_dep_spec(LayerKind::Other, to_layer)
+}
+
+law same_layer_never_forbidden(from_layer: LayerKind, to_layer: LayerKind) for is_forbidden_dep_spec
+    requires from_layer == to_layer
+{
+    is_forbidden_dep_spec(from_layer, to_layer) == false
+}
+
+pub total fn is_forbidden_dep(from_layer: LayerKind, to_layer: LayerKind) -> bool
+    implements is_forbidden_dep_spec
+{
+    match from_layer {
+        LayerKind::Specs => match to_layer {
+            LayerKind::Src => true,
+            LayerKind::Witnesses => true,
+            _ => false,
+        },
+        LayerKind::Witnesses => match to_layer {
+            LayerKind::Src => true,
+            _ => false,
+        },
+        LayerKind::Src => false,
+        LayerKind::Other => false,
+    }
+}
+
+contract allow_matches_spec(allow: AllowEvidence, observed: EvidenceKind) -> bool
+
+law falsified_never_matched(allow: AllowEvidence) for allow_matches_spec {
+    allow_matches_spec(allow, EvidenceKind::Falsified) == false
+}
+
+law unproved_never_matches_proved(observed: EvidenceKind) for allow_matches_spec
+    requires observed != EvidenceKind::Proved
+{
+    allow_matches_spec(AllowEvidence::Proved, observed) == false
+}
+
+law unknown_only_matches_unknown_allowed(allow: AllowEvidence) for allow_matches_spec
+    requires allow != AllowEvidence::UnknownAllowed
+{
+    allow_matches_spec(allow, EvidenceKind::Unknown) == false
+}
+
+pub total fn allow_matches(allow: AllowEvidence, observed: EvidenceKind) -> bool
+    implements allow_matches_spec
+{
+    match (allow, observed) {
+        (AllowEvidence::Proved, EvidenceKind::Proved) => true,
+        (AllowEvidence::ProvedClosed, EvidenceKind::ProvedClosed) => true,
+        (AllowEvidence::RuntimeCheckedProvedChecker, EvidenceKind::RuntimeCheckedProvedChecker) => true,
+        (AllowEvidence::RuntimeCheckedAdapterOk, EvidenceKind::RuntimeCheckedAdapterOk) => true,
+        (AllowEvidence::RuntimeCheckedUnproved, EvidenceKind::RuntimeCheckedUnproved) => true,
+        (AllowEvidence::BoundedVerified, EvidenceKind::BoundedVerified) => true,
+        (AllowEvidence::Tested, EvidenceKind::Tested) => true,
+        (AllowEvidence::UnknownAllowed, EvidenceKind::Unknown) => true,
+        _ => false,
+    }
+}
+
+contract gate_satisfied_spec(
+    globally_blocked_by_falsified: bool,
+    observed: List<EvidenceKind>,
+    allowed: List<AllowEvidence>,
+) -> bool
+
+law falsified_blocks_gate(
+    observed: List<EvidenceKind>,
+    allowed: List<AllowEvidence>,
+) for gate_satisfied_spec {
+    gate_satisfied_spec(true, observed, allowed) == false
+}
+
+law empty_observed_fails(
+    blocked: bool,
+    allowed: List<AllowEvidence>,
+) for gate_satisfied_spec {
+    gate_satisfied_spec(blocked, [], allowed) == false
+}
+
+law falsified_observed_never_satisfies(
+    blocked: bool,
+    allowed: List<AllowEvidence>,
+) for gate_satisfied_spec {
+    gate_satisfied_spec(blocked, [EvidenceKind::Falsified], allowed) == false
+}
+
+pub total fn gate_satisfied(
+    globally_blocked_by_falsified: bool,
+    observed: List<EvidenceKind>,
+    allowed: List<AllowEvidence>,
+) -> bool
+    implements gate_satisfied_spec
+{
+    if globally_blocked_by_falsified {
+        return false;
+    }
+    for ev in observed {
+        for al in allowed {
+            if allow_matches(al, ev) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+decision DEC_GP_SPECS_FORBIDS_SRC for is_forbidden_dep_spec {
+    input: (LayerKind::Specs, LayerKind::Src),
+    expect: true,
+    rationale: "Specs layer must not depend on Src layer",
+}
+
+decision DEC_GP_SRC_ALLOWS_SPECS for is_forbidden_dep_spec {
+    input: (LayerKind::Src, LayerKind::Specs),
+    expect: false,
+    rationale: "Src layer may depend on Specs layer",
+}
+
+decision DEC_GP_ALLOW_PROVED_MATCHES_PROVED for allow_matches_spec {
+    input: (AllowEvidence::Proved, EvidenceKind::Proved),
+    expect: true,
+    rationale: "AllowEvidence::Proved matches EvidenceKind::Proved",
+}
+
+decision DEC_GP_ALLOW_PROVED_REJECTS_BOUNDED for allow_matches_spec {
+    input: (AllowEvidence::Proved, EvidenceKind::BoundedVerified),
+    expect: false,
+    rationale: "Non-hierarchical gate policy rejects BoundedVerified when only Proved is allowed",
+}
+
+decision DEC_GP_ALLOW_UNKNOWN_ALLOWED_MATCHES_UNKNOWN for allow_matches_spec {
+    input: (AllowEvidence::UnknownAllowed, EvidenceKind::Unknown),
+    expect: true,
+    rationale: "UnknownAllowed matches Unknown evidence",
+}
+
+decision DEC_GP_FALSIFIED_BLOCKS_EVEN_WITH_PROVED for gate_satisfied_spec {
+    input: (true, [EvidenceKind::Proved], [AllowEvidence::Proved]),
+    expect: false,
+    rationale: "Global Falsified flag blocks the gate even when Proved evidence is observed",
+}
+
+decision DEC_GP_PROVED_SATISFIES_PROVED for gate_satisfied_spec {
+    input: (false, [EvidenceKind::Proved], [AllowEvidence::Proved]),
+    expect: true,
+    rationale: "Unblocked Proved observation satisfies AllowEvidence::Proved gate",
+}
+
+decision DEC_GP_TESTED_REJECTED_BY_PROVED for gate_satisfied_spec {
+    input: (false, [EvidenceKind::Tested], [AllowEvidence::Proved]),
+    expect: false,
+    rationale: "Tested observation does not satisfy a gate that only allows Proved",
+}

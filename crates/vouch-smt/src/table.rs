@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
+use vouch_self_core::smt_verify as self_smt_verify;
 
 use crate::cdcl::{CnfFormula, Lit, SatResult, SolverBudget, SolverStats, Var, solve_cnf};
 use crate::smtlib::{SmtRunOutcome, emit_smt2, emit_smt2_with_blocking, run_smtlib_solver};
@@ -268,42 +269,52 @@ fn encode_cross_constraint(
 /// Verifies that a candidate behavior table satisfies every single-point domain and cross-input
 /// constraint in `problem`.
 pub fn verify_table_solution(problem: &BehaviorTableProblem, table: &[usize]) -> bool {
-    if table.len() != problem.num_inputs {
-        return false;
-    }
-    let allowed_per_input = normalized_allowed_outputs(problem);
-    for (i, &y) in table.iter().enumerate() {
-        if allowed_per_input[i].binary_search(&y).is_err() {
-            return false;
-        }
-    }
-    for constraint in &problem.cross_constraints {
-        match constraint {
+    let num_inputs = vouch_rt::Int::from(problem.num_inputs);
+    let allowed_outputs: Vec<Vec<vouch_rt::Int>> = (0..problem.num_inputs)
+        .map(|i| {
+            problem
+                .allowed_outputs
+                .get(i)
+                .map(|ys| ys.iter().map(|&y| vouch_rt::Int::from(y)).collect())
+                .unwrap_or_default()
+        })
+        .collect();
+    let cross_constraints: Vec<self_smt_verify::CrossConstraintSpec> = problem
+        .cross_constraints
+        .iter()
+        .map(|constraint| match constraint {
             CrossConstraint::EqualOutputs { a, b } => {
-                if let (Some(&va), Some(&vb)) = (table.get(*a), table.get(*b))
-                    && va != vb
-                {
-                    return false;
-                }
+                self_smt_verify::CrossConstraintSpec::EqualOutputs((
+                    vouch_rt::Int::from(*a),
+                    vouch_rt::Int::from(*b),
+                ))
             }
             CrossConstraint::NotEqualOutputs { a, b } => {
-                if let (Some(&va), Some(&vb)) = (table.get(*a), table.get(*b))
-                    && va == vb
-                {
-                    return false;
-                }
+                self_smt_verify::CrossConstraintSpec::NotEqualOutputs((
+                    vouch_rt::Int::from(*a),
+                    vouch_rt::Int::from(*b),
+                ))
             }
             CrossConstraint::DisallowedCombo { assignments } => {
-                if assignments
-                    .iter()
-                    .all(|&(i, y)| table.get(i).copied() == Some(y))
-                {
-                    return false;
-                }
+                self_smt_verify::CrossConstraintSpec::DisallowedCombo(
+                    assignments
+                        .iter()
+                        .map(|&(i, y)| self_smt_verify::TableAssignmentSpec {
+                            input_idx: vouch_rt::Int::from(i),
+                            output_idx: vouch_rt::Int::from(y),
+                        })
+                        .collect(),
+                )
             }
-        }
-    }
-    true
+        })
+        .collect();
+    let table_vec: Vec<vouch_rt::Int> = table.iter().map(|&y| vouch_rt::Int::from(y)).collect();
+    self_smt_verify::verify_table_solution(
+        &num_inputs,
+        &allowed_outputs,
+        &cross_constraints,
+        &table_vec,
+    )
 }
 
 fn decode_table(encoded: &EncodedBehaviorTable, model: &[bool]) -> Vec<usize> {

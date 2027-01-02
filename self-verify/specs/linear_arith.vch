@@ -1,0 +1,298 @@
+pub type CoeffMap = Map<u64, Int>
+
+pub struct AffineForm {
+    coeffs: CoeffMap,
+    constant: Int,
+}
+
+pub enum LinearConstraint {
+    EqZero(AffineForm),
+    GeZero(AffineForm),
+}
+
+pub struct WeightedConstraint {
+    constraint: LinearConstraint,
+    weight: Int,
+}
+
+pub enum FarkasVerdict {
+    Valid,
+    NegativeWeightOnInequality,
+    NonLinearGoal,
+    InequalityUsedForEqualityGoal,
+    NonZeroResidual,
+}
+
+pub total fn add_scaled(acc: AffineForm, other: AffineForm, factor: Int) -> AffineForm {
+    if factor == 0 {
+        return acc;
+    }
+    if other.coeffs.len() == 0 {
+        return AffineForm {
+            coeffs: acc.coeffs,
+            constant: acc.constant + other.constant * factor,
+        };
+    }
+    let mut coeffs = acc.coeffs;
+    for (k, v) in other.coeffs {
+        let delta = v * factor;
+        if delta != 0 {
+            let prev = match coeffs.get(k) {
+                Some(p) => p,
+                None => 0,
+            };
+            let next = prev + delta;
+            if next == 0 {
+                coeffs.remove(k);
+            } else {
+                coeffs.set(k, next);
+            }
+        }
+    }
+    AffineForm {
+        coeffs: coeffs,
+        constant: acc.constant + other.constant * factor,
+    }
+}
+
+pub total fn head_is_neg_ineq(hyps: List<WeightedConstraint>) -> bool {
+    for wh in hyps {
+        return match wh.constraint {
+            LinearConstraint::GeZero(_) => wh.weight < 0,
+            LinearConstraint::EqZero(_) => false,
+        };
+    }
+    false
+}
+
+pub total fn all_zero_weight_ineqs(hyps: List<WeightedConstraint>) -> bool {
+    let mut any_seen = false;
+    for wh in hyps {
+        any_seen = true;
+        match wh.constraint {
+            LinearConstraint::EqZero(_) => return false,
+            LinearConstraint::GeZero(_) => {
+                if wh.weight != 0 {
+                    return false;
+                }
+            }
+        }
+    }
+    any_seen
+}
+
+pub total fn single_neg_const_ineq(hyps: List<WeightedConstraint>) -> bool {
+    let mut seen = false;
+    let mut ok = false;
+    for wh in hyps {
+        if seen {
+            return false;
+        }
+        seen = true;
+        ok = match wh.constraint {
+            LinearConstraint::GeZero(f) => f.coeffs.len() == 0 && f.constant < 0 && wh.weight == 1,
+            LinearConstraint::EqZero(_) => false,
+        };
+    }
+    ok
+}
+
+contract check_farkas_cert_spec(
+    weighted_hyps: List<WeightedConstraint>,
+    goal: Option<LinearConstraint>,
+) -> FarkasVerdict
+
+law negative_weight_on_ineq_rejected(
+    weighted_hyps: List<WeightedConstraint>,
+    goal: Option<LinearConstraint>,
+) for check_farkas_cert_spec
+    requires head_is_neg_ineq(weighted_hyps)
+{
+    check_farkas_cert_spec(weighted_hyps, goal) == FarkasVerdict::NegativeWeightOnInequality
+}
+
+law zero_hyp_non_contradiction_ineq_valid(
+    goal: Option<LinearConstraint>,
+) for check_farkas_cert_spec
+    requires match goal {
+        Some(lc) => match lc {
+            LinearConstraint::GeZero(f) => f.coeffs.len() == 0 && f.constant >= 0,
+            LinearConstraint::EqZero(_) => false,
+        },
+        None => false,
+    }
+{
+    check_farkas_cert_spec([], goal) == FarkasVerdict::Valid
+}
+
+law zero_hyp_negative_ineq_rejected(
+    goal: Option<LinearConstraint>,
+) for check_farkas_cert_spec
+    requires match goal {
+        Some(lc) => match lc {
+            LinearConstraint::GeZero(f) => f.coeffs.len() == 0 && f.constant < 0,
+            LinearConstraint::EqZero(_) => false,
+        },
+        None => false,
+    }
+{
+    check_farkas_cert_spec([], goal) == FarkasVerdict::NonZeroResidual
+}
+
+law equality_goal_rejects_ineq_hyps(
+    weighted_hyps: List<WeightedConstraint>,
+    goal: Option<LinearConstraint>,
+) for check_farkas_cert_spec
+    requires all_zero_weight_ineqs(weighted_hyps)
+        && match goal {
+            Some(lc) => match lc {
+                LinearConstraint::EqZero(_) => true,
+                LinearConstraint::GeZero(_) => false,
+            },
+            None => false,
+        }
+{
+    check_farkas_cert_spec(weighted_hyps, goal) == FarkasVerdict::InequalityUsedForEqualityGoal
+}
+
+law nonlinear_goal_rejected_without_contradiction() for check_farkas_cert_spec {
+    check_farkas_cert_spec([], None) == FarkasVerdict::NonLinearGoal
+}
+
+law farkas_contradiction_ignores_nonlinear_goal(
+    weighted_hyps: List<WeightedConstraint>,
+) for check_farkas_cert_spec
+    requires single_neg_const_ineq(weighted_hyps)
+{
+    check_farkas_cert_spec(weighted_hyps, None) == FarkasVerdict::Valid
+}
+
+pub total fn check_farkas_cert(
+    weighted_hyps: List<WeightedConstraint>,
+    goal: Option<LinearConstraint>,
+) -> FarkasVerdict
+    implements check_farkas_cert_spec
+{
+    let mut comb = AffineForm { coeffs: CoeffMap {}, constant: 0 };
+    let mut all_eq = true;
+    for wh in weighted_hyps {
+        match wh.constraint {
+            LinearConstraint::EqZero(form) => {
+                comb = add_scaled(comb, form, wh.weight);
+            }
+            LinearConstraint::GeZero(form) => {
+                if wh.weight < 0 {
+                    return FarkasVerdict::NegativeWeightOnInequality;
+                }
+                all_eq = false;
+                comb = add_scaled(comb, form, wh.weight);
+            }
+        }
+    }
+    if comb.coeffs.len() == 0 && (comb.constant < 0 || (all_eq && comb.constant != 0)) {
+        return FarkasVerdict::Valid;
+    }
+    match goal {
+        None => FarkasVerdict::NonLinearGoal,
+        Some(gc) => match gc {
+            LinearConstraint::EqZero(g) => {
+                if !all_eq {
+                    return FarkasVerdict::InequalityUsedForEqualityGoal;
+                }
+                let diff = add_scaled(g, comb, -1);
+                if diff.coeffs.len() == 0 && diff.constant == 0 {
+                    FarkasVerdict::Valid
+                } else {
+                    FarkasVerdict::NonZeroResidual
+                }
+            }
+            LinearConstraint::GeZero(g) => {
+                let diff = add_scaled(g, comb, -1);
+                if diff.coeffs.len() == 0 && diff.constant >= 0 {
+                    FarkasVerdict::Valid
+                } else {
+                    FarkasVerdict::NonZeroResidual
+                }
+            }
+        },
+    }
+}
+
+decision DEC_LA_VALID_INEQ_COMBINATION for check_farkas_cert_spec {
+    input: (
+        [
+            WeightedConstraint {
+                constraint: LinearConstraint::GeZero(AffineForm { coeffs: CoeffMap { 0u64: 1 }, constant: -1 }),
+                weight: 1,
+            },
+            WeightedConstraint {
+                constraint: LinearConstraint::GeZero(AffineForm { coeffs: CoeffMap { 0u64: -1 }, constant: 5 }),
+                weight: 1,
+            },
+        ],
+        Some(LinearConstraint::GeZero(AffineForm { coeffs: CoeffMap {}, constant: 4 })),
+    ),
+    expect: FarkasVerdict::Valid,
+    rationale: "Cancelling x - 1 >= 0 and -x + 5 >= 0 proves 4 >= 0 and drops cancelled atom key",
+}
+
+decision DEC_LA_NEGATIVE_WEIGHT_REJECTED for check_farkas_cert_spec {
+    input: (
+        [
+            WeightedConstraint {
+                constraint: LinearConstraint::GeZero(AffineForm { coeffs: CoeffMap { 0u64: 1 }, constant: 0 }),
+                weight: -1,
+            },
+        ],
+        Some(LinearConstraint::GeZero(AffineForm { coeffs: CoeffMap { 0u64: -1 }, constant: 0 })),
+    ),
+    expect: FarkasVerdict::NegativeWeightOnInequality,
+    rationale: "Negative Farkas weight on inequality hypothesis is unsound and rejected",
+}
+
+decision DEC_LA_FARKAS_CONTRADICTION_WITH_NONE_GOAL for check_farkas_cert_spec {
+    input: (
+        [
+            WeightedConstraint {
+                constraint: LinearConstraint::GeZero(AffineForm { coeffs: CoeffMap { 0u64: 1 }, constant: -1 }),
+                weight: 1,
+            },
+            WeightedConstraint {
+                constraint: LinearConstraint::GeZero(AffineForm { coeffs: CoeffMap { 0u64: -1 }, constant: 0 }),
+                weight: 1,
+            },
+        ],
+        None,
+    ),
+    expect: FarkasVerdict::Valid,
+    rationale: "Farkas contradiction (-1 >= 0) succeeds even when goal is non-linear (None)",
+}
+
+decision DEC_LA_NONLINEAR_GOAL_WITHOUT_CONTRADICTION for check_farkas_cert_spec {
+    input: ([], None),
+    expect: FarkasVerdict::NonLinearGoal,
+    rationale: "Non-linear goal without Farkas contradiction is rejected",
+}
+
+decision DEC_LA_INEQ_FOR_EQ_GOAL for check_farkas_cert_spec {
+    input: (
+        [
+            WeightedConstraint {
+                constraint: LinearConstraint::GeZero(AffineForm { coeffs: CoeffMap { 0u64: 1 }, constant: 0 }),
+                weight: 1,
+            },
+        ],
+        Some(LinearConstraint::EqZero(AffineForm { coeffs: CoeffMap { 0u64: 1 }, constant: 0 })),
+    ),
+    expect: FarkasVerdict::InequalityUsedForEqualityGoal,
+    rationale: "Equality goal cannot rely on inequality hypotheses without contradiction",
+}
+
+decision DEC_LA_NONZERO_RESIDUAL for check_farkas_cert_spec {
+    input: (
+        [],
+        Some(LinearConstraint::EqZero(AffineForm { coeffs: CoeffMap {}, constant: 1 })),
+    ),
+    expect: FarkasVerdict::NonZeroResidual,
+    rationale: "Non-zero equality residual is rejected",
+}

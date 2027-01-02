@@ -9,6 +9,8 @@ workspace = true
 
 [dependencies]
 serde.workspace = true
+vouch-self-core.workspace = true
+vouch-rt.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

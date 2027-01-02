@@ -1,0 +1,11 @@
+[package]
+name = "vouch-self-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+vouch-rt.workspace = true

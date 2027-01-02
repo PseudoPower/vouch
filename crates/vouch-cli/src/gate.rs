@@ -33,6 +33,7 @@ use vouch_sir::{DecisionCase, DecisionExpect, SirFunction, SirModule, compile};
 
 use crate::domain::load_toml_domains;
 use crate::{CliOutcome, OutputFormat, sir_to_vcl_val_in_module, verify_certificate_binding};
+use vouch_self_core::gate_policy as self_gate_policy;
 
 pub const CERTS_LOCK_SCHEMA: &str = "vouch-certs-lock-v1";
 
@@ -80,6 +81,28 @@ pub enum EvidenceKind {
     Unknown,
 }
 
+impl EvidenceKind {
+    fn to_self_core(self) -> self_gate_policy::EvidenceKind {
+        match self {
+            EvidenceKind::Proved => self_gate_policy::EvidenceKind::Proved,
+            EvidenceKind::ProvedClosed => self_gate_policy::EvidenceKind::ProvedClosed,
+            EvidenceKind::RuntimeCheckedProvedChecker => {
+                self_gate_policy::EvidenceKind::RuntimeCheckedProvedChecker
+            }
+            EvidenceKind::RuntimeCheckedAdapterOk => {
+                self_gate_policy::EvidenceKind::RuntimeCheckedAdapterOk
+            }
+            EvidenceKind::RuntimeCheckedUnproved => {
+                self_gate_policy::EvidenceKind::RuntimeCheckedUnproved
+            }
+            EvidenceKind::BoundedVerified => self_gate_policy::EvidenceKind::BoundedVerified,
+            EvidenceKind::Tested => self_gate_policy::EvidenceKind::Tested,
+            EvidenceKind::Falsified => self_gate_policy::EvidenceKind::Falsified,
+            EvidenceKind::Unknown => self_gate_policy::EvidenceKind::Unknown,
+        }
+    }
+}
+
 impl fmt::Display for EvidenceKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let s = match self {
@@ -111,30 +134,28 @@ pub enum AllowEvidence {
 }
 
 impl AllowEvidence {
+    fn to_self_core(self) -> self_gate_policy::AllowEvidence {
+        match self {
+            AllowEvidence::Proved => self_gate_policy::AllowEvidence::Proved,
+            AllowEvidence::ProvedClosed => self_gate_policy::AllowEvidence::ProvedClosed,
+            AllowEvidence::RuntimeCheckedProvedChecker => {
+                self_gate_policy::AllowEvidence::RuntimeCheckedProvedChecker
+            }
+            AllowEvidence::RuntimeCheckedAdapterOk => {
+                self_gate_policy::AllowEvidence::RuntimeCheckedAdapterOk
+            }
+            AllowEvidence::RuntimeCheckedUnproved => {
+                self_gate_policy::AllowEvidence::RuntimeCheckedUnproved
+            }
+            AllowEvidence::BoundedVerified => self_gate_policy::AllowEvidence::BoundedVerified,
+            AllowEvidence::Tested => self_gate_policy::AllowEvidence::Tested,
+            AllowEvidence::UnknownAllowed => self_gate_policy::AllowEvidence::UnknownAllowed,
+        }
+    }
+
+    #[allow(dead_code)]
     fn matches(self, observed: EvidenceKind) -> bool {
-        matches!(
-            (self, observed),
-            (AllowEvidence::Proved, EvidenceKind::Proved)
-                | (AllowEvidence::ProvedClosed, EvidenceKind::ProvedClosed)
-                | (
-                    AllowEvidence::RuntimeCheckedProvedChecker,
-                    EvidenceKind::RuntimeCheckedProvedChecker,
-                )
-                | (
-                    AllowEvidence::RuntimeCheckedAdapterOk,
-                    EvidenceKind::RuntimeCheckedAdapterOk,
-                )
-                | (
-                    AllowEvidence::RuntimeCheckedUnproved,
-                    EvidenceKind::RuntimeCheckedUnproved,
-                )
-                | (
-                    AllowEvidence::BoundedVerified,
-                    EvidenceKind::BoundedVerified
-                )
-                | (AllowEvidence::Tested, EvidenceKind::Tested)
-                | (AllowEvidence::UnknownAllowed, EvidenceKind::Unknown)
-        )
+        self_gate_policy::allow_matches(&self.to_self_core(), &observed.to_self_core())
     }
 }
 
@@ -1569,12 +1590,19 @@ fn audit_layout(
     Ok(violations)
 }
 
-fn is_forbidden_dep(from_layer: Layer, to_layer: Layer) -> bool {
-    match from_layer {
-        Layer::Specs => matches!(to_layer, Layer::Src | Layer::Witnesses),
-        Layer::Witnesses => matches!(to_layer, Layer::Src),
-        Layer::Src | Layer::Other => false,
+impl Layer {
+    fn to_self_core(self) -> self_gate_policy::LayerKind {
+        match self {
+            Layer::Specs => self_gate_policy::LayerKind::Specs,
+            Layer::Witnesses => self_gate_policy::LayerKind::Witnesses,
+            Layer::Src => self_gate_policy::LayerKind::Src,
+            Layer::Other => self_gate_policy::LayerKind::Other,
+        }
     }
+}
+
+fn is_forbidden_dep(from_layer: Layer, to_layer: Layer) -> bool {
+    self_gate_policy::is_forbidden_dep(&from_layer.to_self_core(), &to_layer.to_self_core())
 }
 
 struct LayoutEndpoint<'a> {
@@ -3394,13 +3422,18 @@ fn evaluate_gate_rule(
 
     let make_res =
         |primary: EvidenceKind, observed: Vec<EvidenceKind>, detail: String, deps: Vec<String>| {
-            let satisfied = if state.globally_blocked_by_falsified {
-                false
-            } else {
-                observed
-                    .iter()
-                    .any(|&ev| gate.allow_evidence.iter().any(|al| al.matches(ev)))
-            };
+            let observed_core: Vec<self_gate_policy::EvidenceKind> =
+                observed.iter().map(|ev| ev.to_self_core()).collect();
+            let allowed_core: Vec<self_gate_policy::AllowEvidence> = gate
+                .allow_evidence
+                .iter()
+                .map(|al| al.to_self_core())
+                .collect();
+            let satisfied = self_gate_policy::gate_satisfied(
+                state.globally_blocked_by_falsified,
+                &observed_core,
+                &allowed_core,
+            );
             GateResult {
                 target: state.target_name.clone(),
                 property: gate.property.clone(),

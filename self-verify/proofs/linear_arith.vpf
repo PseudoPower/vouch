@@ -1,0 +1,546 @@
+proof_module linear_arith_proofs for check_farkas_cert {
+    lemma all_zero_weight_tail_inv(t: List<WeightedConstraint>):
+        ((match fold_until(t, true, @lifted(for_step, 3), []) {
+            Return(r) => r,
+            Continue(s) => s,
+        }) == true)
+        ==> (fold_until(t, (AffineForm((Map{} : Map<u64, Int>), 0), false), @lifted(for_step, 1), [])
+             == Continue((AffineForm((Map{} : Map<u64, Int>), 0), false)))
+    by {
+        list_induct t {
+            base => {
+                intro h_ok;
+                reduce;
+                refl;
+            }
+            step (h, rest, ih) => {
+                intro h_ok;
+                reduce_hyp h_ok;
+                unfold @lifted(for_step, 3)(true, h) in h_ok;
+                reduce_hyp h_ok;
+                match_split h.constraint {
+                    LinearConstraint::EqZero(f) as h_c => {
+                        rewrite h_c in h_ok;
+                        reduce_hyp h_ok;
+                        contradiction h_ok;
+                    }
+                    LinearConstraint::GeZero(f) as h_c => {
+                        rewrite h_c in h_ok;
+                        reduce_hyp h_ok;
+                        case_split (h.weight != 0) as (h_nz_t, h_nz_f) {
+                            true => {
+                                rewrite h_nz_t in h_ok;
+                                reduce_hyp h_ok;
+                                contradiction h_ok;
+                            }
+                            false => {
+                                rewrite h_nz_f in h_ok;
+                                reduce_hyp h_ok;
+                                mp ih h_ok as h_rest;
+                                have h_w0: h.weight == 0 by {
+                                    lia;
+                                };
+                                reduce;
+                                unfold @lifted(for_step, 1)((AffineForm((Map{} : Map<u64, Int>), 0), false), h);
+                                reduce;
+                                rewrite h_c;
+                                reduce;
+                                have h_lt0: (h.weight < 0) == false by {
+                                    lia;
+                                };
+                                rewrite h_lt0;
+                                reduce;
+                                unfold add_scaled(AffineForm((Map{} : Map<u64, Int>), 0), f, h.weight);
+                                rewrite h_w0;
+                                have h_eq0: (0 == 0) == true by {
+                                    eval_eq;
+                                };
+                                rewrite h_eq0;
+                                reduce;
+                                assume h_rest;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    theorem negative_weight_on_ineq_rejected for check_farkas_cert::negative_weight_on_ineq_rejected (
+        weighted_hyps: List<WeightedConstraint>,
+        goal: Option<LinearConstraint>
+    ):
+        head_is_neg_ineq(weighted_hyps)
+        ==> (check_farkas_cert(weighted_hyps, goal) == FarkasVerdict::NegativeWeightOnInequality)
+    by {
+        list_induct weighted_hyps {
+            base => {
+                intro h_head;
+                unfold head_is_neg_ineq(([] : List<WeightedConstraint>)) in h_head;
+                reduce_hyp h_head;
+                contradiction h_head;
+            }
+            step (wh, tail, _ih) => {
+                intro h_head;
+                unfold head_is_neg_ineq(cons(wh, tail)) in h_head;
+                reduce_hyp h_head;
+                unfold @lifted(for_step, 2)((), wh) in h_head;
+                reduce_hyp h_head;
+                match_split wh.constraint {
+                    LinearConstraint::EqZero(f) as h_c => {
+                        rewrite h_c in h_head;
+                        reduce_hyp h_head;
+                        contradiction h_head;
+                    }
+                    LinearConstraint::GeZero(f) as h_c => {
+                        rewrite h_c in h_head;
+                        reduce_hyp h_head;
+                        unfold check_farkas_cert(cons(wh, tail), goal);
+                        reduce;
+                        unfold @lifted(for_step, 1)((AffineForm((Map{} : Map<u64, Int>), 0), true), wh);
+                        reduce;
+                        rewrite h_c;
+                        reduce;
+                        rewrite h_head;
+                        reduce;
+                    }
+                }
+            }
+        }
+    }
+
+    theorem zero_hyp_non_contradiction_ineq_valid for check_farkas_cert::zero_hyp_non_contradiction_ineq_valid (
+        goal: Option<LinearConstraint>
+    ):
+        (match goal {
+            Some(lc) => match lc {
+                LinearConstraint::GeZero(f) => if (map_len(f.coeffs) == 0) then (f.constant >= 0) else false,
+                LinearConstraint::EqZero(_) => false,
+            },
+            None => false,
+        })
+        ==> (check_farkas_cert(([] : List<WeightedConstraint>), goal) == FarkasVerdict::Valid)
+    by {
+        intro h_goal;
+        unfold check_farkas_cert(([] : List<WeightedConstraint>), goal);
+        reduce;
+        have h_m0: (map_len((Map{} : Map<u64, Int>)) == 0) == true by {
+            eval_eq;
+        };
+        have h_c0: (0 < 0) == false by {
+            eval_eq;
+        };
+        have h_ne0: (0 != 0) == false by {
+            eval_eq;
+        };
+        rewrite h_m0;
+        rewrite h_c0;
+        rewrite h_ne0;
+        reduce;
+        match_split goal {
+            None as h_g => {
+                rewrite h_g in h_goal;
+                reduce_hyp h_goal;
+                contradiction h_goal;
+            }
+            Some(gc) as h_g => {
+                rewrite h_g;
+                reduce;
+                rewrite h_g in h_goal;
+                reduce_hyp h_goal;
+                match_split gc {
+                    LinearConstraint::EqZero(f) as h_lc => {
+                        rewrite h_lc in h_goal;
+                        reduce_hyp h_goal;
+                        contradiction h_goal;
+                    }
+                    LinearConstraint::GeZero(f) as h_lc => {
+                        rewrite h_lc;
+                        reduce;
+                        rewrite h_lc in h_goal;
+                        reduce_hyp h_goal;
+                        case_split (map_len(f.coeffs) == 0) as (h_len_t, h_len_f) {
+                            true => {
+                                rewrite h_len_t in h_goal;
+                                reduce_hyp h_goal;
+                                unfold add_scaled(f, AffineForm((Map{} : Map<u64, Int>), 0), -1);
+                                reduce;
+                                have h_m1_eq0: (-1 == 0) == false by {
+                                    eval_eq;
+                                };
+                                rewrite h_m1_eq0;
+                                rewrite h_m0;
+                                reduce;
+                                rewrite h_len_t;
+                                reduce;
+                                have h_ge0: (f.constant + (0 * -1) >= 0) == true by {
+                                    lia;
+                                };
+                                rewrite h_ge0;
+                                reduce;
+                            }
+                            false => {
+                                rewrite h_len_f in h_goal;
+                                reduce_hyp h_goal;
+                                contradiction h_goal;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    theorem zero_hyp_negative_ineq_rejected for check_farkas_cert::zero_hyp_negative_ineq_rejected (
+        goal: Option<LinearConstraint>
+    ):
+        (match goal {
+            Some(lc) => match lc {
+                LinearConstraint::GeZero(f) => if (map_len(f.coeffs) == 0) then (f.constant < 0) else false,
+                LinearConstraint::EqZero(_) => false,
+            },
+            None => false,
+        })
+        ==> (check_farkas_cert(([] : List<WeightedConstraint>), goal) == FarkasVerdict::NonZeroResidual)
+    by {
+        intro h_goal;
+        unfold check_farkas_cert(([] : List<WeightedConstraint>), goal);
+        reduce;
+        have h_m0: (map_len((Map{} : Map<u64, Int>)) == 0) == true by {
+            eval_eq;
+        };
+        have h_c0: (0 < 0) == false by {
+            eval_eq;
+        };
+        have h_ne0: (0 != 0) == false by {
+            eval_eq;
+        };
+        rewrite h_m0;
+        rewrite h_c0;
+        rewrite h_ne0;
+        reduce;
+        match_split goal {
+            None as h_g => {
+                rewrite h_g in h_goal;
+                reduce_hyp h_goal;
+                contradiction h_goal;
+            }
+            Some(gc) as h_g => {
+                rewrite h_g;
+                reduce;
+                rewrite h_g in h_goal;
+                reduce_hyp h_goal;
+                match_split gc {
+                    LinearConstraint::EqZero(f) as h_lc => {
+                        rewrite h_lc in h_goal;
+                        reduce_hyp h_goal;
+                        contradiction h_goal;
+                    }
+                    LinearConstraint::GeZero(f) as h_lc => {
+                        rewrite h_lc;
+                        reduce;
+                        rewrite h_lc in h_goal;
+                        reduce_hyp h_goal;
+                        case_split (map_len(f.coeffs) == 0) as (h_len_t, h_len_f) {
+                            true => {
+                                rewrite h_len_t in h_goal;
+                                reduce_hyp h_goal;
+                                unfold add_scaled(f, AffineForm((Map{} : Map<u64, Int>), 0), -1);
+                                reduce;
+                                have h_m1_eq0: (-1 == 0) == false by {
+                                    eval_eq;
+                                };
+                                rewrite h_m1_eq0;
+                                rewrite h_m0;
+                                reduce;
+                                rewrite h_len_t;
+                                reduce;
+                                have h_ge_f: (f.constant + (0 * -1) >= 0) == false by {
+                                    lia;
+                                };
+                                rewrite h_ge_f;
+                                reduce;
+                            }
+                            false => {
+                                rewrite h_len_f in h_goal;
+                                reduce_hyp h_goal;
+                                contradiction h_goal;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    theorem equality_goal_rejects_ineq_hyps for check_farkas_cert::equality_goal_rejects_ineq_hyps (
+        weighted_hyps: List<WeightedConstraint>,
+        goal: Option<LinearConstraint>
+    ):
+        (if all_zero_weight_ineqs(weighted_hyps)
+         then (match goal {
+             Some(lc) => match lc {
+                 LinearConstraint::EqZero(_) => true,
+                 LinearConstraint::GeZero(_) => false,
+             },
+             None => false,
+         })
+         else false)
+        ==> (check_farkas_cert(weighted_hyps, goal) == FarkasVerdict::InequalityUsedForEqualityGoal)
+    by {
+        list_induct weighted_hyps {
+            base => {
+                intro h_req;
+                case_split all_zero_weight_ineqs(([] : List<WeightedConstraint>)) as (h_az_t, h_az_f) {
+                    true => {
+                        unfold all_zero_weight_ineqs(([] : List<WeightedConstraint>)) in h_az_t;
+                        reduce_hyp h_az_t;
+                        contradiction h_az_t;
+                    }
+                    false => {
+                        rewrite h_az_f in h_req;
+                        reduce_hyp h_req;
+                        contradiction h_req;
+                    }
+                }
+            }
+            step (h, rest, _ih) => {
+                intro h_req;
+                case_split all_zero_weight_ineqs(cons(h, rest)) as (h_az_t, h_az_f) {
+                    true => {
+                        rewrite h_az_t in h_req;
+                        reduce_hyp h_req;
+                        unfold all_zero_weight_ineqs(cons(h, rest)) in h_az_t;
+                        reduce_hyp h_az_t;
+                        unfold @lifted(for_step, 3)(false, h) in h_az_t;
+                        reduce_hyp h_az_t;
+                        match_split h.constraint {
+                            LinearConstraint::EqZero(f) as h_c => {
+                                rewrite h_c in h_az_t;
+                                reduce_hyp h_az_t;
+                                contradiction h_az_t;
+                            }
+                            LinearConstraint::GeZero(f) as h_c => {
+                                rewrite h_c in h_az_t;
+                                reduce_hyp h_az_t;
+                                case_split (h.weight != 0) as (h_nz_t, h_nz_f) {
+                                    true => {
+                                        rewrite h_nz_t in h_az_t;
+                                        reduce_hyp h_az_t;
+                                        contradiction h_az_t;
+                                    }
+                                    false => {
+                                        rewrite h_nz_f in h_az_t;
+                                        reduce_hyp h_az_t;
+                                        use_lemma all_zero_weight_tail_inv(rest) as h_tail_imp;
+                                        mp h_tail_imp h_az_t as h_tail_fold;
+                                        have h_w0: h.weight == 0 by {
+                                            lia;
+                                        };
+                                        unfold check_farkas_cert(cons(h, rest), goal);
+                                        reduce;
+                                        unfold @lifted(for_step, 1)((AffineForm((Map{} : Map<u64, Int>), 0), true), h);
+                                        reduce;
+                                        rewrite h_c;
+                                        reduce;
+                                        have h_lt0: (h.weight < 0) == false by {
+                                            lia;
+                                        };
+                                        rewrite h_lt0;
+                                        reduce;
+                                        unfold add_scaled(AffineForm((Map{} : Map<u64, Int>), 0), f, h.weight);
+                                        rewrite h_w0;
+                                        have h_eq0: (0 == 0) == true by {
+                                            eval_eq;
+                                        };
+                                        rewrite h_eq0;
+                                        reduce;
+                                        rewrite h_tail_fold;
+                                        reduce;
+                                        have h_m0: (map_len((Map{} : Map<u64, Int>)) == 0) == true by {
+                                            eval_eq;
+                                        };
+                                        have h_c0: (0 < 0) == false by {
+                                            eval_eq;
+                                        };
+                                        rewrite h_m0;
+                                        rewrite h_c0;
+                                        reduce;
+                                        match_split goal {
+                                            None as h_g => {
+                                                rewrite h_g in h_req;
+                                                reduce_hyp h_req;
+                                                contradiction h_req;
+                                            }
+                                            Some(gc) as h_g => {
+                                                rewrite h_g;
+                                                reduce;
+                                                rewrite h_g in h_req;
+                                                reduce_hyp h_req;
+                                                match_split gc {
+                                                    LinearConstraint::EqZero(g) as h_lc => {
+                                                        rewrite h_lc;
+                                                        reduce;
+                                                    }
+                                                    LinearConstraint::GeZero(g) as h_lc => {
+                                                        rewrite h_lc in h_req;
+                                                        reduce_hyp h_req;
+                                                        contradiction h_req;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    false => {
+                        rewrite h_az_f in h_req;
+                        reduce_hyp h_req;
+                        contradiction h_req;
+                    }
+                }
+            }
+        }
+    }
+
+    theorem nonlinear_goal_rejected_without_contradiction
+        for check_farkas_cert::nonlinear_goal_rejected_without_contradiction ():
+        check_farkas_cert(([] : List<WeightedConstraint>), (None : Option<LinearConstraint>))
+            == FarkasVerdict::NonLinearGoal
+    by {
+        unfold check_farkas_cert(([] : List<WeightedConstraint>), (None : Option<LinearConstraint>));
+        reduce;
+        have h_m0: (map_len((Map{} : Map<u64, Int>)) == 0) == true by {
+            eval_eq;
+        };
+        have h_c0: (0 < 0) == false by {
+            eval_eq;
+        };
+        have h_ne0: (0 != 0) == false by {
+            eval_eq;
+        };
+        rewrite h_m0;
+        rewrite h_c0;
+        rewrite h_ne0;
+        reduce;
+    }
+
+    lemma single_neg_const_cons_valid(
+        wh: WeightedConstraint,
+        rest: List<WeightedConstraint>
+    ):
+        single_neg_const_ineq(cons(wh, rest))
+        ==> (check_farkas_cert(cons(wh, rest), (None : Option<LinearConstraint>)) == FarkasVerdict::Valid)
+    by {
+        list_induct rest {
+            base => {
+                intro h_single;
+                unfold single_neg_const_ineq(cons(wh, ([] : List<WeightedConstraint>))) in h_single;
+                reduce_hyp h_single;
+                unfold @lifted(for_step, 4)((false, false), wh) in h_single;
+                reduce_hyp h_single;
+                match_split wh.constraint {
+                    LinearConstraint::EqZero(f) as h_c => {
+                        rewrite h_c in h_single;
+                        reduce_hyp h_single;
+                        contradiction h_single;
+                    }
+                    LinearConstraint::GeZero(f) as h_c => {
+                        rewrite h_c in h_single;
+                        reduce_hyp h_single;
+                        case_split (map_len(f.coeffs) == 0) as (h_len_t, h_len_f) {
+                            true => {
+                                rewrite h_len_t in h_single;
+                                reduce_hyp h_single;
+                                case_split (f.constant < 0) as (h_fc_t, h_fc_f) {
+                                    true => {
+                                        rewrite h_fc_t in h_single;
+                                        reduce_hyp h_single;
+                                        bool_eq_elim h_single as h_w1;
+                                        unfold check_farkas_cert(
+                                            cons(wh, ([] : List<WeightedConstraint>)),
+                                            (None : Option<LinearConstraint>)
+                                        );
+                                        reduce;
+                                        unfold @lifted(for_step, 1)((AffineForm((Map{} : Map<u64, Int>), 0), true), wh);
+                                        reduce;
+                                        rewrite h_c;
+                                        reduce;
+                                        rewrite h_w1;
+                                        have h_w_neg: (1 < 0) == false by {
+                                            eval_eq;
+                                        };
+                                        rewrite h_w_neg;
+                                        reduce;
+                                        unfold add_scaled(AffineForm((Map{} : Map<u64, Int>), 0), f, 1);
+                                        reduce;
+                                        have h_w_nz: (1 == 0) == false by {
+                                            eval_eq;
+                                        };
+                                        rewrite h_w_nz;
+                                        rewrite h_len_t;
+                                        reduce;
+                                        have h_m0: (map_len((Map{} : Map<u64, Int>)) == 0) == true by {
+                                            eval_eq;
+                                        };
+                                        rewrite h_m0;
+                                        reduce;
+                                        have h_prod_neg: (0 + (f.constant * 1) < 0) == true by {
+                                            lia;
+                                        };
+                                        rewrite h_prod_neg;
+                                        reduce;
+                                    }
+                                    false => {
+                                        rewrite h_fc_f in h_single;
+                                        reduce_hyp h_single;
+                                        contradiction h_single;
+                                    }
+                                }
+                            }
+                            false => {
+                                rewrite h_len_f in h_single;
+                                reduce_hyp h_single;
+                                contradiction h_single;
+                            }
+                        }
+                    }
+                }
+            }
+            step (wh2, rest2, _ih2) => {
+                intro h_single;
+                unfold single_neg_const_ineq(cons(wh, cons(wh2, rest2))) in h_single;
+                reduce_hyp h_single;
+                unfold @lifted(for_step, 4)((false, false), wh) in h_single;
+                reduce_hyp h_single;
+                unfold @lifted(for_step, 4)((true, match wh.constraint { LinearConstraint::GeZero(f) => if (if (map_len(f.coeffs) == 0) then (f.constant < 0) else false) then (wh.weight == 1) else false, LinearConstraint::EqZero(_) => false }), wh2) in h_single;
+                reduce_hyp h_single;
+                contradiction h_single;
+            }
+        }
+    }
+
+    theorem farkas_contradiction_ignores_nonlinear_goal
+        for check_farkas_cert::farkas_contradiction_ignores_nonlinear_goal (
+            weighted_hyps: List<WeightedConstraint>
+        ):
+        single_neg_const_ineq(weighted_hyps)
+        ==> (check_farkas_cert(weighted_hyps, (None : Option<LinearConstraint>)) == FarkasVerdict::Valid)
+    by {
+        list_induct weighted_hyps {
+            base => {
+                intro h_single;
+                unfold single_neg_const_ineq(([] : List<WeightedConstraint>)) in h_single;
+                reduce_hyp h_single;
+                contradiction h_single;
+            }
+            step (wh, rest, _ih) => {
+                intro h_single;
+                use_lemma single_neg_const_cons_valid(wh, rest) as h_imp;
+                mp h_imp h_single;
+            }
+        }
+    }
+}

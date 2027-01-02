@@ -1,0 +1,131 @@
+proof_module witness_fsm_proofs for arbitrate_witness {
+    theorem cand_accepts_commits for arbitrate_witness::cand_accepts_commits (
+        fb_adapter_ok: bool,
+        fb_witness_ok: bool
+    ):
+        arbitrate_witness(true, true, fb_adapter_ok, fb_witness_ok)
+            == WitnessDecision::CommitCandidate
+    by {
+        unfold arbitrate_witness(true, true, fb_adapter_ok, fb_witness_ok);
+        reduce;
+    }
+
+    theorem cand_adapter_fail_records_reason for arbitrate_witness::cand_adapter_fail_records_reason (
+        cand_witness_ok: bool
+    ):
+        arbitrate_witness(false, cand_witness_ok, true, true)
+            == WitnessDecision::CommitFallbackAfterCandidateFail(WitnessFailureKind::AdapterOkFailed)
+    by {
+        unfold arbitrate_witness(false, cand_witness_ok, true, true);
+        reduce;
+    }
+
+    theorem cand_witness_fail_records_reason for arbitrate_witness::cand_witness_fail_records_reason ():
+        arbitrate_witness(true, false, true, true)
+            == WitnessDecision::CommitFallbackAfterCandidateFail(WitnessFailureKind::WitnessRejected)
+    by {
+        unfold arbitrate_witness(true, false, true, true);
+        reduce;
+    }
+
+    theorem double_failure_never_commits_and_retains_final
+        for arbitrate_witness::double_failure_never_commits_and_retains_final (
+            cand_adapter_ok: bool,
+            cand_witness_ok: bool,
+            fb_adapter_ok: bool,
+            fb_witness_ok: bool
+        ):
+        (if (if !cand_adapter_ok then true else !cand_witness_ok)
+         then (if !fb_adapter_ok then true else !fb_witness_ok)
+         else false)
+        ==> match arbitrate_witness(cand_adapter_ok, cand_witness_ok, fb_adapter_ok, fb_witness_ok) {
+            WitnessDecision::AbortBothFailed(r) =>
+                r.final_reason == (if !fb_adapter_ok
+                    then WitnessFailureKind::AdapterOkFailed
+                    else WitnessFailureKind::WitnessRejected),
+            _ => false,
+        }
+    by {
+        intro h_req;
+        unfold arbitrate_witness(cand_adapter_ok, cand_witness_ok, fb_adapter_ok, fb_witness_ok);
+        case_split cand_adapter_ok as (h_ca_t, h_ca_f) {
+            true => {
+                rewrite h_ca_t;
+                rewrite h_ca_t in h_req;
+                reduce_hyp h_req;
+                case_split cand_witness_ok as (h_cw_t, h_cw_f) {
+                    true => {
+                        rewrite h_cw_t in h_req;
+                        reduce_hyp h_req;
+                        contradiction h_req;
+                    }
+                    false => {
+                        rewrite h_cw_f;
+                        case_split fb_adapter_ok as (h_fa_t, h_fa_f) {
+                            true => {
+                                rewrite h_fa_t;
+                                rewrite h_fa_t in h_req;
+                                rewrite h_cw_f in h_req;
+                                reduce_hyp h_req;
+                                case_split fb_witness_ok as (h_fw_t, h_fw_f) {
+                                    true => {
+                                        rewrite h_fw_t in h_req;
+                                        reduce_hyp h_req;
+                                        contradiction h_req;
+                                    }
+                                    false => {
+                                        rewrite h_fw_f;
+                                        reduce;
+                                    }
+                                }
+                            }
+                            false => {
+                                rewrite h_fa_f;
+                                reduce;
+                            }
+                        }
+                    }
+                }
+            }
+            false => {
+                rewrite h_ca_f;
+                case_split fb_adapter_ok as (h_fa_t, h_fa_f) {
+                    true => {
+                        rewrite h_fa_t;
+                        rewrite h_fa_t in h_req;
+                        rewrite h_ca_f in h_req;
+                        reduce_hyp h_req;
+                        case_split fb_witness_ok as (h_fw_t, h_fw_f) {
+                            true => {
+                                rewrite h_fw_t in h_req;
+                                reduce_hyp h_req;
+                                contradiction h_req;
+                            }
+                            false => {
+                                rewrite h_fw_f;
+                                reduce;
+                            }
+                        }
+                    }
+                    false => {
+                        rewrite h_fa_f;
+                        reduce;
+                    }
+                }
+            }
+        }
+    }
+
+    theorem adapter_ok_precedes_witness_rejected
+        for arbitrate_witness::adapter_ok_precedes_witness_rejected (
+            fb_adapter_ok: bool,
+            fb_witness_ok: bool
+        ):
+        arbitrate_witness(false, false, fb_adapter_ok, fb_witness_ok)
+            == arbitrate_witness(false, true, fb_adapter_ok, fb_witness_ok)
+    by {
+        unfold arbitrate_witness(false, false, fb_adapter_ok, fb_witness_ok);
+        unfold arbitrate_witness(false, true, fb_adapter_ok, fb_witness_ok);
+        reduce;
+    }
+}

@@ -1,0 +1,112 @@
+proof_module gate_policy_proofs for gate_satisfied {
+    lemma fold_until_falsified_continue(allowed: List<AllowEvidence>):
+        fold_until(allowed, (), @lifted(for_step, 0), [EvidenceKind::Falsified]) == Continue(())
+    by {
+        list_induct allowed {
+            base => {
+                reduce;
+            }
+            step (h, t, ih) => {
+                reduce;
+                unfold @lifted(for_step, 0)(EvidenceKind::Falsified, (), h);
+                reduce;
+                unfold allow_matches(h, EvidenceKind::Falsified);
+                match_split h {
+                    AllowEvidence::Proved as h_a => {
+                        rewrite h_a;
+                        reduce;
+                        assume ih;
+                    }
+                    AllowEvidence::ProvedClosed as h_a => {
+                        rewrite h_a;
+                        reduce;
+                        assume ih;
+                    }
+                    AllowEvidence::RuntimeCheckedProvedChecker as h_a => {
+                        rewrite h_a;
+                        reduce;
+                        assume ih;
+                    }
+                    AllowEvidence::RuntimeCheckedAdapterOk as h_a => {
+                        rewrite h_a;
+                        reduce;
+                        assume ih;
+                    }
+                    AllowEvidence::RuntimeCheckedUnproved as h_a => {
+                        rewrite h_a;
+                        reduce;
+                        assume ih;
+                    }
+                    AllowEvidence::BoundedVerified as h_a => {
+                        rewrite h_a;
+                        reduce;
+                        assume ih;
+                    }
+                    AllowEvidence::Tested as h_a => {
+                        rewrite h_a;
+                        reduce;
+                        assume ih;
+                    }
+                    AllowEvidence::UnknownAllowed as h_a => {
+                        rewrite h_a;
+                        reduce;
+                        assume ih;
+                    }
+                }
+            }
+        }
+    }
+
+    theorem falsified_blocks_gate for gate_satisfied::falsified_blocks_gate (
+        observed: List<EvidenceKind>,
+        allowed: List<AllowEvidence>
+    ):
+        gate_satisfied(true, observed, allowed) == false
+    by {
+        unfold gate_satisfied(true, observed, allowed);
+        reduce;
+    }
+
+    theorem empty_observed_fails for gate_satisfied::empty_observed_fails (
+        blocked: bool,
+        allowed: List<AllowEvidence>
+    ):
+        gate_satisfied(blocked, [], allowed) == false
+    by {
+        unfold gate_satisfied(blocked, [], allowed);
+        case_split blocked as (h_b_t, h_b_f) {
+            true => {
+                rewrite h_b_t;
+                reduce;
+            }
+            false => {
+                rewrite h_b_f;
+                reduce;
+            }
+        }
+    }
+
+    theorem falsified_observed_never_satisfies for gate_satisfied::falsified_observed_never_satisfies (
+        blocked: bool,
+        allowed: List<AllowEvidence>
+    ):
+        gate_satisfied(blocked, [EvidenceKind::Falsified], allowed) == false
+    by {
+        unfold gate_satisfied(blocked, [EvidenceKind::Falsified], allowed);
+        case_split blocked as (h_b_t, h_b_f) {
+            true => {
+                rewrite h_b_t;
+                reduce;
+            }
+            false => {
+                rewrite h_b_f;
+                reduce;
+                unfold @lifted(for_step, 1)(allowed, (), EvidenceKind::Falsified);
+                reduce;
+                use_lemma fold_until_falsified_continue(allowed) as h_fold;
+                rewrite h_fold;
+                reduce;
+            }
+        }
+    }
+}

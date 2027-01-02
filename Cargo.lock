@@ -445,6 +445,7 @@ dependencies = [
  "vouch-lower",
  "vouch-proof",
  "vouch-rt",
+ "vouch-self-core",
  "vouch-sir",
  "vouch-smt",
  "vouch-vir",
@@ -502,6 +503,8 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "vouch-rt",
+ "vouch-self-core",
 ]
 
 [[package]]
@@ -539,6 +542,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "vouch-self-core"
+version = "0.1.0"
+dependencies = [
+ "vouch-rt",
+]
+
+[[package]]
 name = "vouch-sir"
 version = "0.1.0"
 dependencies = [
@@ -555,6 +565,8 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "vouch-rt",
+ "vouch-self-core",
 ]
 
 [[package]]

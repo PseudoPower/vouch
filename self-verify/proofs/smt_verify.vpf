@@ -1,0 +1,116 @@
+proof_module smt_verify_proofs for verify_table_solution {
+    theorem table_length_mismatch_rejected for verify_table_solution::table_length_mismatch_rejected (
+        num_inputs: Int,
+        allowed_outputs: List<List<Int>>,
+        cross_constraints: List<CrossConstraintSpec>,
+        table: List<Int>
+    ):
+        (list_len(table) != num_inputs)
+        ==> (verify_table_solution(num_inputs, allowed_outputs, cross_constraints, table) == false)
+    by {
+        intro h_ne;
+        unfold verify_table_solution(num_inputs, allowed_outputs, cross_constraints, table);
+        rewrite h_ne;
+        reduce;
+    }
+
+    theorem empty_table_without_constraints_accepted for verify_table_solution::empty_table_without_constraints_accepted (
+        allowed_outputs: List<List<Int>>
+    ):
+        verify_table_solution(
+            0,
+            allowed_outputs,
+            ([] : List<CrossConstraintSpec>),
+            ([] : List<Int>)
+        ) == true
+    by {
+        unfold verify_table_solution(
+            0,
+            allowed_outputs,
+            ([] : List<CrossConstraintSpec>),
+            ([] : List<Int>)
+        );
+        have h_len: (list_len(([] : List<Int>)) != 0) == false by {
+            eval_eq;
+        };
+        rewrite h_len;
+        reduce;
+    }
+
+    theorem empty_disallowed_combo_rejected for verify_table_solution::empty_disallowed_combo_rejected (
+        allowed_outputs: List<List<Int>>
+    ):
+        verify_table_solution(
+            0,
+            allowed_outputs,
+            [CrossConstraintSpec::DisallowedCombo(([] : List<TableAssignmentSpec>))],
+            ([] : List<Int>)
+        ) == false
+    by {
+        unfold verify_table_solution(
+            0,
+            allowed_outputs,
+            [CrossConstraintSpec::DisallowedCombo(([] : List<TableAssignmentSpec>))],
+            ([] : List<Int>)
+        );
+        have h_len: (list_len(([] : List<Int>)) != 0) == false by {
+            eval_eq;
+        };
+        rewrite h_len;
+        reduce;
+        unfold @lifted(for_step, 2)(
+            ([] : List<Int>),
+            (),
+            CrossConstraintSpec::DisallowedCombo(([] : List<TableAssignmentSpec>))
+        );
+        reduce;
+        unfold constraint_satisfied(
+            CrossConstraintSpec::DisallowedCombo(([] : List<TableAssignmentSpec>)),
+            ([] : List<Int>)
+        );
+        reduce;
+    }
+
+    theorem oob_equal_outputs_ignored for verify_table_solution::oob_equal_outputs_ignored (
+        allowed_outputs: List<List<Int>>
+    ):
+        verify_table_solution(
+            0,
+            allowed_outputs,
+            [CrossConstraintSpec::EqualOutputs((-1, 1))],
+            ([] : List<Int>)
+        ) == true
+    by {
+        unfold verify_table_solution(
+            0,
+            allowed_outputs,
+            [CrossConstraintSpec::EqualOutputs((-1, 1))],
+            ([] : List<Int>)
+        );
+        have h_len: (list_len(([] : List<Int>)) != 0) == false by {
+            eval_eq;
+        };
+        rewrite h_len;
+        reduce;
+        unfold @lifted(for_step, 2)(
+            ([] : List<Int>),
+            (),
+            CrossConstraintSpec::EqualOutputs((-1, 1))
+        );
+        reduce;
+        unfold constraint_satisfied(
+            CrossConstraintSpec::EqualOutputs((-1, 1)),
+            ([] : List<Int>)
+        );
+        reduce;
+        have h_g0: (list_get(([] : List<Int>), -1) == (None : Option<Int>)) by {
+            eval_eq;
+        };
+        have h_g1: (list_get(([] : List<Int>), 1) == (None : Option<Int>)) by {
+            eval_eq;
+        };
+        rewrite h_g0;
+        rewrite h_g1;
+        reduce;
+    }
+}

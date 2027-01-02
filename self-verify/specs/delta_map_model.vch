@@ -1,0 +1,150 @@
+pub type DeltaLedger = Map<u64, Int>
+
+pub enum DeltaOp {
+    Set(u64, Int),
+    Remove(u64),
+    EqualsBase,
+    Commit,
+    Rollback,
+}
+
+pub struct DeltaEvalResult {
+    committed: DeltaLedger,
+    staged: DeltaLedger,
+    equals_base_log: List<bool>,
+}
+
+contract delta_map_eval_spec(base: DeltaLedger, ops: List<DeltaOp>) -> DeltaEvalResult
+
+pub total fn delta_map_eval(base: DeltaLedger, ops: List<DeltaOp>) -> DeltaEvalResult
+    implements delta_map_eval_spec
+{
+    let mut committed = base;
+    let mut staged = committed;
+    let mut eq_log: List<bool> = [];
+    for op in ops {
+        match op {
+            DeltaOp::Set(k, v) => {
+                staged.set(k, v);
+            }
+            DeltaOp::Remove(k) => {
+                staged = staged.remove(k);
+            }
+            DeltaOp::EqualsBase => {
+                eq_log.push(staged == committed);
+            }
+            DeltaOp::Commit => {
+                committed = staged;
+            }
+            DeltaOp::Rollback => {
+                staged = committed;
+            }
+        }
+    }
+    DeltaEvalResult {
+        committed: committed,
+        staged: staged,
+        equals_base_log: eq_log,
+    }
+}
+
+decision DEC_DMAP_SET_RESTORE_EQUALS_BASE for delta_map_eval_spec {
+    input: (
+        DeltaLedger { 1u64: 100, 2u64: 200 },
+        [
+            DeltaOp::EqualsBase,
+            DeltaOp::Set(1u64, 999),
+            DeltaOp::EqualsBase,
+            DeltaOp::Set(1u64, 100),
+            DeltaOp::EqualsBase,
+            DeltaOp::Commit,
+        ],
+    ),
+    expect: DeltaEvalResult {
+        committed: DeltaLedger { 1u64: 100, 2u64: 200 },
+        staged: DeltaLedger { 1u64: 100, 2u64: 200 },
+        equals_base_log: [true, false, true],
+    },
+    rationale: "Overwriting a base key breaks equals_base until restored to exact base value",
+}
+
+decision DEC_DMAP_INSERT_REMOVE_COMPACT for delta_map_eval_spec {
+    input: (
+        DeltaLedger {},
+        [
+            DeltaOp::EqualsBase,
+            DeltaOp::Remove(42u64),
+            DeltaOp::EqualsBase,
+            DeltaOp::Set(7u64, 70),
+            DeltaOp::EqualsBase,
+            DeltaOp::Remove(7u64),
+            DeltaOp::EqualsBase,
+        ],
+    ),
+    expect: DeltaEvalResult {
+        committed: DeltaLedger {},
+        staged: DeltaLedger {},
+        equals_base_log: [true, true, false, true],
+    },
+    rationale: "Removing an absent or freshly inserted key restores equals_base without dirty tombstone",
+}
+
+decision DEC_DMAP_ROLLBACK_PRESERVES_BASE for delta_map_eval_spec {
+    input: (
+        DeltaLedger { 1u64: 10, 2u64: 20 },
+        [
+            DeltaOp::Remove(1u64),
+            DeltaOp::Set(3u64, 30),
+            DeltaOp::EqualsBase,
+            DeltaOp::Rollback,
+            DeltaOp::EqualsBase,
+        ],
+    ),
+    expect: DeltaEvalResult {
+        committed: DeltaLedger { 1u64: 10, 2u64: 20 },
+        staged: DeltaLedger { 1u64: 10, 2u64: 20 },
+        equals_base_log: [false, true],
+    },
+    rationale: "Rollback discards staged deletions and insertions without touching committed base",
+}
+
+decision DEC_DMAP_COMMIT_THEN_ROLLBACK for delta_map_eval_spec {
+    input: (
+        DeltaLedger { 1u64: 10 },
+        [
+            DeltaOp::Set(2u64, 20),
+            DeltaOp::Commit,
+            DeltaOp::EqualsBase,
+            DeltaOp::Remove(1u64),
+            DeltaOp::EqualsBase,
+            DeltaOp::Rollback,
+            DeltaOp::EqualsBase,
+        ],
+    ),
+    expect: DeltaEvalResult {
+        committed: DeltaLedger { 1u64: 10, 2u64: 20 },
+        staged: DeltaLedger { 1u64: 10, 2u64: 20 },
+        equals_base_log: [true, false, true],
+    },
+    rationale: "Commit advances committed base so subsequent Rollback reverts to the committed snapshot",
+}
+
+decision DEC_DMAP_REMOVE_AND_REINSERT_DIFF_VAL for delta_map_eval_spec {
+    input: (
+        DeltaLedger { 5u64: 50 },
+        [
+            DeltaOp::Remove(5u64),
+            DeltaOp::EqualsBase,
+            DeltaOp::Set(5u64, 51),
+            DeltaOp::EqualsBase,
+            DeltaOp::Set(5u64, 50),
+            DeltaOp::EqualsBase,
+            DeltaOp::Commit,
+        ],
+    ),
+    expect_where: |res|
+        res.committed == DeltaLedger { 5u64: 50 }
+            && res.staged == DeltaLedger { 5u64: 50 }
+            && res.equals_base_log == [false, false, true],
+    rationale: "Removing then reinserting same key only satisfies equals_base once exact base value is restored",
+}

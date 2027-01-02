@@ -1,0 +1,51 @@
+proof_module gate_policy_dep_proofs for is_forbidden_dep {
+    theorem specs_cannot_depend_on_src for is_forbidden_dep::specs_cannot_depend_on_src ():
+        is_forbidden_dep(LayerKind::Specs, LayerKind::Src) == true
+    by {
+        unfold is_forbidden_dep(LayerKind::Specs, LayerKind::Src);
+        reduce;
+    }
+
+    theorem specs_cannot_depend_on_witnesses for is_forbidden_dep::specs_cannot_depend_on_witnesses ():
+        is_forbidden_dep(LayerKind::Specs, LayerKind::Witnesses) == true
+    by {
+        unfold is_forbidden_dep(LayerKind::Specs, LayerKind::Witnesses);
+        reduce;
+    }
+
+    theorem witnesses_cannot_depend_on_src for is_forbidden_dep::witnesses_cannot_depend_on_src ():
+        is_forbidden_dep(LayerKind::Witnesses, LayerKind::Src) == true
+    by {
+        unfold is_forbidden_dep(LayerKind::Witnesses, LayerKind::Src);
+        reduce;
+    }
+
+    theorem src_and_other_never_forbidden for is_forbidden_dep::src_and_other_never_forbidden (
+        to_layer: LayerKind
+    ):
+        (if !is_forbidden_dep(LayerKind::Src, to_layer)
+         then !is_forbidden_dep(LayerKind::Other, to_layer)
+         else false)
+    by {
+        unfold is_forbidden_dep(LayerKind::Src, to_layer);
+        unfold is_forbidden_dep(LayerKind::Other, to_layer);
+        reduce;
+    }
+
+    theorem same_layer_never_forbidden for is_forbidden_dep::same_layer_never_forbidden (
+        from_layer: LayerKind,
+        to_layer: LayerKind
+    ):
+        (from_layer == to_layer) ==> (is_forbidden_dep(from_layer, to_layer) == false)
+    by {
+        intro h_eq;
+        rewrite <- h_eq;
+        unfold is_forbidden_dep(from_layer, from_layer);
+        match_split from_layer {
+            LayerKind::Specs as h_l => { rewrite h_l; reduce; }
+            LayerKind::Witnesses as h_l => { rewrite h_l; reduce; }
+            LayerKind::Src as h_l => { rewrite h_l; reduce; }
+            LayerKind::Other as h_l => { rewrite h_l; reduce; }
+        }
+    }
+}

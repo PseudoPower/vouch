@@ -30,6 +30,15 @@ pub fn emit_rust(module: &VirModule) -> String {
     emitter.out
 }
 
+/// Emit an embeddable `#![forbid(unsafe_code)]` Rust module for `module`
+/// without crate-root-only `#![no_std]` or `extern crate alloc;` attributes,
+/// allowing direct inclusion as a submodule in `#![no_std]` crates.
+pub fn emit_rust_module(module: &VirModule) -> String {
+    let mut emitter = RustEmitter::new(module);
+    emitter.emit_submodule();
+    emitter.out
+}
+
 /// Emit standalone `#![no_std]` Rust source targeting `wasm32-unknown-unknown`
 /// `--crate-type cdylib`.
 ///
@@ -1234,6 +1243,14 @@ impl<'a> RustEmitter<'a> {
             "#![allow(unused_imports, unused_variables, unused_mut, unused_parens, dead_code, unreachable_code, non_snake_case)]\n\n",
         );
         self.out.push_str("extern crate alloc;\n\n");
+        self.emit_core_items();
+    }
+
+    fn emit_submodule(&mut self) {
+        self.out.push_str("#![forbid(unsafe_code)]\n");
+        self.out.push_str(
+            "#![allow(unused_imports, unused_variables, unused_mut, unused_parens, dead_code, unreachable_code, non_snake_case, clippy::all)]\n\n",
+        );
         self.emit_core_items();
     }
 
@@ -7707,5 +7724,61 @@ fn main() {
                 "expected harness compilation failure for private field mutation, got: {other:?}"
             ),
         }
+    }
+
+    #[test]
+    fn emit_rust_module_omits_crate_root_attrs_and_embeds_in_no_std_crate() {
+        let module = build_checked_codegen_test_module();
+        let crate_src = emit_rust(&module);
+        let mod_src = emit_rust_module(&module);
+
+        assert!(crate_src.contains("#![no_std]"));
+        assert!(crate_src.contains("extern crate alloc;"));
+
+        assert!(mod_src.starts_with("#![forbid(unsafe_code)]\n"));
+        assert!(mod_src.contains("clippy::all"));
+        assert!(!mod_src.contains("#![no_std]"));
+        assert!(!mod_src.contains("extern crate alloc;"));
+        assert!(mod_src.contains("pub fn head_if_sorted"));
+
+        // Wrap `mod_src` inside a `#![no_std]` crate as `pub mod embedded;` and compile via `rustc`.
+        let temp_dir = TempDirGuard::new("vouch_codegen_rust_module").unwrap();
+        let sub_rs = temp_dir.path().join("embedded.rs");
+        let root_rs = temp_dir.path().join("lib.rs");
+        let root_rlib = temp_dir.path().join("libvouch_nostd_host.rlib");
+        std::fs::write(&sub_rs, &mod_src).unwrap();
+        std::fs::write(
+            &root_rs,
+            "#![forbid(unsafe_code)]\n#![no_std]\nextern crate alloc;\n\npub mod embedded;\n",
+        )
+        .unwrap();
+
+        let link_info = find_vouch_rt_link_info(None).unwrap();
+        let mut cmd = Command::new("rustc");
+        cmd.arg("--edition")
+            .arg("2024")
+            .arg("--crate-type")
+            .arg("lib")
+            .arg("--crate-name")
+            .arg("vouch_nostd_host")
+            .arg("-D")
+            .arg("warnings")
+            .arg("--extern")
+            .arg(format!("vouch_rt={}", link_info.rlib_path.display()));
+        for dir in &link_info.dep_dirs {
+            cmd.arg("-L").arg(format!("dependency={}", dir.display()));
+        }
+        let out = cmd
+            .arg(&root_rs)
+            .arg("-o")
+            .arg(&root_rlib)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "embedding emit_rust_module inside #![no_std] crate failed:\nstderr={}\nsource=\n{}",
+            String::from_utf8_lossy(&out.stderr),
+            mod_src
+        );
     }
 }

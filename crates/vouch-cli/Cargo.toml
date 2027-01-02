@@ -30,6 +30,5 @@ vouch-alethe.workspace = true
 vouch-vir.workspace = true
 vouch-codegen-rust.workspace = true
 vouch-codegen-c.workspace = true
-
-[dev-dependencies]
+vouch-self-core.workspace = true
 vouch-rt.workspace = true

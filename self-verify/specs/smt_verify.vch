@@ -1,0 +1,240 @@
+pub struct LitSpec {
+    var_id: Int,
+    is_neg: bool,
+}
+
+pub struct TableAssignmentSpec {
+    input_idx: Int,
+    output_idx: Int,
+}
+
+pub enum CrossConstraintSpec {
+    EqualOutputs(Int, Int),
+    NotEqualOutputs(Int, Int),
+    DisallowedCombo(List<TableAssignmentSpec>),
+}
+
+pub total fn eval_lit(lit: LitSpec, model: List<bool>) -> bool {
+    match model.get(lit.var_id) {
+        Some(val) => if lit.is_neg { !val } else { val },
+        None => false,
+    }
+}
+
+pub total fn clause_satisfied(clause: List<LitSpec>, model: List<bool>) -> bool {
+    for lit in clause {
+        if eval_lit(lit, model) {
+            return true;
+        }
+    }
+    false
+}
+
+contract verify_model_spec(
+    num_vars: Int,
+    clauses: List<List<LitSpec>>,
+    model: List<bool>,
+) -> bool
+
+law empty_clause_rejected(num_vars: Int, model: List<bool>) for verify_model_spec {
+    verify_model_spec(num_vars, [[]], model) == false
+}
+
+law short_model_rejected(
+    num_vars: Int,
+    clauses: List<List<LitSpec>>,
+    model: List<bool>,
+) for verify_model_spec
+    requires model.len() < num_vars
+{
+    verify_model_spec(num_vars, clauses, model) == false
+}
+
+law negative_num_vars_rejected(
+    num_vars: Int,
+    clauses: List<List<LitSpec>>,
+    model: List<bool>,
+) for verify_model_spec
+    requires num_vars < 0
+{
+    verify_model_spec(num_vars, clauses, model) == false
+}
+
+law empty_formula_accepted(num_vars: Int, model: List<bool>) for verify_model_spec
+    requires num_vars >= 0 && model.len() >= num_vars
+{
+    verify_model_spec(num_vars, [], model) == true
+}
+
+pub total fn verify_model(
+    num_vars: Int,
+    clauses: List<List<LitSpec>>,
+    model: List<bool>,
+) -> bool
+    implements verify_model_spec
+{
+    if num_vars < 0 || model.len() < num_vars {
+        return false;
+    }
+    for clause in clauses {
+        if !clause_satisfied(clause, model) {
+            return false;
+        }
+    }
+    true
+}
+
+pub total fn constraint_satisfied(c: CrossConstraintSpec, table: List<Int>) -> bool {
+    match c {
+        CrossConstraintSpec::EqualOutputs(a, b) => {
+            match (table.get(a), table.get(b)) {
+                (Some(va), Some(vb)) => va == vb,
+                _ => true,
+            }
+        }
+        CrossConstraintSpec::NotEqualOutputs(a, b) => {
+            match (table.get(a), table.get(b)) {
+                (Some(va), Some(vb)) => va != vb,
+                _ => true,
+            }
+        }
+        CrossConstraintSpec::DisallowedCombo(assignments) => {
+            for pair in assignments {
+                match table.get(pair.input_idx) {
+                    Some(actual_y) => {
+                        if actual_y != pair.output_idx {
+                            return true;
+                        }
+                    }
+                    None => return true,
+                }
+            }
+            false
+        }
+    }
+}
+
+contract verify_table_solution_spec(
+    num_inputs: Int,
+    allowed_outputs: List<List<Int>>,
+    cross_constraints: List<CrossConstraintSpec>,
+    table: List<Int>,
+) -> bool
+
+law table_length_mismatch_rejected(
+    num_inputs: Int,
+    allowed_outputs: List<List<Int>>,
+    cross_constraints: List<CrossConstraintSpec>,
+    table: List<Int>,
+) for verify_table_solution_spec
+    requires table.len() != num_inputs
+{
+    verify_table_solution_spec(num_inputs, allowed_outputs, cross_constraints, table) == false
+}
+
+law empty_table_without_constraints_accepted(
+    allowed_outputs: List<List<Int>>,
+) for verify_table_solution_spec {
+    verify_table_solution_spec(0, allowed_outputs, [], []) == true
+}
+
+law empty_disallowed_combo_rejected(
+    allowed_outputs: List<List<Int>>,
+) for verify_table_solution_spec {
+    verify_table_solution_spec(
+        0,
+        allowed_outputs,
+        [CrossConstraintSpec::DisallowedCombo([])],
+        [],
+    ) == false
+}
+
+law oob_equal_outputs_ignored(
+    allowed_outputs: List<List<Int>>,
+) for verify_table_solution_spec {
+    verify_table_solution_spec(
+        0,
+        allowed_outputs,
+        [CrossConstraintSpec::EqualOutputs(-1, 1)],
+        [],
+    ) == true
+}
+
+pub total fn verify_table_solution(
+    num_inputs: Int,
+    allowed_outputs: List<List<Int>>,
+    cross_constraints: List<CrossConstraintSpec>,
+    table: List<Int>,
+) -> bool
+    implements verify_table_solution_spec
+{
+    if table.len() != num_inputs {
+        return false;
+    }
+    let mut idx = 0;
+    for y in table {
+        match allowed_outputs.get(idx) {
+            Some(allowed_i) => {
+                if !allowed_i.contains(y) {
+                    return false;
+                }
+            }
+            None => return false,
+        }
+        idx = idx + 1;
+    }
+    for c in cross_constraints {
+        if !constraint_satisfied(c, table) {
+            return false;
+        }
+    }
+    true
+}
+
+decision DEC_SMT_EMPTY_CLAUSE_REJECTED for verify_model_spec {
+    input: (1, [[]], [true]),
+    expect: false,
+    rationale: "An empty CNF clause is unsatisfiable under any assignment",
+}
+
+decision DEC_SMT_SHORT_MODEL_REJECTED for verify_model_spec {
+    input: (2, [[LitSpec { var_id: 0, is_neg: false }]], [true]),
+    expect: false,
+    rationale: "Model shorter than num_vars is rejected",
+}
+
+decision DEC_SMT_VALID_MODEL_ACCEPTED for verify_model_spec {
+    input: (2, [[LitSpec { var_id: 0, is_neg: false }], [LitSpec { var_id: 1, is_neg: true }]], [true, false]),
+    expect: true,
+    rationale: "Model satisfying all positive and negative literals is accepted",
+}
+
+decision DEC_SMT_TABLE_LEN_MISMATCH for verify_table_solution_spec {
+    input: (2, [[0], [0]], [], [0]),
+    expect: false,
+    rationale: "Table whose length differs from num_inputs is rejected",
+}
+
+decision DEC_SMT_TABLE_OOB_CONSTRAINTS_IGNORED for verify_table_solution_spec {
+    input: (
+        2,
+        [[0, 1], [0, 1]],
+        [
+            CrossConstraintSpec::EqualOutputs(0, 9),
+            CrossConstraintSpec::NotEqualOutputs(9, 1),
+            CrossConstraintSpec::DisallowedCombo([
+                TableAssignmentSpec { input_idx: 0, output_idx: 0 },
+                TableAssignmentSpec { input_idx: 9, output_idx: 0 },
+            ]),
+        ],
+        [0, 1],
+    ),
+    expect: true,
+    rationale: "Out-of-bounds indices in cross constraints do not falsely reject a valid table",
+}
+
+decision DEC_SMT_TABLE_EMPTY_DISALLOWED_COMBO_REJECTED for verify_table_solution_spec {
+    input: (1, [[0]], [CrossConstraintSpec::DisallowedCombo([])], [0]),
+    expect: false,
+    rationale: "Empty DisallowedCombo is vacuously matched and always rejects",
+}

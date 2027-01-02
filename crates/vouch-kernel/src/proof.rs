@@ -2,9 +2,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use num_bigint::BigInt;
-use num_traits::{Signed, Zero};
+use num_traits::Zero;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use vouch_self_core::linear_arith as self_linear_arith;
 
 use crate::admit::{
     PathFacts, TypeRegistry, admit_env, build_registry_and_topo, check_domain,
@@ -2488,9 +2489,8 @@ impl<'a> ProofChecker<'a> {
         scope: &BTreeMap<VarId, VclType>,
         hyps: &BTreeMap<String, VclProp>,
     ) -> Result<(), KernelError> {
-        let mut comb = AffineForm::default();
-        let mut all_eq = true;
-
+        let mut extracted_hyps: Vec<(LinearConstraint, &BigInt)> =
+            Vec::with_capacity(weighted_hyps.len());
         for (hyp_name, weight) in weighted_hyps {
             let hyp_prop = hyps.get(hyp_name).ok_or_else(|| {
                 self.reject(format!("LinearArith unknown hypothesis '{hyp_name}'"))
@@ -2502,65 +2502,54 @@ impl<'a> ProofChecker<'a> {
                         "LinearArith hypothesis '{hyp_name}' is not a linear Int equality or inequality"
                     ))
                 })?;
-
-            match constraint {
-                LinearConstraint::EqZero(form) => {
-                    comb.add_scaled(&form, weight);
-                }
-                LinearConstraint::GeZero(form) => {
-                    if weight.is_negative() {
-                        return Err(self.reject(format!(
-                            "LinearArith negative weight ({weight}) on inequality hypothesis '{hyp_name}'"
-                        )));
-                    }
-                    all_eq = false;
-                    comb.add_scaled(&form, weight);
-                }
-            }
+            extracted_hyps.push((constraint, weight));
         }
 
-        // Farkas contradiction: derived constant c < 0 >= 0, or c == 0 with c != 0.
-        if comb.coeffs.is_empty()
-            && (comb.constant.is_negative() || (all_eq && !comb.constant.is_zero()))
-        {
-            return Ok(());
-        }
+        let goal_constraint = self.extract_linear_constraint(goal, scope);
 
-        let goal_constraint = self.extract_linear_constraint(goal, scope).ok_or_else(|| {
-            self.reject("LinearArith goal is not a linear Int equality or inequality")
-        })?;
+        let mut atom_ids: BTreeMap<&[u8], u64> = BTreeMap::new();
+        let mut next_atom_id = 0u64;
 
-        match goal_constraint {
-            LinearConstraint::EqZero(g) => {
-                if !all_eq {
-                    return Err(
-                        self.reject("LinearArith equality goal cannot use inequality hypotheses")
-                    );
+        let core_hyps: Vec<self_linear_arith::WeightedConstraint> = extracted_hyps
+            .iter()
+            .map(|(c, weight)| {
+                let constraint = match c {
+                    LinearConstraint::EqZero(form) => self_linear_arith::LinearConstraint::EqZero(
+                        intern_affine_form(form, &mut atom_ids, &mut next_atom_id),
+                    ),
+                    LinearConstraint::GeZero(form) => self_linear_arith::LinearConstraint::GeZero(
+                        intern_affine_form(form, &mut atom_ids, &mut next_atom_id),
+                    ),
+                };
+                self_linear_arith::WeightedConstraint {
+                    constraint,
+                    weight: (*weight).clone(),
                 }
-                let mut diff = g;
-                diff.add_scaled(&comb, &BigInt::from(-1));
-                if diff.coeffs.is_empty() && diff.constant.is_zero() {
-                    Ok(())
-                } else {
-                    Err(self.reject(format!(
-                        "LinearArith equality residual is non-zero (atoms: {}, const: {})",
-                        diff.coeffs.len(),
-                        diff.constant
-                    )))
-                }
+            })
+            .collect();
+
+        let core_goal = goal_constraint.as_ref().map(|c| match c {
+            LinearConstraint::EqZero(form) => self_linear_arith::LinearConstraint::EqZero(
+                intern_affine_form(form, &mut atom_ids, &mut next_atom_id),
+            ),
+            LinearConstraint::GeZero(form) => self_linear_arith::LinearConstraint::GeZero(
+                intern_affine_form(form, &mut atom_ids, &mut next_atom_id),
+            ),
+        });
+
+        match self_linear_arith::check_farkas_cert(&core_hyps, &core_goal) {
+            self_linear_arith::FarkasVerdict::Valid => Ok(()),
+            self_linear_arith::FarkasVerdict::NegativeWeightOnInequality => {
+                Err(self.reject("LinearArith negative weight on inequality hypothesis"))
             }
-            LinearConstraint::GeZero(g) => {
-                let mut diff = g;
-                diff.add_scaled(&comb, &BigInt::from(-1));
-                if diff.coeffs.is_empty() && !diff.constant.is_negative() {
-                    Ok(())
-                } else {
-                    Err(self.reject(format!(
-                        "LinearArith inequality residual failed (atoms: {}, const: {})",
-                        diff.coeffs.len(),
-                        diff.constant
-                    )))
-                }
+            self_linear_arith::FarkasVerdict::NonLinearGoal => {
+                Err(self.reject("LinearArith goal is not a linear Int equality or inequality"))
+            }
+            self_linear_arith::FarkasVerdict::InequalityUsedForEqualityGoal => {
+                Err(self.reject("LinearArith equality goal cannot use inequality hypotheses"))
+            }
+            self_linear_arith::FarkasVerdict::NonZeroResidual => {
+                Err(self.reject("LinearArith residual check failed"))
             }
         }
     }
@@ -3202,6 +3191,31 @@ impl AffineForm {
 enum LinearConstraint {
     EqZero(AffineForm),
     GeZero(AffineForm),
+}
+
+fn intern_affine_form<'a>(
+    form: &'a AffineForm,
+    atom_ids: &mut BTreeMap<&'a [u8], u64>,
+    next_atom_id: &mut u64,
+) -> self_linear_arith::AffineForm {
+    let mut coeffs = vouch_rt::BTreeMap::new();
+    for (k, v) in &form.coeffs {
+        let id = if let Some(&existing) = atom_ids.get(k.as_slice()) {
+            existing
+        } else {
+            let fresh = *next_atom_id;
+            *next_atom_id = next_atom_id
+                .checked_add(1)
+                .expect("LinearArith atom ID overflow");
+            atom_ids.insert(k.as_slice(), fresh);
+            fresh
+        };
+        coeffs.insert(id, v.clone());
+    }
+    self_linear_arith::AffineForm {
+        coeffs,
+        constant: form.constant.clone(),
+    }
 }
 
 // -----------------------------------------------------------------------------

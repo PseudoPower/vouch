@@ -1,5 +1,6 @@
 pub mod clarify;
 pub mod domain;
+pub mod export_rust;
 pub mod gate;
 pub mod local_diag;
 
@@ -41,6 +42,7 @@ use vouch_smt::{SolverBackend, SolverBudget};
 
 use crate::clarify::{ClarifyOptions, exec_clarify};
 use crate::domain::{load_toml_domains, parse_inline_input_domain, parse_scalar_domain};
+use crate::export_rust::{RustExportOptions, export_rust_vectors, resolve_rust_target_signature};
 use crate::gate::{GateOptions, exec_gate};
 use crate::local_diag::{LocalDiagStatus, LocalDiagnosticsReport, diagnose_obligations};
 use vouch_vir::{VirBackendTarget, check_backend_boundary};
@@ -56,6 +58,21 @@ pub enum CodegenTarget {
     Rust,
     Wasm,
     C,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum RustCodegenMode {
+    Crate,
+    Module,
+}
+
+impl RustCodegenMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            RustCodegenMode::Crate => "crate",
+            RustCodegenMode::Module => "module",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -363,6 +380,10 @@ pub enum Command {
         #[arg(long)]
         prefix: Option<String>,
 
+        /// Rust emission mode (`crate` or `module`; default: `crate`; only valid with `--target rust`).
+        #[arg(long, value_enum)]
+        rust_mode: Option<RustCodegenMode>,
+
         #[arg(short = 'o', long)]
         output: Option<PathBuf>,
 
@@ -401,6 +422,45 @@ pub enum Command {
         /// C11 symbol prefix (valid `[a-zA-Z_][a-zA-Z0-9_]*`, default: `vouch`).
         #[arg(long, default_value = "vouch")]
         prefix: String,
+
+        #[arg(long, allow_hyphen_values = true)]
+        input: Option<String>,
+
+        #[arg(long)]
+        domain: Option<PathBuf>,
+
+        #[arg(long)]
+        decisions: Option<PathBuf>,
+
+        /// Optional `.vcases.json` regression corpus loaded via `vouch_explore::load_corpus`.
+        #[arg(long)]
+        corpus: Option<PathBuf>,
+
+        /// Disable automatic type-directed oracle sampling when no `--input`/`--domain` is given.
+        #[arg(long)]
+        no_sample: bool,
+
+        #[arg(long, default_value_t = 32)]
+        max_inputs: u64,
+
+        #[arg(long, default_value_t = 20_000)]
+        fuel: u64,
+
+        #[arg(short = 'o', long)]
+        output: Option<PathBuf>,
+    },
+
+    /// Export a contract, `spec`, or `fn` to a self-contained `#![forbid(unsafe_code)]` Rust test-vector module.
+    ExportRust {
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+
+        #[arg(long)]
+        target: String,
+
+        /// Optional verified model / candidate `fn` name used to compute expected outputs.
+        #[arg(long)]
+        oracle: Option<String>,
 
         #[arg(long, allow_hyphen_values = true)]
         input: Option<String>,
@@ -801,6 +861,7 @@ fn execute_cli(cli: Cli) -> CliOutcome {
             files,
             target,
             prefix,
+            rust_mode,
             output,
             proof,
             alethe,
@@ -812,6 +873,7 @@ fn execute_cli(cli: Cli) -> CliOutcome {
             &files,
             target,
             prefix.as_deref(),
+            rust_mode,
             output.as_deref(),
             &proof,
             &alethe,
@@ -838,6 +900,32 @@ fn execute_cli(cli: Cli) -> CliOutcome {
             &target,
             oracle.as_deref(),
             &prefix,
+            input.as_deref(),
+            domain.as_deref(),
+            decisions.as_deref(),
+            corpus.as_deref(),
+            no_sample,
+            max_inputs,
+            fuel,
+            output.as_deref(),
+        ),
+        Command::ExportRust {
+            files,
+            target,
+            oracle,
+            input,
+            domain,
+            decisions,
+            corpus,
+            no_sample,
+            max_inputs,
+            fuel,
+            output,
+        } => exec_export_rust(
+            format,
+            &files,
+            &target,
+            oracle.as_deref(),
             input.as_deref(),
             domain.as_deref(),
             decisions.as_deref(),
@@ -5969,6 +6057,7 @@ fn exec_codegen(
     files: &[PathBuf],
     target: CodegenTarget,
     prefix: Option<&str>,
+    rust_mode: Option<RustCodegenMode>,
     output_path: Option<&Path>,
     proof_paths: &[PathBuf],
     alethe_paths: &[PathBuf],
@@ -5984,6 +6073,15 @@ fn exec_codegen(
         );
         return render_diagnostics(format, None, &[d]);
     }
+    if rust_mode.is_some() && target != CodegenTarget::Rust {
+        let d = Diagnostic::new(
+            DiagCode::E0001IoOrCli,
+            "`codegen --rust-mode` is only supported with `--target rust`",
+            None,
+        );
+        return render_diagnostics(format, None, &[d]);
+    }
+    let effective_rust_mode = rust_mode.unwrap_or(RustCodegenMode::Crate);
     let effective_c_prefix = prefix.unwrap_or("vouch");
     if target == CodegenTarget::C
         && let Err(err) = validate_prefix(effective_c_prefix)
@@ -6133,12 +6231,13 @@ fn exec_codegen(
     let wrapper_names: Vec<&str> = vir.wrappers.iter().map(|w| w.name.as_str()).collect();
 
     let (target_name, generated, boundary_target, wasm_out_path) = match target {
-        CodegenTarget::Rust => (
-            "rust",
-            vouch_codegen_rust::emit_rust(&vir),
-            VirBackendTarget::Rust,
-            None,
-        ),
+        CodegenTarget::Rust => {
+            let emitted = match effective_rust_mode {
+                RustCodegenMode::Crate => vouch_codegen_rust::emit_rust(&vir),
+                RustCodegenMode::Module => vouch_codegen_rust::emit_rust_module(&vir),
+            };
+            ("rust", emitted, VirBackendTarget::Rust, None)
+        }
         CodegenTarget::Wasm => {
             let wasm_rs = vouch_codegen_rust::emit_wasm_rust(&vir);
             let wants_wasm_bin = output_path
@@ -6233,7 +6332,12 @@ fn exec_codegen(
                 "exit_code": 0,
             });
             if let Some(obj) = payload.as_object_mut() {
-                if target == CodegenTarget::Wasm {
+                if target == CodegenTarget::Rust {
+                    obj.insert(
+                        "rust_mode".to_string(),
+                        serde_json::json!(effective_rust_mode.as_str()),
+                    );
+                } else if target == CodegenTarget::Wasm {
                     obj.insert(
                         "wasm_exports".to_string(),
                         serde_json::to_value(&boundary.wasm_exports).unwrap(),
@@ -6338,6 +6442,118 @@ fn c11_error_diag(err: &C11ExportError) -> Diagnostic {
     Diagnostic::new(code, err.to_string(), None)
 }
 
+struct ExportInputsBundle {
+    sm: SourceMap,
+    module: SirModule,
+    input_domain: Option<vouch_explore::InputDomainSpec>,
+    sampling_profile: Option<vouch_explore::SamplingProfile>,
+    corpus: Vec<CorpusCase>,
+}
+
+fn load_export_module_and_sources(
+    format: OutputFormat,
+    files: &[PathBuf],
+    decisions_path: Option<&Path>,
+) -> Result<(SourceMap, SirModule), CliOutcome> {
+    let mut all_paths = files.to_vec();
+    if let Some(dp) = decisions_path {
+        all_paths.push(dp.to_path_buf());
+    }
+    let sources =
+        load_source_files(&all_paths).map_err(|d| render_diagnostics(format, None, &[d]))?;
+    let (sm, sir_res) = compile(&sources);
+    match sir_res {
+        Ok(m) => Ok((sm, m)),
+        Err(diags) => Err(render_diagnostics(format, Some(&sm), &diags)),
+    }
+}
+
+fn load_export_domains_and_corpus(
+    format: OutputFormat,
+    sm: SourceMap,
+    module: SirModule,
+    params: &[vouch_sir::SirParam],
+    inline_input: Option<&str>,
+    domain_file: Option<&Path>,
+    corpus_path: Option<&Path>,
+) -> Result<ExportInputsBundle, CliOutcome> {
+    let loaded = if let Some(df) = domain_file {
+        let raw = fs::read_to_string(df).map_err(|e| {
+            let d = Diagnostic::new(
+                DiagCode::E0001IoOrCli,
+                format!("failed to read domain file '{}': {e}", df.display()),
+                None,
+            );
+            render_diagnostics(format, Some(&sm), &[d])
+        })?;
+        load_toml_domains(&module, &raw, params, None)
+            .map_err(|d| render_diagnostics(format, Some(&sm), &[d]))?
+    } else {
+        domain::LoadedDomains {
+            input: None,
+            output: None,
+            sampling: None,
+        }
+    };
+
+    let input_domain = if let Some(raw_in) = inline_input {
+        Some(
+            parse_inline_input_domain(raw_in, params)
+                .map_err(|diag| render_diagnostics(format, Some(&sm), &[diag]))?,
+        )
+    } else {
+        loaded.input
+    };
+
+    let corpus: Vec<CorpusCase> = if let Some(cp) = corpus_path {
+        load_corpus(cp, &module).map_err(|e| {
+            let d = Diagnostic::new(
+                DiagCode::E0001IoOrCli,
+                format!("failed to load corpus '{}': {e}", cp.display()),
+                None,
+            );
+            render_diagnostics(format, Some(&sm), &[d])
+        })?
+    } else {
+        Vec::new()
+    };
+
+    Ok(ExportInputsBundle {
+        sm,
+        module,
+        input_domain,
+        sampling_profile: loaded.sampling,
+        corpus,
+    })
+}
+
+fn write_cli_output_file(
+    format: OutputFormat,
+    out_path: &Path,
+    content: &str,
+) -> Result<(), CliOutcome> {
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+        && let Err(e) = fs::create_dir_all(parent)
+    {
+        let d = Diagnostic::new(
+            DiagCode::E0001IoOrCli,
+            format!("failed to create directory '{}': {e}", parent.display()),
+            None,
+        );
+        return Err(render_diagnostics(format, None, &[d]));
+    }
+    if let Err(e) = fs::write(out_path, content) {
+        let d = Diagnostic::new(
+            DiagCode::E0001IoOrCli,
+            format!("failed to write '{}': {e}", out_path.display()),
+            None,
+        );
+        return Err(render_diagnostics(format, None, &[d]));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn exec_export_c(
     format: OutputFormat,
@@ -6358,112 +6574,51 @@ fn exec_export_c(
         return render_diagnostics(format, None, &[c11_error_diag(&err)]);
     }
 
-    let mut all_paths = files.to_vec();
-    if let Some(dp) = decisions_path {
-        all_paths.push(dp.to_path_buf());
-    }
-    let sources = match load_source_files(&all_paths) {
-        Ok(s) => s,
-        Err(d) => return render_diagnostics(format, None, &[d]),
-    };
-    let (sm, sir_res) = compile(&sources);
-    let module = match sir_res {
-        Ok(m) => m,
-        Err(diags) => return render_diagnostics(format, Some(&sm), &diags),
+    let (sm, module) = match load_export_module_and_sources(format, files, decisions_path) {
+        Ok(pair) => pair,
+        Err(outcome) => return outcome,
     };
 
-    let resolved = match resolve_target_signature(&module, target) {
-        Ok(r) => r,
+    let params = match resolve_target_signature(&module, target) {
+        Ok(r) => r.params.to_vec(),
         Err(err) => return render_diagnostics(format, Some(&sm), &[c11_error_diag(&err)]),
     };
 
-    let loaded = if let Some(df) = domain_file {
-        let raw = match fs::read_to_string(df) {
-            Ok(s) => s,
-            Err(e) => {
-                let d = Diagnostic::new(
-                    DiagCode::E0001IoOrCli,
-                    format!("failed to read domain file '{}': {e}", df.display()),
-                    None,
-                );
-                return render_diagnostics(format, Some(&sm), &[d]);
-            }
-        };
-        match load_toml_domains(&module, &raw, resolved.params, None) {
-            Ok(l) => l,
-            Err(d) => return render_diagnostics(format, Some(&sm), &[d]),
-        }
-    } else {
-        domain::LoadedDomains {
-            input: None,
-            output: None,
-            sampling: None,
-        }
-    };
-
-    let input_domain = if let Some(raw_in) = inline_input {
-        match parse_inline_input_domain(raw_in, resolved.params) {
-            Ok(d) => Some(d),
-            Err(diag) => return render_diagnostics(format, Some(&sm), &[diag]),
-        }
-    } else {
-        loaded.input
-    };
-
-    let corpus_cases: Vec<CorpusCase> = if let Some(cp) = corpus_path {
-        match load_corpus(cp, &module) {
-            Ok(cs) => cs,
-            Err(e) => {
-                let d = Diagnostic::new(
-                    DiagCode::E0001IoOrCli,
-                    format!("failed to load corpus '{}': {e}", cp.display()),
-                    None,
-                );
-                return render_diagnostics(format, Some(&sm), &[d]);
-            }
-        }
-    } else {
-        Vec::new()
+    let bundle = match load_export_domains_and_corpus(
+        format,
+        sm,
+        module,
+        &params,
+        inline_input,
+        domain_file,
+        corpus_path,
+    ) {
+        Ok(b) => b,
+        Err(outcome) => return outcome,
     };
 
     let exported = match export_c11_header(
-        &module,
+        &bundle.module,
         &C11ExportOptions {
             target,
             oracle,
             prefix,
-            input_domain: input_domain.as_ref(),
-            sampling_profile: loaded.sampling.as_ref(),
-            corpus: &corpus_cases,
+            input_domain: bundle.input_domain.as_ref(),
+            sampling_profile: bundle.sampling_profile.as_ref(),
+            corpus: &bundle.corpus,
             no_sample,
             max_inputs,
             fuel,
         },
     ) {
         Ok(out) => out,
-        Err(err) => return render_diagnostics(format, Some(&sm), &[c11_error_diag(&err)]),
+        Err(err) => return render_diagnostics(format, Some(&bundle.sm), &[c11_error_diag(&err)]),
     };
 
-    if let Some(out_path) = output_path {
-        if let Some(parent) = out_path.parent()
-            && !parent.as_os_str().is_empty()
-            && let Err(e) = fs::create_dir_all(parent)
-        {
-            let d = Diagnostic::new(
-                DiagCode::E0001IoOrCli,
-                format!("failed to create directory '{}': {e}", parent.display()),
-                None,
-            );
-            return render_diagnostics(format, None, &[d]);
-        }
-        if let Err(e) = fs::write(out_path, &exported.header) {
-            let d = Diagnostic::new(
-                DiagCode::E0001IoOrCli,
-                format!("failed to write '{}': {e}", out_path.display()),
-                None,
-            );
-            return render_diagnostics(format, None, &[d]);
-        }
+    if let Some(out_path) = output_path
+        && let Err(outcome) = write_cli_output_file(format, out_path, &exported.header)
+    {
+        return outcome;
     }
 
     match format {
@@ -6519,5 +6674,235 @@ fn exec_export_c(
                 }
             }
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exec_export_rust(
+    format: OutputFormat,
+    files: &[PathBuf],
+    target: &str,
+    oracle: Option<&str>,
+    inline_input: Option<&str>,
+    domain_file: Option<&Path>,
+    decisions_path: Option<&Path>,
+    corpus_path: Option<&Path>,
+    no_sample: bool,
+    max_inputs: u64,
+    fuel: u64,
+    output_path: Option<&Path>,
+) -> CliOutcome {
+    let (sm, module) = match load_export_module_and_sources(format, files, decisions_path) {
+        Ok(pair) => pair,
+        Err(outcome) => return outcome,
+    };
+
+    let params = match resolve_rust_target_signature(&module, target) {
+        Ok(r) => r.params.to_vec(),
+        Err(err) => return render_diagnostics(format, Some(&sm), &[err.to_diagnostic()]),
+    };
+
+    let bundle = match load_export_domains_and_corpus(
+        format,
+        sm,
+        module,
+        &params,
+        inline_input,
+        domain_file,
+        corpus_path,
+    ) {
+        Ok(b) => b,
+        Err(outcome) => return outcome,
+    };
+
+    let exported = match export_rust_vectors(
+        &bundle.module,
+        &RustExportOptions {
+            target,
+            oracle,
+            input_domain: bundle.input_domain.as_ref(),
+            sampling_profile: bundle.sampling_profile.as_ref(),
+            corpus: &bundle.corpus,
+            no_sample,
+            max_inputs,
+            fuel,
+        },
+    ) {
+        Ok(out) => out,
+        Err(err) => return render_diagnostics(format, Some(&bundle.sm), &[err.to_diagnostic()]),
+    };
+
+    if let Some(out_path) = output_path
+        && let Err(outcome) = write_cli_output_file(format, out_path, &exported.source)
+    {
+        return outcome;
+    }
+
+    match format {
+        OutputFormat::Json => {
+            let payload = serde_json::json!({
+                "command": "export-rust",
+                "sir_digest": exported.sir_digest,
+                "target": exported.target,
+                "oracle": exported.oracle,
+                "case_counts": {
+                    "decision_exact": exported.case_counts.decision_exact,
+                    "decision_where": exported.case_counts.decision_where,
+                    "sampled_oracle": exported.case_counts.sampled_oracle,
+                    "corpus_regression": exported.case_counts.corpus_regression,
+                    "total": exported.case_counts.total,
+                },
+                "output_path": output_path.map(|p| p.display().to_string()),
+                "source": exported.source,
+                "exit_code": 0,
+            });
+            CliOutcome {
+                exit_code: 0,
+                stdout: serde_json::to_string_pretty(&payload).unwrap() + "\n",
+                stderr: String::new(),
+            }
+        }
+        OutputFormat::Text => {
+            if let Some(out_path) = output_path {
+                CliOutcome {
+                    exit_code: 0,
+                    stdout: format!(
+                        "export-rust {} => {} (digest={}, cases={} [exact={}, where={}, sampled={}, corpus={}])\n",
+                        exported.target,
+                        out_path.display(),
+                        &exported.sir_digest[..exported.sir_digest.len().min(12)],
+                        exported.case_counts.total,
+                        exported.case_counts.decision_exact,
+                        exported.case_counts.decision_where,
+                        exported.case_counts.sampled_oracle,
+                        exported.case_counts.corpus_regression,
+                    ),
+                    stderr: String::new(),
+                }
+            } else {
+                CliOutcome {
+                    exit_code: 0,
+                    stdout: exported.source,
+                    stderr: String::new(),
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static CLI_UNIT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn codegen_rust_mode_crate_module_and_fail_closed_non_rust() {
+        let id = CLI_UNIT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "vouch_cli_rust_mode_unit_{}_{}",
+            std::process::id(),
+            id
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let src_path = dir.join("sample.vch");
+        fs::write(
+            &src_path,
+            "pub total fn id_bool(x: bool) -> bool {\n    x\n}\n",
+        )
+        .unwrap();
+        let src_s = src_path.to_string_lossy().into_owned();
+
+        // Default (`crate`) and explicit `--rust-mode crate` emit `#![no_std]` and `extern crate alloc;`.
+        let out_default = run_from_iter([
+            "vouch", "--format", "json", "codegen", &src_s, "--target", "rust",
+        ]);
+        assert_eq!(out_default.exit_code, 0, "{}", out_default.stderr);
+        let j_default: serde_json::Value = serde_json::from_str(&out_default.stdout).unwrap();
+        assert_eq!(j_default["rust_mode"], "crate");
+        let default_src = j_default["source"].as_str().unwrap();
+        assert!(default_src.contains("#![no_std]"));
+        assert!(default_src.contains("extern crate alloc;"));
+
+        let out_crate = run_from_iter([
+            "vouch",
+            "--format",
+            "json",
+            "codegen",
+            &src_s,
+            "--target",
+            "rust",
+            "--rust-mode",
+            "crate",
+        ]);
+        assert_eq!(out_crate.exit_code, 0, "{}", out_crate.stderr);
+        let j_crate: serde_json::Value = serde_json::from_str(&out_crate.stdout).unwrap();
+        assert_eq!(j_crate["rust_mode"], "crate");
+        assert_eq!(j_crate["source"].as_str().unwrap(), default_src);
+
+        // `--rust-mode module` omits crate-root `#![no_std]` and `extern crate alloc;`.
+        let mod_out_path = dir.join("sample_mod.rs");
+        let mod_out_s = mod_out_path.to_string_lossy().into_owned();
+        let out_mod = run_from_iter([
+            "vouch",
+            "--format",
+            "json",
+            "codegen",
+            &src_s,
+            "--target",
+            "rust",
+            "--rust-mode",
+            "module",
+            "-o",
+            &mod_out_s,
+        ]);
+        assert_eq!(out_mod.exit_code, 0, "{}", out_mod.stderr);
+        let j_mod: serde_json::Value = serde_json::from_str(&out_mod.stdout).unwrap();
+        assert_eq!(j_mod["rust_mode"], "module");
+        let mod_src = fs::read_to_string(&mod_out_path).unwrap();
+        assert!(mod_src.starts_with("#![forbid(unsafe_code)]\n"));
+        assert!(mod_src.contains("clippy::all"));
+        assert!(!mod_src.contains("#![no_std]"));
+        assert!(!mod_src.contains("extern crate alloc;"));
+
+        // Passing `--rust-mode` with `--target wasm` or `--target c` fails closed (exit 2, E0001, no `-o` written).
+        for (bad_target, mode_val) in [
+            ("wasm", "module"),
+            ("wasm", "crate"),
+            ("c", "module"),
+            ("c", "crate"),
+        ] {
+            let forbidden_path = dir.join(format!("forbidden_{bad_target}_{mode_val}.out"));
+            let forbidden_s = forbidden_path.to_string_lossy().into_owned();
+            let out_bad = run_from_iter([
+                "vouch",
+                "--format",
+                "json",
+                "codegen",
+                &src_s,
+                "--target",
+                bad_target,
+                "--rust-mode",
+                mode_val,
+                "-o",
+                &forbidden_s,
+            ]);
+            assert_eq!(
+                out_bad.exit_code, 2,
+                "expected exit 2 for --target {bad_target} --rust-mode {mode_val}: {}",
+                out_bad.stdout
+            );
+            let j_bad: serde_json::Value = serde_json::from_str(&out_bad.stdout).unwrap();
+            assert_eq!(j_bad["diagnostics"][0]["code"], "E0001");
+            assert!(
+                !forbidden_path.exists(),
+                "failed codegen must never create output file"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1,0 +1,71 @@
+# Bounded domain for `vouch export-rust` differential testing against `vouch_rt::DeltaMap`.
+
+[[inputs]]
+base = {}
+ops = []
+
+[[inputs]]
+base = {}
+ops = [
+    { Set = [1, 10] },
+    "EqualsBase",
+    "Commit",
+    "EqualsBase",
+]
+
+[[inputs]]
+base = { "10" = 100, "20" = 200, "30" = 300 }
+ops = [
+    { Set = [5, 50] },
+    { Set = [20, 205] },
+    { Remove = 30 },
+    { Remove = 99 },
+    "EqualsBase",
+    "Commit",
+    "EqualsBase",
+]
+
+[[inputs]]
+base = { "10" = 100, "20" = 200 }
+ops = [
+    { Remove = 10 },
+    { Set = [20, -42] },
+    "EqualsBase",
+    "Rollback",
+    "EqualsBase",
+]
+
+[[inputs]]
+base = { "1" = 0, "2" = -5 }
+ops = [
+    { Set = [1, 1] },
+    { Set = [1, 0] },
+    "EqualsBase",
+    { Remove = 2 },
+    { Set = [2, -5] },
+    "EqualsBase",
+    "Commit",
+]
+
+[[inputs]]
+base = { "7" = 77 }
+ops = [
+    { Set = [8, 88] },
+    "Commit",
+    { Set = [9, 99] },
+    "Rollback",
+    { Remove = 7 },
+    "Commit",
+    "EqualsBase",
+]
+
+[[inputs]]
+base = { "1" = 1 }
+ops = [
+    { Remove = 1 },
+    "Commit",
+    { Remove = 1 },
+    "EqualsBase",
+    { Set = [1, 1] },
+    "EqualsBase",
+]

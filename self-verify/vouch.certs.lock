@@ -1,0 +1,603 @@
+schema = "vouch-certs-lock-v1"
+vcl_version = "vcl-k2-v2"
+
+[[entries]]
+kind = "vpf"
+proof_path = "proofs/gate_policy.vpf"
+proof_sha256 = "0b02fe16f76e557bce75186e63ddb978179009d9c067c7a14f3c6d10ae49226c"
+vcl_version = "vcl-k2-v2"
+theorem_id = "gate_satisfied::falsified_blocks_gate"
+property_kind = "ContractLaw"
+obligation_id = "law:gate_satisfied_spec/falsified_blocks_gate@gate_satisfied"
+obligation_digest = "21e9228ab552af84dc1848976ac21cb6650c0964a1417282349d96d06f968269"
+target_name = "gate_satisfied"
+target_digest = "08fd5447793e7568cbfd80e806cb2a36f1ada8f596c92b57cb72ac9809490b5b"
+env_digest = "060147fd292201f715bc01c8e1f087e7f739662f509fc948b7726761ff6f6741"
+proof_digest = "54ca0fbe8f8930871e1db103be4ed513f3ad99ad0091034f99eb3291ccce1cec"
+proved_proposition = "(forall observed: List<Enum#1>. (forall allowed: List<Enum#2>. (gate_satisfied(true, observed, allowed) == false)))"
+proof_source = "vpf"
+assumptions = [
+    "SIR-to-VCL lowering faithfully preserves source program semantics",
+    "Frontend and SIR-to-VCL lowering faithfully translate source contract/law obligation into VCL goal",
+]
+
+[[entries]]
+kind = "vpf"
+proof_path = "proofs/gate_policy.vpf"
+proof_sha256 = "0b02fe16f76e557bce75186e63ddb978179009d9c067c7a14f3c6d10ae49226c"
+vcl_version = "vcl-k2-v2"
+theorem_id = "gate_satisfied::empty_observed_fails"
+property_kind = "ContractLaw"
+obligation_id = "law:gate_satisfied_spec/empty_observed_fails@gate_satisfied"
+obligation_digest = "a12f6e2e3fcd294f7682e1a8896941d5ac5fb66ef260123b901c2c2fa4e32fba"
+target_name = "gate_satisfied"
+target_digest = "08fd5447793e7568cbfd80e806cb2a36f1ada8f596c92b57cb72ac9809490b5b"
+env_digest = "060147fd292201f715bc01c8e1f087e7f739662f509fc948b7726761ff6f6741"
+proof_digest = "54ca0fbe8f8930871e1db103be4ed513f3ad99ad0091034f99eb3291ccce1cec"
+proved_proposition = "(forall blocked: Bool. (forall allowed: List<Enum#2>. (gate_satisfied(blocked, [], allowed) == false)))"
+proof_source = "vpf"
+assumptions = [
+    "SIR-to-VCL lowering faithfully preserves source program semantics",
+    "Frontend and SIR-to-VCL lowering faithfully translate source contract/law obligation into VCL goal",
+]
+
+[[entries]]
+kind = "vpf"
+proof_path = "proofs/gate_policy.vpf"
+proof_sha256 = "0b02fe16f76e557bce75186e63ddb978179009d9c067c7a14f3c6d10ae49226c"
+vcl_version = "vcl-k2-v2"
+theorem_id = "gate_satisfied::falsified_observed_never_satisfies"
+property_kind = "ContractLaw"
+obligation_id = "law:gate_satisfied_spec/falsified_observed_never_satisfies@gate_satisfied"
+obligation_digest = "d4c6ee7d3ccf4c249c26dd8d827e0c6baf8389af598c27fab72b3b0d0f46f79c"
+target_name = "gate_satisfied"
+target_digest = "08fd5447793e7568cbfd80e806cb2a36f1ada8f596c92b57cb72ac9809490b5b"
+env_digest = "060147fd292201f715bc01c8e1f087e7f739662f509fc948b7726761ff6f6741"
+proof_digest = "54ca0fbe8f8930871e1db103be4ed513f3ad99ad0091034f99eb3291ccce1cec"
+proved_proposition = "(forall blocked: Bool. (forall allowed: List<Enum#2>. (gate_satisfied(blocked, [EvidenceKind::Falsified], allowed) == false)))"
+proof_source = "vpf"
+assumptions = [
+    "SIR-to-VCL lowering faithfully preserves source program semantics",
+    "Frontend and SIR-to-VCL lowering faithfully translate source contract/law obligation into VCL goal",
+]
+
+[[entries]]
+kind = "vpf"
+proof_path = "proofs/gate_policy_allow.vpf"
+proof_sha256 = "96dbb3fcf3d36206cd13fe380acdac510c62865d3ed5f50cd17c167b85421408"
+vcl_version = "vcl-k2-v2"
+theorem_id = "allow_matches::falsified_never_matched"
+property_kind = "ContractLaw"
+obligation_id = "law:allow_matches_spec/falsified_never_matched@allow_matches"
+obligation_digest = "a2f6f6b2401482ffbf61de95e6b3450f8f5c0db0a0543325eadc73643ee6e98f"
+target_name = "allow_matches"
+target_digest = "47a9f6be5f898c9711405f0bd5e539b96d53c3288387ef43262839bb06cdbc0c"
+env_digest = "454f48175e0383450d290c65da1bddf8fbb0b7988cc122c3d869d50db069bd18"
+proof_digest = "c88f02806a169386e23970ca9aec434ffe84a35cd8c6db02e7540eba6c349d5b"
+proved_proposition = "(forall allow: Enum#2. (allow_matches(allow, EvidenceKind::Falsified) == false))"
+proof_source = "vpf"
+assumptions = [
+    "SIR-to-VCL lowering faithfully preserves source program semantics",
+    "Frontend and SIR-to-VCL lowering faithfully translate source contract/law obligation into VCL goal",
+]
+
+[[entries]]
+kind = "vpf"
+proof_path = "proofs/gate_policy_allow.vpf"
+proof_sha256 = "96dbb3fcf3d36206cd13fe380acdac510c62865d3ed5f50cd17c167b85421408"
+vcl_version = "vcl-k2-v2"
+theorem_id = "allow_matches::unproved_never_matches_proved"
+property_kind = "ContractLaw"
+obligation_id = "law:allow_matches_spec/unproved_never_matches_proved@allow_matches"
+obligation_digest = "8924cb6556c802e7d21bdfec18cb5b35d54cf814842c4f5451a191cc0760a45f"
+target_name = "allow_matches"
+target_digest = "47a9f6be5f898c9711405f0bd5e539b96d53c3288387ef43262839bb06cdbc0c"
+env_digest = "454f48175e0383450d290c65da1bddf8fbb0b7988cc122c3d869d50db069bd18"
+proof_digest = "c88f02806a169386e23970ca9aec434ffe84a35cd8c6db02e7540eba6c349d5b"
+proved_proposition = "(forall observed: Enum#1. ((observed != EvidenceKind::Proved) ==> (allow_matches(AllowEvidence::Proved, observed) == false)))"
+proof_source = "vpf"
+assumptions = [
+    "SIR-to-VCL lowering faithfully preserves source program semantics",
+    "Frontend and SIR-to-VCL lowering faithfully translate source contract/law obligation into VCL goal",
+]
+
+[[entries]]
+kind = "vpf"
+proof_path = "proofs/gate_policy_allow.vpf"
+proof_sha256 = "96dbb3fcf3d36206cd13fe380acdac510c62865d3ed5f50cd17c167b85421408"
+vcl_version = "vcl-k2-v2"
+theorem_id = "allow_matches::unknown_only_matches_unknown_allowed"
+property_kind = "ContractLaw"
+obligation_id = "law:allow_matches_spec/unknown_only_matches_unknown_allowed@allow_matches"
+obligation_digest = "49bf22a8f83ea8f4da7fc28ae614ded982cddc4eba028499fb59443c4b648e44"
+target_name = "allow_matches"
+target_digest = "47a9f6be5f898c9711405f0bd5e539b96d53c3288387ef43262839bb06cdbc0c"
+env_digest = "454f48175e0383450d290c65da1bddf8fbb0b7988cc122c3d869d50db069bd18"
+proof_digest = "c88f02806a169386e23970ca9aec434ffe84a35cd8c6db02e7540eba6c349d5b"
+proved_proposition = "(forall allow: Enum#2. ((allow != AllowEvidence::UnknownAllowed) ==> (allow_matches(allow, EvidenceKind::Unknown) == false)))"
+proof_source = "vpf"
+assumptions = [
+    "SIR-to-VCL lowering faithfully preserves source program semantics",
+    "Frontend and SIR-to-VCL lowering faithfully translate source contract/law obligation into VCL goal",
+]
+
+[[entries]]
+kind = "vpf"
+proof_path = "proofs/gate_policy_dep.vpf"
+proof_sha256 = "f377f90004e640cc5cbcdb213f337f040d2a7af458b4149892c5ea1619378f99"
+vcl_version = "vcl-k2-v2"
+theorem_id = "is_forbidden_dep::specs_cannot_depend_on_src"
+property_kind = "ContractLaw"
+obligation_id = "law:is_forbidden_dep_spec/specs_cannot_depend_on_src@is_forbidden_dep"
+obligation_digest = "4ff0715d5d808594e9dcfbd505bc9f500b90e7a23d8447374e449789a70526c7"
+target_name = "is_forbidden_dep"
+target_digest = "116c87f0115b51fd1d74896e8a8d8f905aa765249c8586e14515b213b1e7be84"
+env_digest = "fb23703a896d0cb463953fd189f6d491c62880273e0f1c904e41fc87ed5ae106"
+proof_digest = "2c8f4f24598878846ae89e1f56c912f4c3bf80de1af3df9d9f83b1c28262f750"
+proved_proposition = "(is_forbidden_dep(LayerKind::Specs, LayerKind::Src) == true)"
+proof_source = "vpf"
+assumptions = [
+    "SIR-to-VCL lowering faithfully preserves source program semantics",
+    "Frontend and SIR-to-VCL lowering faithfully translate source contract/law obligation into VCL goal",
+]
+
+[[entries]]
+kind = "vpf"
+proof_path = "proofs/gate_policy_dep.vpf"
+proof_sha256 = "f377f90004e640cc5cbcdb213f337f040d2a7af458b4149892c5ea1619378f99"
+vcl_version = "vcl-k2-v2"
+theorem_id = "is_forbidden_dep::specs_cannot_depend_on_witnesses"
+property_kind = "ContractLaw"
+obligation_id = "law:is_forbidden_dep_spec/specs_cannot_depend_on_witnesses@is_forbidden_dep"
+obligation_digest = "eb2a69046803d81c0acdca8d2b36fcf498d42acdcf1963957a6ed87aa0ce1c6e"
+target_name = "is_forbidden_dep"
+target_digest = "116c87f0115b51fd1d74896e8a8d8f905aa765249c8586e14515b213b1e7be84"
+env_digest = "fb23703a896d0cb463953fd189f6d491c62880273e0f1c904e41fc87ed5ae106"
+proof_digest = "2c8f4f24598878846ae89e1f56c912f4c3bf80de1af3df9d9f83b1c28262f750"
+proved_proposition = "(is_forbidden_dep(LayerKind::Specs, LayerKind::Witnesses) == true)"
+proof_source = "vpf"
+assumptions = [
+    "SIR-to-VCL lowering faithfully preserves source program semantics",
+    "Frontend and SIR-to-VCL lowering faithfully translate source contract/law obligation into VCL goal",
+]
+
+[[entries]]
+kind = "vpf"
+proof_path = "proofs/gate_policy_dep.vpf"
+proof_sha256 = "f377f90004e640cc5cbcdb213f337f040d2a7af458b4149892c5ea1619378f99"
+vcl_version = "vcl-k2-v2"
+theorem_id = "is_forbidden_dep::witnesses_cannot_depend_on_src"
+property_kind = "ContractLaw"
+obligation_id = "law:is_forbidden_dep_spec/witnesses_cannot_depend_on_src@is_forbidden_dep"
+obligation_digest = "fa11c1c1d6f6eea4b862a36c754eb9b709163614090a3e92a5c4363f9b2906f5"
+target_name = "is_forbidden_dep"
+target_digest = "116c87f0115b51fd1d74896e8a8d8f905aa765249c8586e14515b213b1e7be84"
+env_digest = "fb23703a896d0cb463953fd189f6d491c62880273e0f1c904e41fc87ed5ae106"
+proof_digest = "2c8f4f24598878846ae89e1f56c912f4c3bf80de1af3df9d9f83b1c28262f750"
+proved_proposition = "(is_forbidden_dep(LayerKind::Witnesses, LayerKind::Src) == true)"
+proof_source = "vpf"
+assumptions = [
+    "SIR-to-VCL lowering faithfully preserves source program semantics",
+    "Frontend and SIR-to-VCL lowering faithfully translate source contract/law obligation into VCL goal",
+]
+
+[[entries]]
+kind = "vpf"
+proof_path = "proofs/gate_policy_dep.vpf"
+proof_sha256 = "f377f90004e640cc5cbcdb213f337f040d2a7af458b4149892c5ea1619378f99"
+vcl_version = "vcl-k2-v2"
+theorem_id = "is_forbidden_dep::src_and_other_never_forbidden"
+property_kind = "ContractLaw"
+obligation_id = "law:is_forbidden_dep_spec/src_and_other_never_forbidden@is_forbidden_dep"
+obligation_digest = "dcd38214529a6056ab014501721e63ae6aa2c12b46110f6436360ad8f17ef4e7"
+target_name = "is_forbidden_dep"
+target_digest = "116c87f0115b51fd1d74896e8a8d8f905aa765249c8586e14515b213b1e7be84"
+env_digest = "fb23703a896d0cb463953fd189f6d491c62880273e0f1c904e41fc87ed5ae106"
+proof_digest = "2c8f4f24598878846ae89e1f56c912f4c3bf80de1af3df9d9f83b1c28262f750"
+proved_proposition = "(forall to_layer: Enum#0. (if (!is_forbidden_dep(LayerKind::Src, to_layer)) then (!is_forbidden_dep(LayerKind::Other, to_layer)) else false))"
+proof_source = "vpf"
+assumptions = [
+    "SIR-to-VCL lowering faithfully preserves source program semantics",
+    "Frontend and SIR-to-VCL lowering faithfully translate source contract/law obligation into VCL goal",
+]
+
+[[entries]]
+kind = "vpf"
+proof_path = "proofs/gate_policy_dep.vpf"
+proof_sha256 = "f377f90004e640cc5cbcdb213f337f040d2a7af458b4149892c5ea1619378f99"
+vcl_version = "vcl-k2-v2"
+theorem_id = "is_forbidden_dep::same_layer_never_forbidden"
+property_kind = "ContractLaw"
+obligation_id = "law:is_forbidden_dep_spec/same_layer_never_forbidden@is_forbidden_dep"
+obligation_digest = "db2ca04f656913d331924ed030312feccc1d804bdc7a67f57c7ad0e832551f5a"
+target_name = "is_forbidden_dep"
+target_digest = "116c87f0115b51fd1d74896e8a8d8f905aa765249c8586e14515b213b1e7be84"
+env_digest = "fb23703a896d0cb463953fd189f6d491c62880273e0f1c904e41fc87ed5ae106"
+proof_digest = "2c8f4f24598878846ae89e1f56c912f4c3bf80de1af3df9d9f83b1c28262f750"
+proved_proposition = "(forall from_layer: Enum#0. (forall to_layer: Enum#0. ((from_layer == to_layer) ==> (is_forbidden_dep(from_layer, to_layer) == false))))"
+proof_source = "vpf"
+assumptions = [
+    "SIR-to-VCL lowering faithfully preserves source program semantics",
+    "Frontend and SIR-to-VCL lowering faithfully translate source contract/law obligation into VCL goal",
+]
+
+[[entries]]
+kind = "vpf"
+proof_path = "proofs/smt_verify.vpf"
+proof_sha256 = "125f3730fbaeb631d98e9598fe8cfc71c5448e8f482475a12aef22b21881d606"
+vcl_version = "vcl-k2-v2"
+theorem_id = "verify_table_solution::table_length_mismatch_rejected"
+property_kind = "ContractLaw"
+obligation_id = "law:verify_table_solution_spec/table_length_mismatch_rejected@verify_table_solution"
+obligation_digest = "a167fedc72064fd7038eaf494a021a17fe5674e97389cbd7c08f44910d993b84"
+target_name = "verify_table_solution"
+target_digest = "f45d81395509d5ed5e92e8bca4494973396998877bcd5ae317ef811af803eb10"
+env_digest = "d0028def03bdb7899615feebbc218bde63a61cdb237d809cb1bc931926ab71f3"
+proof_digest = "6e88768b24922fe203506aec4f0bb1b303ed14f44edd662af25fa33409b2bb62"
+proved_proposition = "(forall num_inputs: Int. (forall allowed_outputs: List<List<Int>>. (forall cross_constraints: List<Enum#3>. (forall table: List<Int>. ((list_len(table) != num_inputs) ==> (verify_table_solution(num_inputs, allowed_outputs, cross_constraints, table) == false))))))"
+proof_source = "vpf"
+assumptions = [
+    "SIR-to-VCL lowering faithfully preserves source program semantics",
+    "Frontend and SIR-to-VCL lowering faithfully translate source contract/law obligation into VCL goal",
+]
+
+[[entries]]
+kind = "vpf"
+proof_path = "proofs/smt_verify.vpf"
+proof_sha256 = "125f3730fbaeb631d98e9598fe8cfc71c5448e8f482475a12aef22b21881d606"
+vcl_version = "vcl-k2-v2"
+theorem_id = "verify_table_solution::empty_table_without_constraints_accepted"
+property_kind = "ContractLaw"
+obligation_id = "law:verify_table_solution_spec/empty_table_without_constraints_accepted@verify_table_solution"
+obligation_digest = "2ee49d305800e67f5c89e3d9db5e4b6003cf4001341c0f6b8d3f911a615fa493"
+target_name = "verify_table_solution"
+target_digest = "f45d81395509d5ed5e92e8bca4494973396998877bcd5ae317ef811af803eb10"
+env_digest = "d0028def03bdb7899615feebbc218bde63a61cdb237d809cb1bc931926ab71f3"
+proof_digest = "6e88768b24922fe203506aec4f0bb1b303ed14f44edd662af25fa33409b2bb62"
+proved_proposition = "(forall allowed_outputs: List<List<Int>>. (verify_table_solution(0, allowed_outputs, [], []) == true))"
+proof_source = "vpf"
+assumptions = [
+    "SIR-to-VCL lowering faithfully preserves source program semantics",
+    "Frontend and SIR-to-VCL lowering faithfully translate source contract/law obligation into VCL goal",
+]
+
+[[entries]]
+kind = "vpf"
+proof_path = "proofs/smt_verify.vpf"
+proof_sha256 = "125f3730fbaeb631d98e9598fe8cfc71c5448e8f482475a12aef22b21881d606"
+vcl_version = "vcl-k2-v2"
+theorem_id = "verify_table_solution::empty_disallowed_combo_rejected"
+property_kind = "ContractLaw"
+obligation_id = "law:verify_table_solution_spec/empty_disallowed_combo_rejected@verify_table_solution"
+obligation_digest = "9c20ee33c0d818d9f0f0f355be95aaa78334d48cd0ed3bb893898c2643299a12"
+target_name = "verify_table_solution"
+target_digest = "f45d81395509d5ed5e92e8bca4494973396998877bcd5ae317ef811af803eb10"
+env_digest = "d0028def03bdb7899615feebbc218bde63a61cdb237d809cb1bc931926ab71f3"
+proof_digest = "6e88768b24922fe203506aec4f0bb1b303ed14f44edd662af25fa33409b2bb62"
+proved_proposition = "(forall allowed_outputs: List<List<Int>>. (verify_table_solution(0, allowed_outputs, [CrossConstraintSpec::DisallowedCombo([])], []) == false))"
+proof_source = "vpf"
+assumptions = [
+    "SIR-to-VCL lowering faithfully preserves source program semantics",
+    "Frontend and SIR-to-VCL lowering faithfully translate source contract/law obligation into VCL goal",
+]
+
+[[entries]]
+kind = "vpf"
+proof_path = "proofs/smt_verify.vpf"
+proof_sha256 = "125f3730fbaeb631d98e9598fe8cfc71c5448e8f482475a12aef22b21881d606"
+vcl_version = "vcl-k2-v2"
+theorem_id = "verify_table_solution::oob_equal_outputs_ignored"
+property_kind = "ContractLaw"
+obligation_id = "law:verify_table_solution_spec/oob_equal_outputs_ignored@verify_table_solution"
+obligation_digest = "1868309498899fc1ee8358fadab21dc14faeaab9b1658628a7b8d0965e068171"
+target_name = "verify_table_solution"
+target_digest = "f45d81395509d5ed5e92e8bca4494973396998877bcd5ae317ef811af803eb10"
+env_digest = "d0028def03bdb7899615feebbc218bde63a61cdb237d809cb1bc931926ab71f3"
+proof_digest = "6e88768b24922fe203506aec4f0bb1b303ed14f44edd662af25fa33409b2bb62"
+proved_proposition = "(forall allowed_outputs: List<List<Int>>. (verify_table_solution(0, allowed_outputs, [CrossConstraintSpec::EqualOutputs(((-1), 1))], []) == true))"
+proof_source = "vpf"
+assumptions = [
+    "SIR-to-VCL lowering faithfully preserves source program semantics",
+    "Frontend and SIR-to-VCL lowering faithfully translate source contract/law obligation into VCL goal",
+]
+
+[[entries]]
+kind = "vpf"
+proof_path = "proofs/smt_verify_model.vpf"
+proof_sha256 = "ce90bfdb77ee8f8ff61fa8f8bab280b76f6087245a8bcd47eae8285edf575e43"
+vcl_version = "vcl-k2-v2"
+theorem_id = "verify_model::empty_clause_rejected"
+property_kind = "ContractLaw"
+obligation_id = "law:verify_model_spec/empty_clause_rejected@verify_model"
+obligation_digest = "8906a27769c115966e7c746dccbb1e97ec36171f70be13b5f3a81cc9bd1b4b9e"
+target_name = "verify_model"
+target_digest = "488a0561730100fe6dbe219f4af6fd63065d8df890f919c32a6c6d78bf1d5d4a"
+env_digest = "d2a12a46ac89d972dece186e28cf396672782883052b116aab1e1a251c8b6ecb"
+proof_digest = "47e025db123ab5b2fe19bcbf7427585028062178683fff761ddc3fc1f45310c3"
+proved_proposition = "(forall num_vars: Int. (forall model: List<Bool>. (verify_model(num_vars, [[]], model) == false)))"
+proof_source = "vpf"
+assumptions = [
+    "SIR-to-VCL lowering faithfully preserves source program semantics",
+    "Frontend and SIR-to-VCL lowering faithfully translate source contract/law obligation into VCL goal",
+]
+
+[[entries]]
+kind = "vpf"
+proof_path = "proofs/smt_verify_model.vpf"
+proof_sha256 = "ce90bfdb77ee8f8ff61fa8f8bab280b76f6087245a8bcd47eae8285edf575e43"
+vcl_version = "vcl-k2-v2"
+theorem_id = "verify_model::short_model_rejected"
+property_kind = "ContractLaw"
+obligation_id = "law:verify_model_spec/short_model_rejected@verify_model"
+obligation_digest = "f09d43be393d5d880eef25f8ae2f08b712f94a910d5bebd0568aea16e0ddf038"
+target_name = "verify_model"
+target_digest = "488a0561730100fe6dbe219f4af6fd63065d8df890f919c32a6c6d78bf1d5d4a"
+env_digest = "d2a12a46ac89d972dece186e28cf396672782883052b116aab1e1a251c8b6ecb"
+proof_digest = "47e025db123ab5b2fe19bcbf7427585028062178683fff761ddc3fc1f45310c3"
+proved_proposition = "(forall num_vars: Int. (forall clauses: List<List<Struct#0>>. (forall model: List<Bool>. ((list_len(model) < num_vars) ==> (verify_model(num_vars, clauses, model) == false)))))"
+proof_source = "vpf"
+assumptions = [
+    "SIR-to-VCL lowering faithfully preserves source program semantics",
+    "Frontend and SIR-to-VCL lowering faithfully translate source contract/law obligation into VCL goal",
+]
+
+[[entries]]
+kind = "vpf"
+proof_path = "proofs/smt_verify_model.vpf"
+proof_sha256 = "ce90bfdb77ee8f8ff61fa8f8bab280b76f6087245a8bcd47eae8285edf575e43"
+vcl_version = "vcl-k2-v2"
+theorem_id = "verify_model::negative_num_vars_rejected"
+property_kind = "ContractLaw"
+obligation_id = "law:verify_model_spec/negative_num_vars_rejected@verify_model"
+obligation_digest = "8a2203fd3c90db7398a0d333399fc29871316b6c0a029180f797947de705dcd8"
+target_name = "verify_model"
+target_digest = "488a0561730100fe6dbe219f4af6fd63065d8df890f919c32a6c6d78bf1d5d4a"
+env_digest = "d2a12a46ac89d972dece186e28cf396672782883052b116aab1e1a251c8b6ecb"
+proof_digest = "47e025db123ab5b2fe19bcbf7427585028062178683fff761ddc3fc1f45310c3"
+proved_proposition = "(forall num_vars: Int. (forall clauses: List<List<Struct#0>>. (forall model: List<Bool>. ((num_vars < 0) ==> (verify_model(num_vars, clauses, model) == false)))))"
+proof_source = "vpf"
+assumptions = [
+    "SIR-to-VCL lowering faithfully preserves source program semantics",
+    "Frontend and SIR-to-VCL lowering faithfully translate source contract/law obligation into VCL goal",
+]
+
+[[entries]]
+kind = "vpf"
+proof_path = "proofs/smt_verify_model.vpf"
+proof_sha256 = "ce90bfdb77ee8f8ff61fa8f8bab280b76f6087245a8bcd47eae8285edf575e43"
+vcl_version = "vcl-k2-v2"
+theorem_id = "verify_model::empty_formula_accepted"
+property_kind = "ContractLaw"
+obligation_id = "law:verify_model_spec/empty_formula_accepted@verify_model"
+obligation_digest = "fab9c44a10f5587410b48dee8573d9651db59a479ece5da6e9c723c86cad5993"
+target_name = "verify_model"
+target_digest = "488a0561730100fe6dbe219f4af6fd63065d8df890f919c32a6c6d78bf1d5d4a"
+env_digest = "d2a12a46ac89d972dece186e28cf396672782883052b116aab1e1a251c8b6ecb"
+proof_digest = "47e025db123ab5b2fe19bcbf7427585028062178683fff761ddc3fc1f45310c3"
+proved_proposition = "(forall num_vars: Int. (forall model: List<Bool>. ((if (num_vars >= 0) then (list_len(model) >= num_vars) else false) ==> (verify_model(num_vars, [], model) == true))))"
+proof_source = "vpf"
+assumptions = [
+    "SIR-to-VCL lowering faithfully preserves source program semantics",
+    "Frontend and SIR-to-VCL lowering faithfully translate source contract/law obligation into VCL goal",
+]
+
+[[entries]]
+kind = "vpf"
+proof_path = "proofs/linear_arith.vpf"
+proof_sha256 = "7a7d2675e1a691536e1531726f96315b966427fa3b0757d0ad262c87f22bd658"
+vcl_version = "vcl-k2-v2"
+theorem_id = "check_farkas_cert::negative_weight_on_ineq_rejected"
+property_kind = "ContractLaw"
+obligation_id = "law:check_farkas_cert_spec/negative_weight_on_ineq_rejected@check_farkas_cert"
+obligation_digest = "82269afa505b379018df368f32020ebc73b76c739da2fc09d0eba8c707baecc1"
+target_name = "check_farkas_cert"
+target_digest = "33c50b020b389c1412f34875b5e8f65eebe9d55275b24260f585403cd1ef19e0"
+env_digest = "f8581d7cfe5d3593c89adb5bcfbb6ff25b9d4337cf56713383490d873425e7ca"
+proof_digest = "991619b6b7bf10f2ab8316dc77e7c29969ae798e545f8100f492aea3fa25712a"
+proved_proposition = "(forall weighted_hyps: List<Struct#3>. (forall goal: Option<Enum#4>. (head_is_neg_ineq(weighted_hyps) ==> (check_farkas_cert(weighted_hyps, goal) == FarkasVerdict::NegativeWeightOnInequality))))"
+proof_source = "vpf"
+assumptions = [
+    "SIR-to-VCL lowering faithfully preserves source program semantics",
+    "Frontend and SIR-to-VCL lowering faithfully translate source contract/law obligation into VCL goal",
+]
+
+[[entries]]
+kind = "vpf"
+proof_path = "proofs/linear_arith.vpf"
+proof_sha256 = "7a7d2675e1a691536e1531726f96315b966427fa3b0757d0ad262c87f22bd658"
+vcl_version = "vcl-k2-v2"
+theorem_id = "check_farkas_cert::zero_hyp_non_contradiction_ineq_valid"
+property_kind = "ContractLaw"
+obligation_id = "law:check_farkas_cert_spec/zero_hyp_non_contradiction_ineq_valid@check_farkas_cert"
+obligation_digest = "61572b2df706a38d865c8638fcd8042c81970a4dfec09ab94179eeb22325534a"
+target_name = "check_farkas_cert"
+target_digest = "33c50b020b389c1412f34875b5e8f65eebe9d55275b24260f585403cd1ef19e0"
+env_digest = "f8581d7cfe5d3593c89adb5bcfbb6ff25b9d4337cf56713383490d873425e7ca"
+proof_digest = "991619b6b7bf10f2ab8316dc77e7c29969ae798e545f8100f492aea3fa25712a"
+proved_proposition = "(forall goal: Option<Enum#4>. ((match goal { Some(p$200222) => (match p$200222 { LinearConstraint::GeZero(p$200223) => (if (map_len(p$200223.#0) == 0) then (p$200223.#1 >= 0) else false), LinearConstraint::EqZero(_) => false }), None => false }) ==> (check_farkas_cert([], goal) == FarkasVerdict::Valid)))"
+proof_source = "vpf"
+assumptions = [
+    "SIR-to-VCL lowering faithfully preserves source program semantics",
+    "Frontend and SIR-to-VCL lowering faithfully translate source contract/law obligation into VCL goal",
+]
+
+[[entries]]
+kind = "vpf"
+proof_path = "proofs/linear_arith.vpf"
+proof_sha256 = "7a7d2675e1a691536e1531726f96315b966427fa3b0757d0ad262c87f22bd658"
+vcl_version = "vcl-k2-v2"
+theorem_id = "check_farkas_cert::zero_hyp_negative_ineq_rejected"
+property_kind = "ContractLaw"
+obligation_id = "law:check_farkas_cert_spec/zero_hyp_negative_ineq_rejected@check_farkas_cert"
+obligation_digest = "b6b0a1d22574303f383be0219bac3c638f1853a4b048a902e925632a06baf519"
+target_name = "check_farkas_cert"
+target_digest = "33c50b020b389c1412f34875b5e8f65eebe9d55275b24260f585403cd1ef19e0"
+env_digest = "f8581d7cfe5d3593c89adb5bcfbb6ff25b9d4337cf56713383490d873425e7ca"
+proof_digest = "991619b6b7bf10f2ab8316dc77e7c29969ae798e545f8100f492aea3fa25712a"
+proved_proposition = "(forall goal: Option<Enum#4>. ((match goal { Some(p$200296) => (match p$200296 { LinearConstraint::GeZero(p$200297) => (if (map_len(p$200297.#0) == 0) then (p$200297.#1 < 0) else false), LinearConstraint::EqZero(_) => false }), None => false }) ==> (check_farkas_cert([], goal) == FarkasVerdict::NonZeroResidual)))"
+proof_source = "vpf"
+assumptions = [
+    "SIR-to-VCL lowering faithfully preserves source program semantics",
+    "Frontend and SIR-to-VCL lowering faithfully translate source contract/law obligation into VCL goal",
+]
+
+[[entries]]
+kind = "vpf"
+proof_path = "proofs/linear_arith.vpf"
+proof_sha256 = "7a7d2675e1a691536e1531726f96315b966427fa3b0757d0ad262c87f22bd658"
+vcl_version = "vcl-k2-v2"
+theorem_id = "check_farkas_cert::equality_goal_rejects_ineq_hyps"
+property_kind = "ContractLaw"
+obligation_id = "law:check_farkas_cert_spec/equality_goal_rejects_ineq_hyps@check_farkas_cert"
+obligation_digest = "35b9382754cd5aebbfccd912cb47e0445e7abdfb40ff3c468ad50f50d757f29d"
+target_name = "check_farkas_cert"
+target_digest = "33c50b020b389c1412f34875b5e8f65eebe9d55275b24260f585403cd1ef19e0"
+env_digest = "f8581d7cfe5d3593c89adb5bcfbb6ff25b9d4337cf56713383490d873425e7ca"
+proof_digest = "991619b6b7bf10f2ab8316dc77e7c29969ae798e545f8100f492aea3fa25712a"
+proved_proposition = "(forall weighted_hyps: List<Struct#3>. (forall goal: Option<Enum#4>. ((if all_zero_weight_ineqs(weighted_hyps) then (match goal { Some(p$200371) => (match p$200371 { LinearConstraint::EqZero(_) => true, LinearConstraint::GeZero(_) => false }), None => false }) else false) ==> (check_farkas_cert(weighted_hyps, goal) == FarkasVerdict::InequalityUsedForEqualityGoal))))"
+proof_source = "vpf"
+assumptions = [
+    "SIR-to-VCL lowering faithfully preserves source program semantics",
+    "Frontend and SIR-to-VCL lowering faithfully translate source contract/law obligation into VCL goal",
+]
+
+[[entries]]
+kind = "vpf"
+proof_path = "proofs/linear_arith.vpf"
+proof_sha256 = "7a7d2675e1a691536e1531726f96315b966427fa3b0757d0ad262c87f22bd658"
+vcl_version = "vcl-k2-v2"
+theorem_id = "check_farkas_cert::nonlinear_goal_rejected_without_contradiction"
+property_kind = "ContractLaw"
+obligation_id = "law:check_farkas_cert_spec/nonlinear_goal_rejected_without_contradiction@check_farkas_cert"
+obligation_digest = "2e02ff0a8899157738b6fd5aa065b4dc2065902e6accf0f43091574bbb360cbf"
+target_name = "check_farkas_cert"
+target_digest = "33c50b020b389c1412f34875b5e8f65eebe9d55275b24260f585403cd1ef19e0"
+env_digest = "f8581d7cfe5d3593c89adb5bcfbb6ff25b9d4337cf56713383490d873425e7ca"
+proof_digest = "991619b6b7bf10f2ab8316dc77e7c29969ae798e545f8100f492aea3fa25712a"
+proved_proposition = "(check_farkas_cert([], None) == FarkasVerdict::NonLinearGoal)"
+proof_source = "vpf"
+assumptions = [
+    "SIR-to-VCL lowering faithfully preserves source program semantics",
+    "Frontend and SIR-to-VCL lowering faithfully translate source contract/law obligation into VCL goal",
+]
+
+[[entries]]
+kind = "vpf"
+proof_path = "proofs/linear_arith.vpf"
+proof_sha256 = "7a7d2675e1a691536e1531726f96315b966427fa3b0757d0ad262c87f22bd658"
+vcl_version = "vcl-k2-v2"
+theorem_id = "check_farkas_cert::farkas_contradiction_ignores_nonlinear_goal"
+property_kind = "ContractLaw"
+obligation_id = "law:check_farkas_cert_spec/farkas_contradiction_ignores_nonlinear_goal@check_farkas_cert"
+obligation_digest = "5f9a7d53c640e2a6ee2c14976ab218dee81acabe5f54d3dc2a0119c2bfd5dc23"
+target_name = "check_farkas_cert"
+target_digest = "33c50b020b389c1412f34875b5e8f65eebe9d55275b24260f585403cd1ef19e0"
+env_digest = "f8581d7cfe5d3593c89adb5bcfbb6ff25b9d4337cf56713383490d873425e7ca"
+proof_digest = "991619b6b7bf10f2ab8316dc77e7c29969ae798e545f8100f492aea3fa25712a"
+proved_proposition = "(forall weighted_hyps: List<Struct#3>. (single_neg_const_ineq(weighted_hyps) ==> (check_farkas_cert(weighted_hyps, None) == FarkasVerdict::Valid)))"
+proof_source = "vpf"
+assumptions = [
+    "SIR-to-VCL lowering faithfully preserves source program semantics",
+    "Frontend and SIR-to-VCL lowering faithfully translate source contract/law obligation into VCL goal",
+]
+
+[[entries]]
+kind = "vpf"
+proof_path = "proofs/witness_fsm.vpf"
+proof_sha256 = "79a1fa8550cc0c306ae5c9e08654fce8134632f18af925ea52eac08f56d9f846"
+vcl_version = "vcl-k2-v2"
+theorem_id = "arbitrate_witness::cand_accepts_commits"
+property_kind = "ContractLaw"
+obligation_id = "law:arbitrate_witness_spec/cand_accepts_commits@arbitrate_witness"
+obligation_digest = "aae70126944fa044c2455a8ddc0f5fcbb37f9330c035755b8db3dffd852da9a4"
+target_name = "arbitrate_witness"
+target_digest = "dee57568b893b20bfd2ca4994cf27884d1dde2e099b5e52bcc9be583d040f209"
+env_digest = "f0897c9f9295991588179c56665e85f1560db2459e29e7b2adeef56bad23778d"
+proof_digest = "b46244695aff902a4179a39a5b50c0a8729bb50a1bfcb1440880530d7f9add87"
+proved_proposition = "(forall fb_adapter_ok: Bool. (forall fb_witness_ok: Bool. (arbitrate_witness(true, true, fb_adapter_ok, fb_witness_ok) == WitnessDecision::CommitCandidate)))"
+proof_source = "vpf"
+assumptions = [
+    "SIR-to-VCL lowering faithfully preserves source program semantics",
+    "Frontend and SIR-to-VCL lowering faithfully translate source contract/law obligation into VCL goal",
+]
+
+[[entries]]
+kind = "vpf"
+proof_path = "proofs/witness_fsm.vpf"
+proof_sha256 = "79a1fa8550cc0c306ae5c9e08654fce8134632f18af925ea52eac08f56d9f846"
+vcl_version = "vcl-k2-v2"
+theorem_id = "arbitrate_witness::cand_adapter_fail_records_reason"
+property_kind = "ContractLaw"
+obligation_id = "law:arbitrate_witness_spec/cand_adapter_fail_records_reason@arbitrate_witness"
+obligation_digest = "96309c7d46640393cd30f4a9cf11f140646a617a80160119ec45739fd0b03689"
+target_name = "arbitrate_witness"
+target_digest = "dee57568b893b20bfd2ca4994cf27884d1dde2e099b5e52bcc9be583d040f209"
+env_digest = "f0897c9f9295991588179c56665e85f1560db2459e29e7b2adeef56bad23778d"
+proof_digest = "b46244695aff902a4179a39a5b50c0a8729bb50a1bfcb1440880530d7f9add87"
+proved_proposition = "(forall cand_witness_ok: Bool. (arbitrate_witness(false, cand_witness_ok, true, true) == WitnessDecision::CommitFallbackAfterCandidateFail(WitnessFailureKind::AdapterOkFailed)))"
+proof_source = "vpf"
+assumptions = [
+    "SIR-to-VCL lowering faithfully preserves source program semantics",
+    "Frontend and SIR-to-VCL lowering faithfully translate source contract/law obligation into VCL goal",
+]
+
+[[entries]]
+kind = "vpf"
+proof_path = "proofs/witness_fsm.vpf"
+proof_sha256 = "79a1fa8550cc0c306ae5c9e08654fce8134632f18af925ea52eac08f56d9f846"
+vcl_version = "vcl-k2-v2"
+theorem_id = "arbitrate_witness::cand_witness_fail_records_reason"
+property_kind = "ContractLaw"
+obligation_id = "law:arbitrate_witness_spec/cand_witness_fail_records_reason@arbitrate_witness"
+obligation_digest = "57950467e3b1dff3e0b3d0da7b853bcdda7f39306090096b830cb3832a763d7e"
+target_name = "arbitrate_witness"
+target_digest = "dee57568b893b20bfd2ca4994cf27884d1dde2e099b5e52bcc9be583d040f209"
+env_digest = "f0897c9f9295991588179c56665e85f1560db2459e29e7b2adeef56bad23778d"
+proof_digest = "b46244695aff902a4179a39a5b50c0a8729bb50a1bfcb1440880530d7f9add87"
+proved_proposition = "(arbitrate_witness(true, false, true, true) == WitnessDecision::CommitFallbackAfterCandidateFail(WitnessFailureKind::WitnessRejected))"
+proof_source = "vpf"
+assumptions = [
+    "SIR-to-VCL lowering faithfully preserves source program semantics",
+    "Frontend and SIR-to-VCL lowering faithfully translate source contract/law obligation into VCL goal",
+]
+
+[[entries]]
+kind = "vpf"
+proof_path = "proofs/witness_fsm.vpf"
+proof_sha256 = "79a1fa8550cc0c306ae5c9e08654fce8134632f18af925ea52eac08f56d9f846"
+vcl_version = "vcl-k2-v2"
+theorem_id = "arbitrate_witness::double_failure_never_commits_and_retains_final"
+property_kind = "ContractLaw"
+obligation_id = "law:arbitrate_witness_spec/double_failure_never_commits_and_retains_final@arbitrate_witness"
+obligation_digest = "58e0342d2e5f6a5b3ca0d7e0ff6a23acf0ae469ef7b69ea960e4fffd57319b43"
+target_name = "arbitrate_witness"
+target_digest = "dee57568b893b20bfd2ca4994cf27884d1dde2e099b5e52bcc9be583d040f209"
+env_digest = "f0897c9f9295991588179c56665e85f1560db2459e29e7b2adeef56bad23778d"
+proof_digest = "b46244695aff902a4179a39a5b50c0a8729bb50a1bfcb1440880530d7f9add87"
+proved_proposition = "(forall cand_adapter_ok: Bool. (forall cand_witness_ok: Bool. (forall fb_adapter_ok: Bool. (forall fb_witness_ok: Bool. ((if (if (!cand_adapter_ok) then true else (!cand_witness_ok)) then (if (!fb_adapter_ok) then true else (!fb_witness_ok)) else false) ==> (match arbitrate_witness(cand_adapter_ok, cand_witness_ok, fb_adapter_ok, fb_witness_ok) { WitnessDecision::AbortBothFailed(p$200031) => (p$200031.#1 == (if (!fb_adapter_ok) then WitnessFailureKind::AdapterOkFailed else WitnessFailureKind::WitnessRejected)), _ => false }))))))"
+proof_source = "vpf"
+assumptions = [
+    "SIR-to-VCL lowering faithfully preserves source program semantics",
+    "Frontend and SIR-to-VCL lowering faithfully translate source contract/law obligation into VCL goal",
+]
+
+[[entries]]
+kind = "vpf"
+proof_path = "proofs/witness_fsm.vpf"
+proof_sha256 = "79a1fa8550cc0c306ae5c9e08654fce8134632f18af925ea52eac08f56d9f846"
+vcl_version = "vcl-k2-v2"
+theorem_id = "arbitrate_witness::adapter_ok_precedes_witness_rejected"
+property_kind = "ContractLaw"
+obligation_id = "law:arbitrate_witness_spec/adapter_ok_precedes_witness_rejected@arbitrate_witness"
+obligation_digest = "4423821e01fc37f373bd698c69e7aad1391bc08360e19bfbfc255bd45ee04931"
+target_name = "arbitrate_witness"
+target_digest = "dee57568b893b20bfd2ca4994cf27884d1dde2e099b5e52bcc9be583d040f209"
+env_digest = "f0897c9f9295991588179c56665e85f1560db2459e29e7b2adeef56bad23778d"
+proof_digest = "b46244695aff902a4179a39a5b50c0a8729bb50a1bfcb1440880530d7f9add87"
+proved_proposition = "(forall fb_adapter_ok: Bool. (forall fb_witness_ok: Bool. (arbitrate_witness(false, false, fb_adapter_ok, fb_witness_ok) == arbitrate_witness(false, true, fb_adapter_ok, fb_witness_ok))))"
+proof_source = "vpf"
+assumptions = [
+    "SIR-to-VCL lowering faithfully preserves source program semantics",
+    "Frontend and SIR-to-VCL lowering faithfully translate source contract/law obligation into VCL goal",
+]
+

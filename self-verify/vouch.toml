@@ -1,0 +1,252 @@
+[project]
+name = "vouch-self-verify"
+files = [
+    "specs/gate_policy.vch",
+    "specs/smt_verify.vch",
+    "specs/linear_arith.vch",
+    "specs/witness_fsm.vch",
+    "specs/delta_map_model.vch",
+]
+certs_lock = "vouch.certs.lock"
+
+[layout]
+specs = ["specs/"]
+proofs = ["proofs/"]
+
+[assumptions]
+allowed = []
+
+[[proofs]]
+kind = "vpf"
+path = "proofs/gate_policy.vpf"
+target = "gate_satisfied"
+
+[[proofs]]
+kind = "vpf"
+path = "proofs/gate_policy_allow.vpf"
+target = "allow_matches"
+
+[[proofs]]
+kind = "vpf"
+path = "proofs/gate_policy_dep.vpf"
+target = "is_forbidden_dep"
+
+[[proofs]]
+kind = "vpf"
+path = "proofs/smt_verify.vpf"
+target = "verify_table_solution"
+
+[[proofs]]
+kind = "vpf"
+path = "proofs/smt_verify_model.vpf"
+target = "verify_model"
+
+[[proofs]]
+kind = "vpf"
+path = "proofs/linear_arith.vpf"
+target = "check_farkas_cert"
+
+[[proofs]]
+kind = "vpf"
+path = "proofs/witness_fsm.vpf"
+target = "arbitrate_witness"
+
+# --- gate_policy gates ---
+
+[[gates]]
+target = "is_forbidden_dep"
+property = "law:specs_cannot_depend_on_src"
+allow_evidence = ["Proved"]
+
+[[gates]]
+target = "is_forbidden_dep"
+property = "law:specs_cannot_depend_on_witnesses"
+allow_evidence = ["Proved"]
+
+[[gates]]
+target = "is_forbidden_dep"
+property = "law:witnesses_cannot_depend_on_src"
+allow_evidence = ["Proved"]
+
+[[gates]]
+target = "is_forbidden_dep"
+property = "law:src_and_other_never_forbidden"
+allow_evidence = ["Proved"]
+
+[[gates]]
+target = "is_forbidden_dep"
+property = "law:same_layer_never_forbidden"
+allow_evidence = ["Proved"]
+
+[[gates]]
+target = "is_forbidden_dep"
+property = "decisions"
+allow_evidence = ["ProvedClosed"]
+
+[[gates]]
+target = "allow_matches"
+property = "law:falsified_never_matched"
+allow_evidence = ["Proved"]
+
+[[gates]]
+target = "allow_matches"
+property = "law:unproved_never_matches_proved"
+allow_evidence = ["Proved"]
+
+[[gates]]
+target = "allow_matches"
+property = "law:unknown_only_matches_unknown_allowed"
+allow_evidence = ["Proved"]
+
+[[gates]]
+target = "allow_matches"
+property = "decisions"
+allow_evidence = ["ProvedClosed"]
+
+[[gates]]
+target = "gate_satisfied"
+property = "law:falsified_blocks_gate"
+allow_evidence = ["Proved"]
+
+[[gates]]
+target = "gate_satisfied"
+property = "law:empty_observed_fails"
+allow_evidence = ["Proved"]
+
+[[gates]]
+target = "gate_satisfied"
+property = "law:falsified_observed_never_satisfies"
+allow_evidence = ["Proved"]
+
+[[gates]]
+target = "gate_satisfied"
+property = "decisions"
+allow_evidence = ["ProvedClosed"]
+
+# --- smt_verify gates ---
+
+[[gates]]
+target = "verify_model"
+property = "law:empty_clause_rejected"
+allow_evidence = ["Proved"]
+
+[[gates]]
+target = "verify_model"
+property = "law:short_model_rejected"
+allow_evidence = ["Proved"]
+
+[[gates]]
+target = "verify_model"
+property = "law:negative_num_vars_rejected"
+allow_evidence = ["Proved"]
+
+[[gates]]
+target = "verify_model"
+property = "law:empty_formula_accepted"
+allow_evidence = ["Proved"]
+
+[[gates]]
+target = "verify_model"
+property = "decisions"
+allow_evidence = ["ProvedClosed"]
+
+[[gates]]
+target = "verify_table_solution"
+property = "law:table_length_mismatch_rejected"
+allow_evidence = ["Proved"]
+
+[[gates]]
+target = "verify_table_solution"
+property = "law:empty_table_without_constraints_accepted"
+allow_evidence = ["Proved"]
+
+[[gates]]
+target = "verify_table_solution"
+property = "law:empty_disallowed_combo_rejected"
+allow_evidence = ["Proved"]
+
+[[gates]]
+target = "verify_table_solution"
+property = "law:oob_equal_outputs_ignored"
+allow_evidence = ["Proved"]
+
+[[gates]]
+target = "verify_table_solution"
+property = "decisions"
+allow_evidence = ["ProvedClosed"]
+
+# --- linear_arith gates ---
+
+[[gates]]
+target = "check_farkas_cert"
+property = "law:negative_weight_on_ineq_rejected"
+allow_evidence = ["Proved"]
+
+[[gates]]
+target = "check_farkas_cert"
+property = "law:zero_hyp_non_contradiction_ineq_valid"
+allow_evidence = ["Proved"]
+
+[[gates]]
+target = "check_farkas_cert"
+property = "law:zero_hyp_negative_ineq_rejected"
+allow_evidence = ["Proved"]
+
+[[gates]]
+target = "check_farkas_cert"
+property = "law:equality_goal_rejects_ineq_hyps"
+allow_evidence = ["Proved"]
+
+[[gates]]
+target = "check_farkas_cert"
+property = "law:nonlinear_goal_rejected_without_contradiction"
+allow_evidence = ["Proved"]
+
+[[gates]]
+target = "check_farkas_cert"
+property = "law:farkas_contradiction_ignores_nonlinear_goal"
+allow_evidence = ["Proved"]
+
+[[gates]]
+target = "check_farkas_cert"
+property = "decisions"
+allow_evidence = ["ProvedClosed"]
+
+# --- witness_fsm gates ---
+
+[[gates]]
+target = "arbitrate_witness"
+property = "law:cand_accepts_commits"
+allow_evidence = ["Proved"]
+
+[[gates]]
+target = "arbitrate_witness"
+property = "law:cand_adapter_fail_records_reason"
+allow_evidence = ["Proved"]
+
+[[gates]]
+target = "arbitrate_witness"
+property = "law:cand_witness_fail_records_reason"
+allow_evidence = ["Proved"]
+
+[[gates]]
+target = "arbitrate_witness"
+property = "law:double_failure_never_commits_and_retains_final"
+allow_evidence = ["Proved"]
+
+[[gates]]
+target = "arbitrate_witness"
+property = "law:adapter_ok_precedes_witness_rejected"
+allow_evidence = ["Proved"]
+
+[[gates]]
+target = "arbitrate_witness"
+property = "decisions"
+allow_evidence = ["ProvedClosed"]
+
+# --- delta_map_model gates ---
+
+[[gates]]
+target = "delta_map_eval"
+property = "decisions"
+allow_evidence = ["ProvedClosed"]

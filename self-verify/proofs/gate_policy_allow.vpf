@@ -1,0 +1,72 @@
+proof_module gate_policy_allow_proofs for allow_matches {
+    theorem falsified_never_matched for allow_matches::falsified_never_matched (
+        allow: AllowEvidence
+    ):
+        allow_matches(allow, EvidenceKind::Falsified) == false
+    by {
+        unfold allow_matches(allow, EvidenceKind::Falsified);
+        match_split allow {
+            AllowEvidence::Proved as h_a => { rewrite h_a; reduce; }
+            AllowEvidence::ProvedClosed as h_a => { rewrite h_a; reduce; }
+            AllowEvidence::RuntimeCheckedProvedChecker as h_a => { rewrite h_a; reduce; }
+            AllowEvidence::RuntimeCheckedAdapterOk as h_a => { rewrite h_a; reduce; }
+            AllowEvidence::RuntimeCheckedUnproved as h_a => { rewrite h_a; reduce; }
+            AllowEvidence::BoundedVerified as h_a => { rewrite h_a; reduce; }
+            AllowEvidence::Tested as h_a => { rewrite h_a; reduce; }
+            AllowEvidence::UnknownAllowed as h_a => { rewrite h_a; reduce; }
+        }
+    }
+
+    theorem unproved_never_matches_proved for allow_matches::unproved_never_matches_proved (
+        observed: EvidenceKind
+    ):
+        (observed != EvidenceKind::Proved) ==> (allow_matches(AllowEvidence::Proved, observed) == false)
+    by {
+        intro h_ne;
+        unfold allow_matches(AllowEvidence::Proved, observed);
+        match_split observed {
+            EvidenceKind::Proved as h_o => {
+                rewrite h_o in h_ne;
+                have h_false: (EvidenceKind::Proved != EvidenceKind::Proved) == false by {
+                    eval_eq;
+                };
+                rewrite h_false in h_ne;
+                contradiction h_ne;
+            }
+            EvidenceKind::ProvedClosed as h_o => { rewrite h_o; reduce; }
+            EvidenceKind::RuntimeCheckedProvedChecker as h_o => { rewrite h_o; reduce; }
+            EvidenceKind::RuntimeCheckedAdapterOk as h_o => { rewrite h_o; reduce; }
+            EvidenceKind::RuntimeCheckedUnproved as h_o => { rewrite h_o; reduce; }
+            EvidenceKind::BoundedVerified as h_o => { rewrite h_o; reduce; }
+            EvidenceKind::Tested as h_o => { rewrite h_o; reduce; }
+            EvidenceKind::Falsified as h_o => { rewrite h_o; reduce; }
+            EvidenceKind::Unknown as h_o => { rewrite h_o; reduce; }
+        }
+    }
+
+    theorem unknown_only_matches_unknown_allowed for allow_matches::unknown_only_matches_unknown_allowed (
+        allow: AllowEvidence
+    ):
+        (allow != AllowEvidence::UnknownAllowed) ==> (allow_matches(allow, EvidenceKind::Unknown) == false)
+    by {
+        intro h_ne;
+        unfold allow_matches(allow, EvidenceKind::Unknown);
+        match_split allow {
+            AllowEvidence::Proved as h_a => { rewrite h_a; reduce; }
+            AllowEvidence::ProvedClosed as h_a => { rewrite h_a; reduce; }
+            AllowEvidence::RuntimeCheckedProvedChecker as h_a => { rewrite h_a; reduce; }
+            AllowEvidence::RuntimeCheckedAdapterOk as h_a => { rewrite h_a; reduce; }
+            AllowEvidence::RuntimeCheckedUnproved as h_a => { rewrite h_a; reduce; }
+            AllowEvidence::BoundedVerified as h_a => { rewrite h_a; reduce; }
+            AllowEvidence::Tested as h_a => { rewrite h_a; reduce; }
+            AllowEvidence::UnknownAllowed as h_a => {
+                rewrite h_a in h_ne;
+                have h_false: (AllowEvidence::UnknownAllowed != AllowEvidence::UnknownAllowed) == false by {
+                    eval_eq;
+                };
+                rewrite h_false in h_ne;
+                contradiction h_ne;
+            }
+        }
+    }
+}

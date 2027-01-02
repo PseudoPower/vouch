@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use vouch_self_core::smt_verify as self_smt_verify;
 
 /// 0-indexed propositional variable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -158,22 +159,22 @@ impl SatResult {
 
 /// Verifies that every clause in `formula` evaluates to `true` under `model`.
 pub fn verify_model(formula: &CnfFormula, model: &[bool]) -> bool {
-    if model.len() < formula.num_vars as usize {
-        return false;
-    }
-    for clause in &formula.clauses {
-        let satisfied = clause.iter().any(|&lit| {
-            let idx = lit.var().index();
-            let Some(&val) = model.get(idx) else {
-                return false;
-            };
-            if lit.is_neg() { !val } else { val }
-        });
-        if !satisfied {
-            return false;
-        }
-    }
-    true
+    let num_vars = vouch_rt::Int::from(formula.num_vars);
+    let clauses: Vec<Vec<self_smt_verify::LitSpec>> = formula
+        .clauses
+        .iter()
+        .map(|clause| {
+            clause
+                .iter()
+                .map(|&lit| self_smt_verify::LitSpec {
+                    var_id: vouch_rt::Int::from(lit.var().index()),
+                    is_neg: lit.is_neg(),
+                })
+                .collect()
+        })
+        .collect();
+    let model_vec = model.to_vec();
+    self_smt_verify::verify_model(&num_vars, &clauses, &model_vec)
 }
 
 /// Solves a CNF formula using a deterministic pure-Rust CDCL SAT solver

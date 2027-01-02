@@ -19,3 +19,5 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: test
         run: cargo test --locked --workspace
+      - name: self-verify gate
+        run: cargo run --locked -p vouch-cli -- gate --config self-verify/vouch.toml --no-cache

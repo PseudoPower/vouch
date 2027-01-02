@@ -1,0 +1,112 @@
+proof_module smt_verify_model_proofs for verify_model {
+    theorem empty_clause_rejected for verify_model::empty_clause_rejected (
+        num_vars: Int,
+        model: List<bool>
+    ):
+        verify_model(num_vars, [[]], model) == false
+    by {
+        unfold verify_model(num_vars, [[]], model);
+        case_split (num_vars < 0) as (h_neg_t, h_neg_f) {
+            true => {
+                rewrite h_neg_t;
+                reduce;
+            }
+            false => {
+                rewrite h_neg_f;
+                reduce;
+                case_split (list_len(model) < num_vars) as (h_short_t, h_short_f) {
+                    true => {
+                        rewrite h_short_t;
+                        reduce;
+                    }
+                    false => {
+                        rewrite h_short_f;
+                        reduce;
+                        unfold @lifted(for_step, 1)(model, (), ([] : List<LitSpec>));
+                        reduce;
+                        unfold clause_satisfied(([] : List<LitSpec>), model);
+                        reduce;
+                    }
+                }
+            }
+        }
+    }
+
+    theorem short_model_rejected for verify_model::short_model_rejected (
+        num_vars: Int,
+        clauses: List<List<LitSpec>>,
+        model: List<bool>
+    ):
+        (list_len(model) < num_vars) ==> (verify_model(num_vars, clauses, model) == false)
+    by {
+        intro h_short;
+        unfold verify_model(num_vars, clauses, model);
+        rewrite h_short;
+        case_split (num_vars < 0) as (h_neg_t, h_neg_f) {
+            true => {
+                rewrite h_neg_t;
+                reduce;
+            }
+            false => {
+                rewrite h_neg_f;
+                reduce;
+            }
+        }
+    }
+
+    theorem negative_num_vars_rejected for verify_model::negative_num_vars_rejected (
+        num_vars: Int,
+        clauses: List<List<LitSpec>>,
+        model: List<bool>
+    ):
+        (num_vars < 0) ==> (verify_model(num_vars, clauses, model) == false)
+    by {
+        intro h_neg;
+        unfold verify_model(num_vars, clauses, model);
+        rewrite h_neg;
+        reduce;
+    }
+
+    theorem empty_formula_accepted for verify_model::empty_formula_accepted (
+        num_vars: Int,
+        model: List<bool>
+    ):
+        (if (num_vars >= 0) then (list_len(model) >= num_vars) else false)
+        ==> (verify_model(num_vars, [], model) == true)
+    by {
+        intro h_ok;
+        unfold verify_model(num_vars, [], model);
+        case_split (num_vars < 0) as (h_neg_t, h_neg_f) {
+            true => {
+                case_split (num_vars >= 0) as (h_ge_t, h_ge_f) {
+                    true => {
+                        lia;
+                    }
+                    false => {
+                        rewrite h_ge_f in h_ok;
+                        reduce_hyp h_ok;
+                        contradiction h_ok;
+                    }
+                }
+            }
+            false => {
+                rewrite h_neg_f;
+                reduce;
+                case_split (list_len(model) < num_vars) as (h_short_t, h_short_f) {
+                    true => {
+                        have h_ge_f: (num_vars >= 0) == true by {
+                            lia;
+                        };
+                        rewrite h_ge_f in h_ok;
+                        reduce_hyp h_ok;
+                        lia;
+                    }
+                    false => {
+                        rewrite h_short_f;
+                        reduce;
+                    }
+                }
+            }
+        }
+    }
+}
