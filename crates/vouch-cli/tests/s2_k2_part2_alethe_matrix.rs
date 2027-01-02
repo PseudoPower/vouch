@@ -90,7 +90,7 @@ fn t74_abs_nonneg_alethe_end_to_end_prove_and_no_cache_audit() {
     ]);
     assert_eq!(cp, 0, "prove --alethe failed: {jp}");
     assert_eq!(jp["proof_source"], "alethe-reconstructed");
-    assert_eq!(jp["certificates"][0]["vcl_version"], "vcl-k2-v2");
+    assert_eq!(jp["certificates"][0]["vcl_version"], "vcl-k3-v0");
     assert_eq!(
         jp["certificates"][0]["proof_source"],
         "alethe-reconstructed"

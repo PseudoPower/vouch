@@ -888,6 +888,10 @@ fn encode_type_canon(ty: &VclType, out: &mut Vec<u8>) {
             encode_type_canon(inner, out);
             push_u32(out, pred.0);
         }
+        VclType::I64 => out.push(12),
+        VclType::U32 => out.push(13),
+        VclType::U8 => out.push(14),
+        VclType::Bytes => out.push(15),
     }
 }
 
@@ -991,6 +995,22 @@ fn encode_value_canon(val: &VclValue, out: &mut Vec<u8>) {
             encode_type_canon(inner_ty, out);
             push_u32(out, pred.0);
             encode_value_canon(value, out);
+        }
+        VclValue::I64(i) => {
+            out.push(12);
+            out.extend_from_slice(&i.to_le_bytes());
+        }
+        VclValue::U32(u) => {
+            out.push(13);
+            out.extend_from_slice(&u.to_le_bytes());
+        }
+        VclValue::U8(u) => {
+            out.push(14);
+            out.push(*u);
+        }
+        VclValue::Bytes(bs) => {
+            out.push(15);
+            push_bytes(out, bs);
         }
     }
 }
@@ -1304,6 +1324,33 @@ fn encode_term_canon(
                     out.push(12);
                     encode_term_canon(map, bound, next_idx, out);
                 }
+                VclContainerOp::BytesLen { bytes } => {
+                    out.push(13);
+                    encode_term_canon(bytes, bound, next_idx, out);
+                }
+                VclContainerOp::BytesIsEmpty { bytes } => {
+                    out.push(14);
+                    encode_term_canon(bytes, bound, next_idx, out);
+                }
+                VclContainerOp::BytesGet { bytes, index } => {
+                    out.push(15);
+                    encode_term_canon(bytes, bound, next_idx, out);
+                    encode_term_canon(index, bound, next_idx, out);
+                }
+                VclContainerOp::BytesSlice { bytes, start, end } => {
+                    out.push(16);
+                    encode_term_canon(bytes, bound, next_idx, out);
+                    encode_term_canon(start, bound, next_idx, out);
+                    encode_term_canon(end, bound, next_idx, out);
+                }
+                VclContainerOp::BytesToList { bytes } => {
+                    out.push(17);
+                    encode_term_canon(bytes, bound, next_idx, out);
+                }
+                VclContainerOp::BytesFromList { list } => {
+                    out.push(18);
+                    encode_term_canon(list, bound, next_idx, out);
+                }
             }
         }
         VclTerm::FoldUntil {
@@ -1404,6 +1451,19 @@ fn encode_term_canon(
         }
         VclTerm::CheckedValue { expr, .. } => {
             out.push(29);
+            encode_term_canon(expr, bound, next_idx, out);
+        }
+        VclTerm::IntCast {
+            expr,
+            from_ty,
+            to_ty,
+            checked,
+            ..
+        } => {
+            out.push(30);
+            encode_type_canon(from_ty, out);
+            encode_type_canon(to_ty, out);
+            out.push(u8::from(*checked));
             encode_term_canon(expr, bound, next_idx, out);
         }
     }

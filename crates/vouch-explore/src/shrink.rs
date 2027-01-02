@@ -75,7 +75,11 @@ pub struct ShrinkReport {
 pub enum TypedCorpusValue {
     Bool(bool),
     Int(String),
+    I64(String),
     U64(String),
+    U32(u32),
+    U8(u8),
+    Bytes(Vec<u8>),
     Tuple(Vec<TypedCorpusValue>),
     Option(Option<Box<TypedCorpusValue>>),
     List(Vec<TypedCorpusValue>),
@@ -100,7 +104,11 @@ impl TypedCorpusValue {
         match val {
             SirValue::Bool(b) => TypedCorpusValue::Bool(*b),
             SirValue::Int(n) => TypedCorpusValue::Int(n.to_string()),
+            SirValue::I64(i) => TypedCorpusValue::I64(i.to_string()),
             SirValue::U64(u) => TypedCorpusValue::U64(u.to_string()),
+            SirValue::U32(u) => TypedCorpusValue::U32(*u),
+            SirValue::U8(u) => TypedCorpusValue::U8(*u),
+            SirValue::Bytes(bs) => TypedCorpusValue::Bytes(bs.clone()),
             SirValue::Tuple(vs) => {
                 TypedCorpusValue::Tuple(vs.iter().map(Self::from_sir_value).collect())
             }
@@ -149,10 +157,17 @@ impl TypedCorpusValue {
                 .parse::<BigInt>()
                 .map(SirValue::Int)
                 .map_err(|e| format!("invalid BigInt literal '{s}' in corpus: {e}")),
+            TypedCorpusValue::I64(s) => s
+                .parse::<i64>()
+                .map(SirValue::I64)
+                .map_err(|e| format!("invalid i64 literal '{s}' in corpus: {e}")),
             TypedCorpusValue::U64(s) => s
                 .parse::<u64>()
                 .map(SirValue::U64)
                 .map_err(|e| format!("invalid u64 literal '{s}' in corpus: {e}")),
+            TypedCorpusValue::U32(u) => Ok(SirValue::U32(*u)),
+            TypedCorpusValue::U8(u) => Ok(SirValue::U8(*u)),
+            TypedCorpusValue::Bytes(bs) => Ok(SirValue::Bytes(bs.clone())),
             TypedCorpusValue::Tuple(vs) => {
                 let mut out = Vec::with_capacity(vs.len());
                 for v in vs {
@@ -765,10 +780,55 @@ pub(crate) fn shrink_value_candidates(
     match val {
         SirValue::Bool(true) => vec![SirValue::Bool(false)],
         SirValue::Bool(false) => vec![],
+        SirValue::I64(i) => shrink_int_candidates(&BigInt::from(*i))
+            .into_iter()
+            .filter_map(|n| n.to_i64().map(SirValue::I64))
+            .collect(),
         SirValue::U64(u) => shrink_u64_candidates(*u)
             .into_iter()
             .map(SirValue::U64)
             .collect(),
+        SirValue::U32(u) => shrink_u64_candidates(u64::from(*u))
+            .into_iter()
+            .map(|x| SirValue::U32(x as u32))
+            .collect(),
+        SirValue::U8(u) => shrink_u64_candidates(u64::from(*u))
+            .into_iter()
+            .map(|x| SirValue::U8(x as u8))
+            .collect(),
+        SirValue::Bytes(bs) => {
+            if bs.is_empty() {
+                return vec![];
+            }
+            let mut out: Vec<SirValue> = Vec::new();
+            let mut seen: BTreeSet<SirValue> = BTreeSet::new();
+            let mut push_unique = |v: SirValue| {
+                if seen.insert(v.clone()) {
+                    out.push(v);
+                }
+            };
+            push_unique(SirValue::Bytes(vec![]));
+            let n = bs.len();
+            if n >= 2 {
+                let mid = n / 2;
+                push_unique(SirValue::Bytes(bs[..mid].to_vec()));
+                push_unique(SirValue::Bytes(bs[mid..].to_vec()));
+            }
+            for i in 0..n {
+                let mut dropped = Vec::with_capacity(n - 1);
+                dropped.extend_from_slice(&bs[..i]);
+                dropped.extend_from_slice(&bs[i + 1..]);
+                push_unique(SirValue::Bytes(dropped));
+            }
+            for i in 0..n {
+                for b in shrink_u64_candidates(u64::from(bs[i])) {
+                    let mut replaced = bs.clone();
+                    replaced[i] = b as u8;
+                    push_unique(SirValue::Bytes(replaced));
+                }
+            }
+            out
+        }
         SirValue::Int(n) => shrink_int_candidates(n)
             .into_iter()
             .map(SirValue::Int)
@@ -1032,6 +1092,24 @@ fn strictly_smaller_scalar_domain(
         SirValue::Bool(true) => Some(vec![SirValue::Bool(false)]),
         SirValue::U64(u) if *u <= EXHAUSTIVE_SCALAR_MAGNITUDE_LIMIT => {
             Some((0..*u).map(SirValue::U64).collect())
+        }
+        SirValue::U32(u) if u64::from(*u) <= EXHAUSTIVE_SCALAR_MAGNITUDE_LIMIT => {
+            Some((0..*u).map(SirValue::U32).collect())
+        }
+        SirValue::U8(u) => Some((0..*u).map(SirValue::U8).collect()),
+        SirValue::I64(i) if i.unsigned_abs() <= EXHAUSTIVE_SCALAR_MAGNITUDE_LIMIT => {
+            let mag = i.unsigned_abs();
+            if mag == 0 {
+                return Some(vec![]);
+            }
+            let mut vals = Vec::with_capacity((2 * mag - 1) as usize);
+            vals.push(SirValue::I64(0));
+            for d in 1..mag {
+                let d_i64 = d as i64;
+                vals.push(SirValue::I64(d_i64));
+                vals.push(SirValue::I64(-d_i64));
+            }
+            Some(vals)
         }
         SirValue::Int(n) => {
             let mag = n.abs().to_u64()?;

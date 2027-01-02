@@ -291,7 +291,7 @@ pub total fn safe_div_u64(a: u64, d: NonZeroU64) -> u64 {
     assert!(
         stdout_txt.contains("codegen c =>")
             && stdout_txt.contains("abi=vouch-c11-abi-v1")
-            && stdout_txt.contains("vir=vir-s2-v1")
+            && stdout_txt.contains("vir=vir-s3-v0")
             && stdout_txt.contains("prefix=pf"),
         "unexpected text summary: {stdout_txt}"
     );

@@ -1707,7 +1707,7 @@ mod tests {
         assert!(out.unsupported_obligations.is_empty());
         assert_eq!(out.obligations.len(), 4);
         assert_eq!(out.certs.len(), 4);
-        assert_eq!(VCL_VERSION, "vcl-k2-v2");
+        assert_eq!(VCL_VERSION, "vcl-k3-v0");
 
         let expected_pd = compute_proof_digest(&out.compiled.proof_module);
         for cert in &out.certs {

@@ -962,6 +962,38 @@ impl<'a> ValuePools<'a> {
                 entry.insert(SirValue::Int(BigInt::zero()));
                 entry.insert(SirValue::Int(-n));
             }
+            (ValType::I64, SirValue::I64(i)) => {
+                let entry = self.by_type.entry(ValType::I64).or_default();
+                entry.insert(SirValue::I64(0));
+                if let Some(neg) = i.checked_neg() {
+                    entry.insert(SirValue::I64(neg));
+                }
+            }
+            (ValType::U32, SirValue::U32(_)) => {
+                self.by_type
+                    .entry(ValType::U32)
+                    .or_default()
+                    .insert(SirValue::U32(0));
+            }
+            (ValType::U8, SirValue::U8(_)) => {
+                self.by_type
+                    .entry(ValType::U8)
+                    .or_default()
+                    .insert(SirValue::U8(0));
+            }
+            (ValType::Bytes, SirValue::Bytes(items)) => {
+                let bytes_entry = self.by_type.entry(ty.clone()).or_default();
+                bytes_entry.insert(SirValue::Bytes(vec![]));
+                for start in 0..=items.len() {
+                    for end in start..=items.len() {
+                        bytes_entry.insert(SirValue::Bytes(items[start..end].to_vec()));
+                    }
+                }
+                let u8_entry = self.by_type.entry(ValType::U8).or_default();
+                for &b in items {
+                    u8_entry.insert(SirValue::U8(b));
+                }
+            }
             (ValType::List(elem_ty), SirValue::List(items)) => {
                 // Collect every contiguous sub-slice (including `[]`, prefixes, suffixes)
                 // so laws like `prefix ++ [a, b] ++ suffix` hit every adjacent pair in `X`.
@@ -1135,10 +1167,17 @@ fn split_and_conjuncts<'a>(expr: &'a SirExpr, out: &mut Vec<&'a SirExpr>) {
 fn collect_expr_call_events(expr: &SirExpr, target: ContractId, out: &mut Vec<CallEventId>) {
     match &expr.kind {
         TypedExprKind::IntLit(_)
+        | TypedExprKind::I64Lit(_)
         | TypedExprKind::U64Lit(_)
+        | TypedExprKind::U32Lit(_)
+        | TypedExprKind::U8Lit(_)
+        | TypedExprKind::BytesLit(_)
         | TypedExprKind::BoolLit(_)
         | TypedExprKind::Local { .. }
         | TypedExprKind::OptionNone { .. } => {}
+        TypedExprKind::IntCast { expr: inner, .. } => {
+            collect_expr_call_events(inner, target, out);
+        }
         TypedExprKind::TupleLit(items)
         | TypedExprKind::ListLit { items, .. }
         | TypedExprKind::StructLit { fields: items, .. } => {
@@ -1210,17 +1249,27 @@ fn collect_expr_call_events(expr: &SirExpr, target: ContractId, out: &mut Vec<Ca
             | TypedContainerOp::ListSumInt(a)
             | TypedContainerOp::MapLen(a)
             | TypedContainerOp::MapKeys(a)
-            | TypedContainerOp::MapValues(a) => collect_expr_call_events(a, target, out),
+            | TypedContainerOp::MapValues(a)
+            | TypedContainerOp::BytesLen(a)
+            | TypedContainerOp::BytesIsEmpty(a)
+            | TypedContainerOp::BytesToList(a)
+            | TypedContainerOp::BytesFromList(a) => collect_expr_call_events(a, target, out),
             TypedContainerOp::ListGet { list: a, index: b }
             | TypedContainerOp::ListContains { list: a, elem: b }
             | TypedContainerOp::ListPush { list: a, elem: b }
             | TypedContainerOp::MapContains { map: a, key: b }
             | TypedContainerOp::MapGet { map: a, key: b }
-            | TypedContainerOp::MapRemove { map: a, key: b } => {
+            | TypedContainerOp::MapRemove { map: a, key: b }
+            | TypedContainerOp::BytesGet { bytes: a, index: b } => {
                 collect_expr_call_events(a, target, out);
                 collect_expr_call_events(b, target, out);
             }
-            TypedContainerOp::MapInsert { map, key, val } => {
+            TypedContainerOp::MapInsert { map, key, val }
+            | TypedContainerOp::BytesSlice {
+                bytes: map,
+                start: key,
+                end: val,
+            } => {
                 collect_expr_call_events(map, target, out);
                 collect_expr_call_events(key, target, out);
                 collect_expr_call_events(val, target, out);

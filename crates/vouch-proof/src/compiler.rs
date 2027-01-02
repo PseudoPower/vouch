@@ -567,7 +567,11 @@ impl CompileCtx {
             TypeExpr::Unit => Ok(VclType::Unit),
             TypeExpr::Bool => Ok(VclType::Bool),
             TypeExpr::Int => Ok(VclType::Int),
+            TypeExpr::I64 => Ok(VclType::I64),
             TypeExpr::U64 => Ok(VclType::U64),
+            TypeExpr::U32 => Ok(VclType::U32),
+            TypeExpr::U8 => Ok(VclType::U8),
+            TypeExpr::Bytes => Ok(VclType::Bytes),
             TypeExpr::Tuple(ts) => {
                 let mut out = Vec::with_capacity(ts.len());
                 for t in ts {
@@ -814,7 +818,14 @@ impl CompileCtx {
             TermKind::Unit => Ok((VclTerm::unit_lit(), VclType::Unit)),
             TermKind::Bool(b) => Ok((VclTerm::bool_lit(*b), VclType::Bool)),
             TermKind::Int(n) => Ok((VclTerm::int_lit(n.clone()), VclType::Int)),
+            TermKind::I64(i) => Ok((VclTerm::i64_lit(*i), VclType::I64)),
             TermKind::U64(u) => Ok((VclTerm::u64_lit(*u), VclType::U64)),
+            TermKind::U32(u) => Ok((VclTerm::u32_lit(*u), VclType::U32)),
+            TermKind::U8(u) => Ok((VclTerm::u8_lit(*u), VclType::U8)),
+            TermKind::Bytes(bs) => Ok((VclTerm::bytes_lit(bs.clone()), VclType::Bytes)),
+            TermKind::PathCall { ns, method, args } => {
+                self.compile_path_call(ns, method, args, scope, names, pos)
+            }
             TermKind::Typed(inner, ty_ast) => {
                 let ty = self.resolve_type(ty_ast)?;
                 let (t, actual) = self.compile_term(inner, scope, names, Some(&ty))?;
@@ -908,10 +919,14 @@ impl CompileCtx {
             }
             TermKind::Unary { op, expr: inner } => match op {
                 UnaryOp::Neg => {
-                    let (t, ty) = self.compile_term(inner, scope, names, Some(&VclType::Int))?;
-                    if ty != VclType::Int {
+                    let hint = match expected {
+                        Some(VclType::I64) => Some(&VclType::I64),
+                        _ => Some(&VclType::Int),
+                    };
+                    let (t, ty) = self.compile_term(inner, scope, names, hint)?;
+                    if !matches!(ty, VclType::Int | VclType::I64) {
                         return Err(VpfError::at(
-                            format!("unary '-' expects Int, got {ty}"),
+                            format!("unary '-' expects Int or i64, got {ty}"),
                             pos.line,
                             pos.column,
                         ));
@@ -922,7 +937,7 @@ impl CompileCtx {
                             expr: Box::new(t),
                             origin: None,
                         },
-                        VclType::Int,
+                        ty,
                     ))
                 }
                 UnaryOp::Not => {
@@ -993,10 +1008,15 @@ impl CompileCtx {
                 BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
                     let (lt, lty) = self.compile_term(lhs, scope, names, expected)?;
                     let (rt, rty) = self.compile_term(rhs, scope, names, Some(&lty))?;
-                    if lty != rty || !matches!(lty, VclType::Int | VclType::U64) {
+                    if lty != rty
+                        || !matches!(
+                            lty,
+                            VclType::Int | VclType::I64 | VclType::U64 | VclType::U32 | VclType::U8
+                        )
+                    {
                         return Err(VpfError::at(
                             format!(
-                                "arithmetic op expects matching Int or u64, got {lty} and {rty}"
+                                "arithmetic op expects matching numeric operands, got {lty} and {rty}"
                             ),
                             pos.line,
                             pos.column,
@@ -1023,9 +1043,16 @@ impl CompileCtx {
                 BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                     let (lt, lty) = self.compile_term(lhs, scope, names, None)?;
                     let (rt, rty) = self.compile_term(rhs, scope, names, Some(&lty))?;
-                    if lty != rty || !matches!(lty, VclType::Int | VclType::U64) {
+                    if lty != rty
+                        || !matches!(
+                            lty,
+                            VclType::Int | VclType::I64 | VclType::U64 | VclType::U32 | VclType::U8
+                        )
+                    {
                         return Err(VpfError::at(
-                            format!("ordering op expects matching Int or u64, got {lty} and {rty}"),
+                            format!(
+                                "ordering op expects matching numeric operands, got {lty} and {rty}"
+                            ),
                             pos.line,
                             pos.column,
                         ));
@@ -2536,6 +2563,96 @@ impl CompileCtx {
                 },
                 *inner,
             )),
+            (VclType::Bytes, "len") if args.is_empty() => Ok((
+                VclTerm::Container {
+                    op: VclContainerOp::BytesLen {
+                        bytes: Box::new(recv),
+                    },
+                    origin: None,
+                },
+                VclType::Int,
+            )),
+            (VclType::Bytes, "is_empty") if args.is_empty() => Ok((
+                VclTerm::Container {
+                    op: VclContainerOp::BytesIsEmpty {
+                        bytes: Box::new(recv),
+                    },
+                    origin: None,
+                },
+                VclType::Bool,
+            )),
+            (VclType::Bytes, "get") if args.len() == 1 => {
+                let (i, ity) = self.compile_term(&args[0], scope, names, Some(&VclType::Int))?;
+                if ity != VclType::Int {
+                    return Err(VpfError::at(
+                        format!("Bytes::get index mismatch: expected Int, got {ity}"),
+                        pos.line,
+                        pos.column,
+                    ));
+                }
+                Ok((
+                    VclTerm::Container {
+                        op: VclContainerOp::BytesGet {
+                            bytes: Box::new(recv),
+                            index: Box::new(i),
+                        },
+                        origin: None,
+                    },
+                    VclType::Option(Box::new(VclType::U8)),
+                ))
+            }
+            (VclType::Bytes, "slice") if args.len() == 2 => {
+                let (s, sty) = self.compile_term(&args[0], scope, names, Some(&VclType::Int))?;
+                let (e, ety) = self.compile_term(&args[1], scope, names, Some(&VclType::Int))?;
+                if sty != VclType::Int || ety != VclType::Int {
+                    return Err(VpfError::at(
+                        format!(
+                            "Bytes::slice bounds mismatch: expected (Int, Int), got ({sty}, {ety})"
+                        ),
+                        pos.line,
+                        pos.column,
+                    ));
+                }
+                Ok((
+                    VclTerm::Container {
+                        op: VclContainerOp::BytesSlice {
+                            bytes: Box::new(recv),
+                            start: Box::new(s),
+                            end: Box::new(e),
+                        },
+                        origin: None,
+                    },
+                    VclType::Option(Box::new(VclType::Bytes)),
+                ))
+            }
+            (VclType::Bytes, "to_list") if args.is_empty() => Ok((
+                VclTerm::Container {
+                    op: VclContainerOp::BytesToList {
+                        bytes: Box::new(recv),
+                    },
+                    origin: None,
+                },
+                VclType::List(Box::new(VclType::U8)),
+            )),
+            (VclType::Bytes, "eq") if args.len() == 1 => {
+                let (o, oty) = self.compile_term(&args[0], scope, names, Some(&VclType::Bytes))?;
+                if oty != VclType::Bytes {
+                    return Err(VpfError::at(
+                        format!("Bytes::eq arg mismatch: expected Bytes, got {oty}"),
+                        pos.line,
+                        pos.column,
+                    ));
+                }
+                Ok((
+                    VclTerm::Binary {
+                        op: VclBinOp::Eq,
+                        lhs: Box::new(recv),
+                        rhs: Box::new(o),
+                        origin: None,
+                    },
+                    VclType::Bool,
+                ))
+            }
             (ty, m) => Err(VpfError::at(
                 format!(
                     "unsupported method '.{m}' with {} arg(s) on type {ty}",
@@ -2545,6 +2662,122 @@ impl CompileCtx {
                 pos.column,
             )),
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compile_path_call(
+        &mut self,
+        ns: &str,
+        method: &str,
+        args: &[TermExpr],
+        scope: &BTreeMap<VarId, VclType>,
+        names: &BTreeMap<String, VarId>,
+        pos: SpanPos,
+    ) -> Result<(VclTerm, VclType), VpfError> {
+        if ns == "Bytes" {
+            return match method {
+                "empty" => {
+                    if !args.is_empty() {
+                        return Err(VpfError::at(
+                            format!("Bytes::empty expects 0 args, got {}", args.len()),
+                            pos.line,
+                            pos.column,
+                        ));
+                    }
+                    Ok((VclTerm::bytes_lit(Vec::new()), VclType::Bytes))
+                }
+                "from_list" => {
+                    if args.len() != 1 {
+                        return Err(VpfError::at(
+                            format!("Bytes::from_list expects 1 arg, got {}", args.len()),
+                            pos.line,
+                            pos.column,
+                        ));
+                    }
+                    let u8_list = VclType::List(Box::new(VclType::U8));
+                    let (lt, lty) = self.compile_term(&args[0], scope, names, Some(&u8_list))?;
+                    if lty != u8_list {
+                        return Err(VpfError::at(
+                            format!("Bytes::from_list expects List<u8>, got {lty}"),
+                            pos.line,
+                            pos.column,
+                        ));
+                    }
+                    Ok((
+                        VclTerm::Container {
+                            op: VclContainerOp::BytesFromList { list: Box::new(lt) },
+                            origin: None,
+                        },
+                        VclType::Bytes,
+                    ))
+                }
+                _ => Err(VpfError::at(
+                    format!("unknown `Bytes` path function '{ns}::{method}'"),
+                    pos.line,
+                    pos.column,
+                )),
+            };
+        }
+        let spec = match (ns, method) {
+            ("u8", "to_u32") => Some((VclType::U8, VclType::U32, false)),
+            ("u8", "to_u64") => Some((VclType::U8, VclType::U64, false)),
+            ("u8", "to_i64") => Some((VclType::U8, VclType::I64, false)),
+            ("u8", "to_int") => Some((VclType::U8, VclType::Int, false)),
+            ("u32", "to_u64") => Some((VclType::U32, VclType::U64, false)),
+            ("u32", "to_i64") => Some((VclType::U32, VclType::I64, false)),
+            ("u32", "to_int") => Some((VclType::U32, VclType::Int, false)),
+            ("u64", "to_int") => Some((VclType::U64, VclType::Int, false)),
+            ("i64", "to_int") => Some((VclType::I64, VclType::Int, false)),
+            ("Int" | "int", "try_to_i64") => Some((VclType::Int, VclType::I64, true)),
+            ("Int" | "int", "try_to_u64") => Some((VclType::Int, VclType::U64, true)),
+            ("Int" | "int", "try_to_u32") => Some((VclType::Int, VclType::U32, true)),
+            ("Int" | "int", "try_to_u8") => Some((VclType::Int, VclType::U8, true)),
+            ("i64", "try_to_u64") => Some((VclType::I64, VclType::U64, true)),
+            ("i64", "try_to_u32") => Some((VclType::I64, VclType::U32, true)),
+            ("i64", "try_to_u8") => Some((VclType::I64, VclType::U8, true)),
+            ("u64", "try_to_i64") => Some((VclType::U64, VclType::I64, true)),
+            ("u64", "try_to_u32") => Some((VclType::U64, VclType::U32, true)),
+            ("u64", "try_to_u8") => Some((VclType::U64, VclType::U8, true)),
+            ("u32", "try_to_u8") => Some((VclType::U32, VclType::U8, true)),
+            _ => None,
+        };
+        let Some((from_ty, to_ty, checked)) = spec else {
+            return Err(VpfError::at(
+                format!("unknown path function '{ns}::{method}'"),
+                pos.line,
+                pos.column,
+            ));
+        };
+        if args.len() != 1 {
+            return Err(VpfError::at(
+                format!("{ns}::{method} expects 1 arg, got {}", args.len()),
+                pos.line,
+                pos.column,
+            ));
+        }
+        let (et, actual_ty) = self.compile_term(&args[0], scope, names, Some(&from_ty))?;
+        if actual_ty != from_ty {
+            return Err(VpfError::at(
+                format!("{ns}::{method} expects {from_ty}, got {actual_ty}"),
+                pos.line,
+                pos.column,
+            ));
+        }
+        let ret_ty = if checked {
+            VclType::Option(Box::new(to_ty.clone()))
+        } else {
+            to_ty.clone()
+        };
+        Ok((
+            VclTerm::IntCast {
+                expr: Box::new(et),
+                from_ty,
+                to_ty,
+                checked,
+                origin: None,
+            },
+            ret_ty,
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2719,7 +2952,11 @@ impl CompileCtx {
             PatternExpr::UnitLit => Ok(VclPattern::Lit(VclValue::Unit)),
             PatternExpr::BoolLit(b) => Ok(VclPattern::Lit(VclValue::Bool(*b))),
             PatternExpr::IntLit(n) => Ok(VclPattern::Lit(VclValue::Int(n.clone()))),
+            PatternExpr::I64Lit(i) => Ok(VclPattern::Lit(VclValue::I64(*i))),
             PatternExpr::U64Lit(u) => Ok(VclPattern::Lit(VclValue::U64(*u))),
+            PatternExpr::U32Lit(u) => Ok(VclPattern::Lit(VclValue::U32(*u))),
+            PatternExpr::U8Lit(u) => Ok(VclPattern::Lit(VclValue::U8(*u))),
+            PatternExpr::BytesLit(b) => Ok(VclPattern::Lit(VclValue::Bytes(b.clone()))),
             PatternExpr::Bind(name) => {
                 // Disambiguate nullary enum variant (e.g. `Reject`) vs variable binding
                 if let VclType::Enum(eid) = scrut_ty
@@ -2839,10 +3076,10 @@ impl CompileCtx {
                 inner.insert(*var, ty.clone());
                 self.infer_vcl_type(body, &inner)
             }
-            VclTerm::Unary { op, .. } => Some(match op {
-                VclUnaryOp::Neg => VclType::Int,
-                VclUnaryOp::Not => VclType::Bool,
-            }),
+            VclTerm::Unary { op, expr, .. } => match op {
+                VclUnaryOp::Neg => self.infer_vcl_type(expr, scope),
+                VclUnaryOp::Not => Some(VclType::Bool),
+            },
             VclTerm::Binary { op, lhs, .. } => match op {
                 VclBinOp::Eq
                 | VclBinOp::Ne
@@ -2946,6 +3183,14 @@ impl CompileCtx {
                     };
                     Some(VclType::List(v))
                 }
+                VclContainerOp::BytesLen { .. } => Some(VclType::Int),
+                VclContainerOp::BytesIsEmpty { .. } => Some(VclType::Bool),
+                VclContainerOp::BytesGet { .. } => Some(VclType::Option(Box::new(VclType::U8))),
+                VclContainerOp::BytesSlice { .. } => {
+                    Some(VclType::Option(Box::new(VclType::Bytes)))
+                }
+                VclContainerOp::BytesToList { .. } => Some(VclType::List(Box::new(VclType::U8))),
+                VclContainerOp::BytesFromList { .. } => Some(VclType::Bytes),
             },
             VclTerm::FoldUntil { step_def, .. } | VclTerm::ListFold { step_def, .. } => {
                 self.defs_by_id.get(step_def).map(|d| d.ret_ty.clone())
@@ -2978,6 +3223,11 @@ impl CompileCtx {
                 };
                 Some(*inner)
             }
+            VclTerm::IntCast { to_ty, checked, .. } => Some(if *checked {
+                VclType::Option(Box::new(to_ty.clone()))
+            } else {
+                to_ty.clone()
+            }),
         }
     }
 
@@ -5412,6 +5662,77 @@ impl CompileCtx {
                             VclContainerOp::MapValues { map: Box::new(nm) },
                         )
                     }
+                    VclContainerOp::BytesLen { bytes } => {
+                        let (tb, nb) = sub(bytes, self, &mut holes, pending_cuts, fresh_cache);
+                        (
+                            VclContainerOp::BytesLen {
+                                bytes: Box::new(tb),
+                            },
+                            VclContainerOp::BytesLen {
+                                bytes: Box::new(nb),
+                            },
+                        )
+                    }
+                    VclContainerOp::BytesIsEmpty { bytes } => {
+                        let (tb, nb) = sub(bytes, self, &mut holes, pending_cuts, fresh_cache);
+                        (
+                            VclContainerOp::BytesIsEmpty {
+                                bytes: Box::new(tb),
+                            },
+                            VclContainerOp::BytesIsEmpty {
+                                bytes: Box::new(nb),
+                            },
+                        )
+                    }
+                    VclContainerOp::BytesGet { bytes, index } => {
+                        let (tb, nb) = sub(bytes, self, &mut holes, pending_cuts, fresh_cache);
+                        let (ti, ni) = sub(index, self, &mut holes, pending_cuts, fresh_cache);
+                        (
+                            VclContainerOp::BytesGet {
+                                bytes: Box::new(tb),
+                                index: Box::new(ti),
+                            },
+                            VclContainerOp::BytesGet {
+                                bytes: Box::new(nb),
+                                index: Box::new(ni),
+                            },
+                        )
+                    }
+                    VclContainerOp::BytesSlice { bytes, start, end } => {
+                        let (tb, nb) = sub(bytes, self, &mut holes, pending_cuts, fresh_cache);
+                        let (ts, ns) = sub(start, self, &mut holes, pending_cuts, fresh_cache);
+                        let (te, ne) = sub(end, self, &mut holes, pending_cuts, fresh_cache);
+                        (
+                            VclContainerOp::BytesSlice {
+                                bytes: Box::new(tb),
+                                start: Box::new(ts),
+                                end: Box::new(te),
+                            },
+                            VclContainerOp::BytesSlice {
+                                bytes: Box::new(nb),
+                                start: Box::new(ns),
+                                end: Box::new(ne),
+                            },
+                        )
+                    }
+                    VclContainerOp::BytesToList { bytes } => {
+                        let (tb, nb) = sub(bytes, self, &mut holes, pending_cuts, fresh_cache);
+                        (
+                            VclContainerOp::BytesToList {
+                                bytes: Box::new(tb),
+                            },
+                            VclContainerOp::BytesToList {
+                                bytes: Box::new(nb),
+                            },
+                        )
+                    }
+                    VclContainerOp::BytesFromList { list } => {
+                        let (tl, nl) = sub(list, self, &mut holes, pending_cuts, fresh_cache);
+                        (
+                            VclContainerOp::BytesFromList { list: Box::new(tl) },
+                            VclContainerOp::BytesFromList { list: Box::new(nl) },
+                        )
+                    }
                 };
                 (
                     VclTerm::Container {
@@ -5633,6 +5954,31 @@ impl CompileCtx {
                     },
                     VclTerm::CheckedValue {
                         expr: Box::new(ne),
+                        origin: origin.clone(),
+                    },
+                )
+            }
+            VclTerm::IntCast {
+                expr,
+                from_ty,
+                to_ty,
+                checked,
+                origin,
+            } => {
+                let (te, ne) = sub(expr, self, &mut holes, pending_cuts, fresh_cache);
+                (
+                    VclTerm::IntCast {
+                        expr: Box::new(te),
+                        from_ty: from_ty.clone(),
+                        to_ty: to_ty.clone(),
+                        checked: *checked,
+                        origin: origin.clone(),
+                    },
+                    VclTerm::IntCast {
+                        expr: Box::new(ne),
+                        from_ty: from_ty.clone(),
+                        to_ty: to_ty.clone(),
+                        checked: *checked,
                         origin: origin.clone(),
                     },
                 )
@@ -6554,7 +6900,11 @@ fn is_concrete_ctor_term(term: &VclTerm) -> bool {
                 value: VclValue::Bool(_)
                     | VclValue::Unit
                     | VclValue::Int(_)
+                    | VclValue::I64(_)
                     | VclValue::U64(_)
+                    | VclValue::U32(_)
+                    | VclValue::U8(_)
+                    | VclValue::Bytes(_)
                     | VclValue::Enum { .. }
                     | VclValue::Option { .. }
                     | VclValue::Step { .. }
@@ -7064,6 +7414,27 @@ fn replace_term_inner(
                 VclContainerOp::MapValues { map } => VclContainerOp::MapValues {
                     map: Box::new(replace_term_inner(map, src, dst, bound)),
                 },
+                VclContainerOp::BytesLen { bytes } => VclContainerOp::BytesLen {
+                    bytes: Box::new(replace_term_inner(bytes, src, dst, bound)),
+                },
+                VclContainerOp::BytesIsEmpty { bytes } => VclContainerOp::BytesIsEmpty {
+                    bytes: Box::new(replace_term_inner(bytes, src, dst, bound)),
+                },
+                VclContainerOp::BytesGet { bytes, index } => VclContainerOp::BytesGet {
+                    bytes: Box::new(replace_term_inner(bytes, src, dst, bound)),
+                    index: Box::new(replace_term_inner(index, src, dst, bound)),
+                },
+                VclContainerOp::BytesSlice { bytes, start, end } => VclContainerOp::BytesSlice {
+                    bytes: Box::new(replace_term_inner(bytes, src, dst, bound)),
+                    start: Box::new(replace_term_inner(start, src, dst, bound)),
+                    end: Box::new(replace_term_inner(end, src, dst, bound)),
+                },
+                VclContainerOp::BytesToList { bytes } => VclContainerOp::BytesToList {
+                    bytes: Box::new(replace_term_inner(bytes, src, dst, bound)),
+                },
+                VclContainerOp::BytesFromList { list } => VclContainerOp::BytesFromList {
+                    list: Box::new(replace_term_inner(list, src, dst, bound)),
+                },
             };
             VclTerm::Container {
                 op: nop,
@@ -7172,6 +7543,19 @@ fn replace_term_inner(
             expr: Box::new(replace_term_inner(expr, src, dst, bound)),
             origin: origin.clone(),
         },
+        VclTerm::IntCast {
+            expr,
+            from_ty,
+            to_ty,
+            checked,
+            origin,
+        } => VclTerm::IntCast {
+            expr: Box::new(replace_term_inner(expr, src, dst, bound)),
+            from_ty: from_ty.clone(),
+            to_ty: to_ty.clone(),
+            checked: *checked,
+            origin: origin.clone(),
+        },
     }
 }
 
@@ -7225,7 +7609,8 @@ fn collect_fv_term(term: &VclTerm, bound: &BTreeSet<VarId>, out: &mut BTreeSet<V
         | VclTerm::StepReturn { value: expr, .. }
         | VclTerm::CheckedCheck { expr, .. }
         | VclTerm::CheckedFromProved { expr, .. }
-        | VclTerm::CheckedValue { expr, .. } => collect_fv_term(expr, bound, out),
+        | VclTerm::CheckedValue { expr, .. }
+        | VclTerm::IntCast { expr, .. } => collect_fv_term(expr, bound, out),
         VclTerm::Binary { lhs, rhs, .. }
         | VclTerm::ListCons {
             head: lhs,
@@ -7296,14 +7681,27 @@ fn collect_fv_term(term: &VclTerm, bound: &BTreeSet<VarId>, out: &mut BTreeSet<V
             }
             VclContainerOp::MapLen { map }
             | VclContainerOp::MapKeys { map }
-            | VclContainerOp::MapValues { map } => collect_fv_term(map, bound, out),
+            | VclContainerOp::MapValues { map }
+            | VclContainerOp::BytesLen { bytes: map }
+            | VclContainerOp::BytesIsEmpty { bytes: map }
+            | VclContainerOp::BytesToList { bytes: map }
+            | VclContainerOp::BytesFromList { list: map } => collect_fv_term(map, bound, out),
             VclContainerOp::MapContains { map, key }
             | VclContainerOp::MapGet { map, key }
-            | VclContainerOp::MapRemove { map, key } => {
+            | VclContainerOp::MapRemove { map, key }
+            | VclContainerOp::BytesGet {
+                bytes: map,
+                index: key,
+            } => {
                 collect_fv_term(map, bound, out);
                 collect_fv_term(key, bound, out);
             }
-            VclContainerOp::MapSet { map, key, val } => {
+            VclContainerOp::MapSet { map, key, val }
+            | VclContainerOp::BytesSlice {
+                bytes: map,
+                start: key,
+                end: val,
+            } => {
                 collect_fv_term(map, bound, out);
                 collect_fv_term(key, bound, out);
                 collect_fv_term(val, bound, out);
@@ -7382,7 +7780,8 @@ fn collect_all_vars_in_term(root: &VclTerm, out: &mut BTreeSet<VarId>) {
             | VclTerm::StepReturn { value: expr, .. }
             | VclTerm::CheckedCheck { expr, .. }
             | VclTerm::CheckedFromProved { expr, .. }
-            | VclTerm::CheckedValue { expr, .. } => stack.push(expr),
+            | VclTerm::CheckedValue { expr, .. }
+            | VclTerm::IntCast { expr, .. } => stack.push(expr),
             VclTerm::Binary { lhs, rhs, .. }
             | VclTerm::ListCons {
                 head: lhs,
@@ -7452,14 +7851,27 @@ fn collect_all_vars_in_term(root: &VclTerm, out: &mut BTreeSet<VarId>) {
                 }
                 VclContainerOp::MapLen { map }
                 | VclContainerOp::MapKeys { map }
-                | VclContainerOp::MapValues { map } => stack.push(map),
+                | VclContainerOp::MapValues { map }
+                | VclContainerOp::BytesLen { bytes: map }
+                | VclContainerOp::BytesIsEmpty { bytes: map }
+                | VclContainerOp::BytesToList { bytes: map }
+                | VclContainerOp::BytesFromList { list: map } => stack.push(map),
                 VclContainerOp::MapContains { map, key }
                 | VclContainerOp::MapGet { map, key }
-                | VclContainerOp::MapRemove { map, key } => {
+                | VclContainerOp::MapRemove { map, key }
+                | VclContainerOp::BytesGet {
+                    bytes: map,
+                    index: key,
+                } => {
                     stack.push(map);
                     stack.push(key);
                 }
-                VclContainerOp::MapSet { map, key, val } => {
+                VclContainerOp::MapSet { map, key, val }
+                | VclContainerOp::BytesSlice {
+                    bytes: map,
+                    start: key,
+                    end: val,
+                } => {
                     stack.push(map);
                     stack.push(key);
                     stack.push(val);

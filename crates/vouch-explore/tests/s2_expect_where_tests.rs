@@ -142,7 +142,7 @@ pub total fn plan_buggy_overdraft(before: Ledger, target: Ledger) -> List<Transf
 
 #[test]
 fn test_s2_expect_where_nondet_multi_solution_and_overdraft_rejection() {
-    assert_eq!(SIR_VERSION, "sir-s2-v1");
+    assert_eq!(SIR_VERSION, "sir-s3-v0");
 
     let (_sm, res) = compile_single("plan_sample.vch", PLAN_SAMPLE_VCH);
     let module = res.unwrap_or_else(|d| panic!("compile failed: {d:?}"));

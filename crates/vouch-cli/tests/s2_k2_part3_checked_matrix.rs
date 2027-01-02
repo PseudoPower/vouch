@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 //! End-to-end acceptance matrix for S2.3 / K2.2 (T84–T95):
-//! Cross-function value-level Witness `Checked<T, P>`, `vcl-k2-v2` two-stage admission,
+//! Cross-function value-level Witness `Checked<T, P>`, `vcl-k3-v0` two-stage admission,
 //! `vouch codegen` fail-closed gate, Rust private-field encapsulation, and complete 4-law
 //! universal proof of `examples/settlement/v1.vch` (`all_laws.vpf`).
 //! See `docs/s2-k2-part3-implementation-plan.md`.
@@ -599,7 +599,7 @@ fn t87_vpf_discharges_checked_construct_and_checked_pred() {
     assert_eq!(jp1["vcl_version"], VCL_VERSION);
     let certs1 = jp1["certificates"].as_array().unwrap();
     assert_eq!(certs1.len(), 3);
-    assert_eq!(certs1[0]["vcl_version"], "vcl-k2-v2");
+    assert_eq!(certs1[0]["vcl_version"], "vcl-k3-v0");
     assert_eq!(certs1[0]["property_kind"], "CheckedConstruct");
     assert_eq!(certs1[1]["property_kind"], "ContractEnsures");
     assert_eq!(certs1[2]["property_kind"], "ContractEnsures");
@@ -707,7 +707,7 @@ fn t88_alethe_discharges_checked_construct_and_rejects_assume_smuggling() {
         &clamp_cert,
     ]);
     assert_eq!(cp, 0, "clamp_nonneg Alethe prove failed: {jp}");
-    assert_eq!(jp["certificates"][0]["vcl_version"], "vcl-k2-v2");
+    assert_eq!(jp["certificates"][0]["vcl_version"], "vcl-k3-v0");
     assert_eq!(jp["certificates"][0]["property_kind"], "CheckedConstruct");
     assert_eq!(
         jp["certificates"][0]["proof_source"],
@@ -1079,7 +1079,7 @@ fn t90_codegen_static_from_proved_fail_closed_gate() {
         &out_ok,
     ]);
     assert_eq!(c_ok, 0, "verified codegen failed: {j_ok}");
-    assert_eq!(j_ok["vir_version"], "vir-s2-v1");
+    assert_eq!(j_ok["vir_version"], "vir-s3-v0");
     let rust_src = fs::read_to_string(&out_ok).expect("verified Rust output must be written");
     assert!(rust_src.contains("#![forbid(unsafe_code)]"));
     assert!(rust_src.contains("pub mod __vouch_checked"));
@@ -1408,10 +1408,10 @@ fn t93_version_migration_and_predicate_or_source_tampering_rejected() {
     ]);
     assert_eq!(cp_a, 0);
 
-    // 1. Legacy `vcl-k2-v1` and `vcl-k1-v2` certificates MUST exit 4 without silent upgrade!
+    // 1. Legacy `vcl-k2-v2`, `vcl-k2-v1`, and `vcl-k1-v2` certificates MUST exit 4 without silent upgrade!
     let raw_alethe_cert = fs::read_to_string(&alethe_cert).unwrap();
-    for legacy_ver in ["vcl-k2-v1", "vcl-k1-v2"] {
-        let downgraded = raw_alethe_cert.replace("vcl-k2-v2", legacy_ver);
+    for legacy_ver in ["vcl-k2-v2", "vcl-k2-v1", "vcl-k1-v2"] {
+        let downgraded = raw_alethe_cert.replace("vcl-k3-v0", legacy_ver);
         assert_ne!(downgraded, raw_alethe_cert);
         let p = tmp.write(&format!("downgraded_{legacy_ver}.vcert"), &downgraded);
         let (code, j) = run_json(&[
@@ -1429,7 +1429,7 @@ fn t93_version_migration_and_predicate_or_source_tampering_rejected() {
         ]);
         assert_eq!(code, 4, "legacy {legacy_ver} cert must exit 4: {j}");
         let reason = j["reason"].as_str().unwrap_or("");
-        assert!(reason.contains(legacy_ver) && reason.contains("vcl-k2-v2"));
+        assert!(reason.contains(legacy_ver) && reason.contains("vcl-k3-v0"));
     }
 
     // 2. Modifying predicate `is_nonneg` body (`x >= 0` -> `x >= -1`) while keeping `clamp_nonneg`
@@ -1527,7 +1527,7 @@ fn t94_settlement_all_four_laws_universally_proved() {
     let all_laws_vpf = root.join("examples/settlement/proofs/all_laws.vpf");
     let cert_path = tmp.path("settlement_all_laws.vcert");
 
-    // 1. `prove` verifies all 4 settlement laws from first principles and issues 4 `vcl-k2-v2` certs.
+    // 1. `prove` verifies all 4 settlement laws from first principles and issues 4 `vcl-k3-v0` certs.
     let (cp, jp) = run_json(&[
         "prove",
         v1.to_str().unwrap(),
@@ -1544,7 +1544,7 @@ fn t94_settlement_all_four_laws_universally_proved() {
         "expected 4 universal ContractLaw certificates: {jp}"
     );
     for c in certs {
-        assert_eq!(c["vcl_version"], "vcl-k2-v2");
+        assert_eq!(c["vcl_version"], "vcl-k3-v0");
         assert_eq!(c["property_kind"], "ContractLaw");
         assert_eq!(c["scope"], "UniversalProved");
     }
@@ -1607,7 +1607,7 @@ fn t95_settlement_conservation_vpf_partial_coverage_regression() {
     assert_eq!(cp, 0, "conservation.vpf prove failed: {jp}");
     let certs = jp["certificates"].as_array().unwrap();
     assert_eq!(certs.len(), 1);
-    assert_eq!(certs[0]["vcl_version"], "vcl-k2-v2");
+    assert_eq!(certs[0]["vcl_version"], "vcl-k3-v0");
     assert_eq!(certs[0]["property_kind"], "ContractLaw");
 
     let (ca, ja) = run_json(&[

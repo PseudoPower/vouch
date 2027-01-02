@@ -137,6 +137,114 @@ pub fn parse_scalar_domain(raw: &str, expected_ty: &ValType) -> Result<ScalarDom
                     .map_err(|msg| Diagnostic::new(DiagCode::E0002InvalidDomain, msg, None))
             }
         }
+        ValType::I64 => {
+            if let Some((lhs, rhs)) = s.split_once("..=") {
+                let min = lhs.trim().parse::<i64>().map_err(|_| {
+                    Diagnostic::new(
+                        DiagCode::E0002InvalidDomain,
+                        format!("invalid i64 lower bound '{}' in '{s}'", lhs.trim()),
+                        None,
+                    )
+                })?;
+                let max = rhs.trim().parse::<i64>().map_err(|_| {
+                    Diagnostic::new(
+                        DiagCode::E0002InvalidDomain,
+                        format!("invalid i64 upper bound '{}' in '{s}'", rhs.trim()),
+                        None,
+                    )
+                })?;
+                ScalarDomain::i64_range(min, max, s)
+                    .map_err(|msg| Diagnostic::new(DiagCode::E0002InvalidDomain, msg, None))
+            } else if s.contains("..") {
+                Err(Diagnostic::new(
+                    DiagCode::E0002InvalidDomain,
+                    format!("exclusive range '{s}' is not supported; use inclusive 'min..=max'"),
+                    None,
+                ))
+            } else {
+                let val = s.parse::<i64>().map_err(|_| {
+                    Diagnostic::new(
+                        DiagCode::E0002InvalidDomain,
+                        format!("invalid i64 value or range '{s}'"),
+                        None,
+                    )
+                })?;
+                ScalarDomain::i64_range(val, val, s)
+                    .map_err(|msg| Diagnostic::new(DiagCode::E0002InvalidDomain, msg, None))
+            }
+        }
+        ValType::U32 => {
+            if let Some((lhs, rhs)) = s.split_once("..=") {
+                let min = lhs.trim().parse::<u32>().map_err(|_| {
+                    Diagnostic::new(
+                        DiagCode::E0002InvalidDomain,
+                        format!("invalid u32 lower bound '{}' in '{s}'", lhs.trim()),
+                        None,
+                    )
+                })?;
+                let max = rhs.trim().parse::<u32>().map_err(|_| {
+                    Diagnostic::new(
+                        DiagCode::E0002InvalidDomain,
+                        format!("invalid u32 upper bound '{}' in '{s}'", rhs.trim()),
+                        None,
+                    )
+                })?;
+                ScalarDomain::u32_range(min, max, s)
+                    .map_err(|msg| Diagnostic::new(DiagCode::E0002InvalidDomain, msg, None))
+            } else if s.contains("..") {
+                Err(Diagnostic::new(
+                    DiagCode::E0002InvalidDomain,
+                    format!("exclusive range '{s}' is not supported; use inclusive 'min..=max'"),
+                    None,
+                ))
+            } else {
+                let val = s.parse::<u32>().map_err(|_| {
+                    Diagnostic::new(
+                        DiagCode::E0002InvalidDomain,
+                        format!("invalid u32 value or range '{s}'"),
+                        None,
+                    )
+                })?;
+                ScalarDomain::u32_range(val, val, s)
+                    .map_err(|msg| Diagnostic::new(DiagCode::E0002InvalidDomain, msg, None))
+            }
+        }
+        ValType::U8 => {
+            if let Some((lhs, rhs)) = s.split_once("..=") {
+                let min = lhs.trim().parse::<u8>().map_err(|_| {
+                    Diagnostic::new(
+                        DiagCode::E0002InvalidDomain,
+                        format!("invalid u8 lower bound '{}' in '{s}'", lhs.trim()),
+                        None,
+                    )
+                })?;
+                let max = rhs.trim().parse::<u8>().map_err(|_| {
+                    Diagnostic::new(
+                        DiagCode::E0002InvalidDomain,
+                        format!("invalid u8 upper bound '{}' in '{s}'", rhs.trim()),
+                        None,
+                    )
+                })?;
+                ScalarDomain::u8_range(min, max, s)
+                    .map_err(|msg| Diagnostic::new(DiagCode::E0002InvalidDomain, msg, None))
+            } else if s.contains("..") {
+                Err(Diagnostic::new(
+                    DiagCode::E0002InvalidDomain,
+                    format!("exclusive range '{s}' is not supported; use inclusive 'min..=max'"),
+                    None,
+                ))
+            } else {
+                let val = s.parse::<u8>().map_err(|_| {
+                    Diagnostic::new(
+                        DiagCode::E0002InvalidDomain,
+                        format!("invalid u8 value or range '{s}'"),
+                        None,
+                    )
+                })?;
+                ScalarDomain::u8_range(val, val, s)
+                    .map_err(|msg| Diagnostic::new(DiagCode::E0002InvalidDomain, msg, None))
+            }
+        }
         other => Err(Diagnostic::new(
             DiagCode::E0002InvalidDomain,
             format!(
@@ -638,6 +746,40 @@ fn toml_value_to_sir(
             Ok(SirValue::Int(n))
         }
         (ValType::U64, toml::Value::Integer(i)) if *i >= 0 => Ok(SirValue::U64(*i as u64)),
+        (ValType::I64, toml::Value::Integer(i)) => Ok(SirValue::I64(*i)),
+        (ValType::I64, toml::Value::String(s)) => {
+            let n = s.trim().parse::<i64>().map_err(|_| {
+                Diagnostic::new(
+                    DiagCode::E0002InvalidDomain,
+                    format!("invalid i64 string '{s}' for '{name}'"),
+                    None,
+                )
+            })?;
+            Ok(SirValue::I64(n))
+        }
+        (ValType::U32, toml::Value::Integer(i)) if *i >= 0 && *i <= i64::from(u32::MAX) => {
+            Ok(SirValue::U32(*i as u32))
+        }
+        (ValType::U8, toml::Value::Integer(i)) if (0..=255).contains(i) => {
+            Ok(SirValue::U8(*i as u8))
+        }
+        (ValType::Bytes, toml::Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for (idx, item) in arr.iter().enumerate() {
+                match toml_value_to_sir(module, item, &ValType::U8, &format!("{name}[{idx}]"))? {
+                    SirValue::U8(b) => out.push(b),
+                    other => {
+                        return Err(Diagnostic::new(
+                            DiagCode::E0002InvalidDomain,
+                            format!("expected u8 byte in Bytes '{name}[{idx}]', found {other}"),
+                            None,
+                        ));
+                    }
+                }
+            }
+            Ok(SirValue::Bytes(out))
+        }
+        (ValType::Bytes, toml::Value::String(s)) => Ok(SirValue::Bytes(s.as_bytes().to_vec())),
         (ValType::Tuple(elem_tys), toml::Value::Array(arr)) => {
             if arr.len() != elem_tys.len() {
                 return Err(Diagnostic::new(
@@ -754,6 +896,36 @@ fn toml_value_to_sir(
                             )
                         })?;
                         SirValue::U64(u)
+                    }
+                    ValType::I64 => {
+                        let i = k_str.parse::<i64>().map_err(|_| {
+                            Diagnostic::new(
+                                DiagCode::E0002InvalidDomain,
+                                format!("invalid i64 key '{k_str}' in '{name}'"),
+                                None,
+                            )
+                        })?;
+                        SirValue::I64(i)
+                    }
+                    ValType::U32 => {
+                        let u = k_str.parse::<u32>().map_err(|_| {
+                            Diagnostic::new(
+                                DiagCode::E0002InvalidDomain,
+                                format!("invalid u32 key '{k_str}' in '{name}'"),
+                                None,
+                            )
+                        })?;
+                        SirValue::U32(u)
+                    }
+                    ValType::U8 => {
+                        let u = k_str.parse::<u8>().map_err(|_| {
+                            Diagnostic::new(
+                                DiagCode::E0002InvalidDomain,
+                                format!("invalid u8 key '{k_str}' in '{name}'"),
+                                None,
+                            )
+                        })?;
+                        SirValue::U8(u)
                     }
                     ValType::Int => {
                         let n = k_str.parse::<BigInt>().map_err(|_| {

@@ -379,7 +379,7 @@ mod tests {
     fn map_remove_semantics_pretty_serde_and_admit() {
         use std::collections::BTreeMap;
 
-        assert_eq!(VCL_VERSION, "vcl-k2-v2");
+        assert_eq!(VCL_VERSION, "vcl-k3-v0");
 
         let ledger_ty = VclType::Map(Box::new(VclType::U64), Box::new(VclType::Int));
         let remove_def = VclDef {
@@ -1324,7 +1324,7 @@ mod tests {
             rhs: expected_rhs.clone(),
         };
         let cert = check_eval_eq(&env, &ok_goal, 500).expect("batch_ok passes DEC-003");
-        assert_eq!(cert.vcl_version, "vcl-k2-v2");
+        assert_eq!(cert.vcl_version, "vcl-k3-v0");
         assert_eq!(
             cert.canonical_value,
             VclValue::Tuple(vec![VclValue::Bool(true), outcome_reject_val.clone()])
@@ -1656,7 +1656,7 @@ mod tests {
         let certs = check_proof(&env, &proof_mod, 1000).expect("abs_ok proof must verify");
         assert_eq!(certs.len(), 1);
         let cert = &certs[0];
-        assert_eq!(cert.vcl_version, "vcl-k2-v2");
+        assert_eq!(cert.vcl_version, "vcl-k3-v0");
         assert_eq!(cert.theorem_id, "abs_ok::nonneg");
         assert_eq!(cert.target_def, DefId(0));
         assert_eq!(cert.target_name, "abs_ok");
@@ -6079,7 +6079,7 @@ mod tests {
             check_proof_against_obligations(&env, std::slice::from_ref(&ob_x), &good_pm, 1000)
                 .expect("matching ContractLaw proof must verify");
         assert_eq!(certs.len(), 1);
-        assert_eq!(certs[0].vcl_version, "vcl-k2-v2");
+        assert_eq!(certs[0].vcl_version, "vcl-k3-v0");
         assert_eq!(certs[0].property_kind, PropertyKind::ContractLaw);
         assert_eq!(certs[0].obligation_id.as_ref(), Some(&ob_id));
         assert_eq!(
@@ -7562,7 +7562,7 @@ mod tests {
         let cert = check_eval_pred(&env, &mk_pred_goal(DefId(0), ok_pred.clone()), 1_000)
             .expect("valid expect_where predicate must verify");
         assert_eq!(cert.vcl_version, VCL_VERSION);
-        assert_eq!(cert.vcl_version, "vcl-k2-v2");
+        assert_eq!(cert.vcl_version, "vcl-k3-v0");
         assert_eq!(cert.target_def, DefId(0));
         assert_eq!(cert.target_name, "target");
         assert_eq!(cert.target_version.as_deref(), Some("v1"));
@@ -8020,7 +8020,7 @@ mod tests {
             .expect("ContractEnsures, AdapterOk, and CheckerSoundness must all verify");
         assert_eq!(certs.len(), 3);
 
-        assert_eq!(certs[0].vcl_version, "vcl-k2-v2");
+        assert_eq!(certs[0].vcl_version, "vcl-k3-v0");
         assert_eq!(certs[0].property_kind, PropertyKind::ContractEnsures);
         assert_eq!(certs[0].obligation_id.as_ref(), Some(&ensures_id));
         assert_eq!(
@@ -8870,7 +8870,7 @@ mod tests {
     fn k2_2_checked_eval_display_serde_and_defense_in_depth() {
         use std::collections::BTreeMap;
 
-        assert_eq!(VCL_VERSION, "vcl-k2-v2");
+        assert_eq!(VCL_VERSION, "vcl-k3-v0");
 
         let pred_id = DefId(0);
         let checked_ty = VclType::Checked {
@@ -9955,7 +9955,7 @@ mod tests {
             assert_eq!(&full_admitted.get(did).unwrap().digest, d_hash);
         }
         assert_eq!(certs.len(), 3);
-        assert_eq!(certs[0].vcl_version, "vcl-k2-v2");
+        assert_eq!(certs[0].vcl_version, "vcl-k3-v0");
         assert_eq!(certs[0].property_kind, PropertyKind::CheckedConstruct);
         assert!(certs[0].rules_used.iter().any(|r| r == "CheckedPred"));
         assert_eq!(certs[1].property_kind, PropertyKind::CheckedConstruct);

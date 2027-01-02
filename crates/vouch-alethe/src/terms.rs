@@ -293,7 +293,11 @@ pub fn smt_sort_name(ty: &VclType, admitted: &AdmittedEnv) -> String {
     match ty {
         VclType::Bool => "Bool".to_string(),
         VclType::Int => "Int".to_string(),
+        VclType::I64 => "I64".to_string(),
         VclType::U64 => "U64".to_string(),
+        VclType::U32 => "U32".to_string(),
+        VclType::U8 => "U8".to_string(),
+        VclType::Bytes => "Bytes".to_string(),
         VclType::Unit => "Unit".to_string(),
         VclType::Option(inner) => format!("Option_{}", smt_sort_name(inner, admitted)),
         VclType::List(inner) => format!("List_{}", smt_sort_name(inner, admitted)),
@@ -595,7 +599,11 @@ impl<'a> TermEnv<'a> {
             SExpr::Symbol(s) => match s.as_str() {
                 "Int" => Ok(VclType::Int),
                 "Bool" => Ok(VclType::Bool),
+                "I64" | "i64" => Ok(VclType::I64),
                 "U64" | "u64" => Ok(VclType::U64),
+                "U32" | "u32" => Ok(VclType::U32),
+                "U8" | "u8" => Ok(VclType::U8),
+                "Bytes" => Ok(VclType::Bytes),
                 "Unit" => Ok(VclType::Unit),
                 other => {
                     if let Some(ty) = self.sorts_by_name.get(other) {
@@ -2410,7 +2418,8 @@ fn collect_vars_in_term(term: &VclTerm, max_var: &mut u32) {
             | VclTerm::StepReturn { value: expr, .. }
             | VclTerm::CheckedCheck { expr, .. }
             | VclTerm::CheckedFromProved { expr, .. }
-            | VclTerm::CheckedValue { expr, .. } => stack.push(expr),
+            | VclTerm::CheckedValue { expr, .. }
+            | VclTerm::IntCast { expr, .. } => stack.push(expr),
             VclTerm::Binary { lhs, rhs, .. }
             | VclTerm::ListCons {
                 head: lhs,
@@ -2470,18 +2479,28 @@ fn collect_vars_in_term(term: &VclTerm, max_var: &mut u32) {
                 | VclContainerOp::ListSumInt { list: a }
                 | VclContainerOp::MapLen { map: a }
                 | VclContainerOp::MapKeys { map: a }
-                | VclContainerOp::MapValues { map: a } => stack.push(a),
+                | VclContainerOp::MapValues { map: a }
+                | VclContainerOp::BytesLen { bytes: a }
+                | VclContainerOp::BytesIsEmpty { bytes: a }
+                | VclContainerOp::BytesToList { bytes: a }
+                | VclContainerOp::BytesFromList { list: a } => stack.push(a),
                 VclContainerOp::ListConcat { lhs: a, rhs: b }
                 | VclContainerOp::ListGet { list: a, index: b }
                 | VclContainerOp::ListContains { list: a, elem: b }
                 | VclContainerOp::ListPush { list: a, elem: b }
                 | VclContainerOp::MapContains { map: a, key: b }
                 | VclContainerOp::MapGet { map: a, key: b }
-                | VclContainerOp::MapRemove { map: a, key: b } => {
+                | VclContainerOp::MapRemove { map: a, key: b }
+                | VclContainerOp::BytesGet { bytes: a, index: b } => {
                     stack.push(a);
                     stack.push(b);
                 }
-                VclContainerOp::MapSet { map, key, val } => {
+                VclContainerOp::MapSet { map, key, val }
+                | VclContainerOp::BytesSlice {
+                    bytes: map,
+                    start: key,
+                    end: val,
+                } => {
                     stack.push(map);
                     stack.push(key);
                     stack.push(val);
@@ -2645,6 +2664,12 @@ pub fn infer_term_type(
                 };
                 Some(VclType::List(v))
             }
+            VclContainerOp::BytesLen { .. } => Some(VclType::Int),
+            VclContainerOp::BytesIsEmpty { .. } => Some(VclType::Bool),
+            VclContainerOp::BytesGet { .. } => Some(VclType::Option(Box::new(VclType::U8))),
+            VclContainerOp::BytesSlice { .. } => Some(VclType::Option(Box::new(VclType::Bytes))),
+            VclContainerOp::BytesToList { .. } => Some(VclType::List(Box::new(VclType::U8))),
+            VclContainerOp::BytesFromList { .. } => Some(VclType::Bytes),
         },
         VclTerm::FoldUntil { step_def, .. } | VclTerm::ListFold { step_def, .. } => {
             admitted.get(*step_def).map(|d| d.def.ret_ty.clone())
@@ -2676,6 +2701,11 @@ pub fn infer_term_type(
             };
             Some(*inner)
         }
+        VclTerm::IntCast { to_ty, checked, .. } => Some(if *checked {
+            VclType::Option(Box::new(to_ty.clone()))
+        } else {
+            to_ty.clone()
+        }),
     }
 }
 

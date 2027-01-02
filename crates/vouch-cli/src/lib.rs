@@ -90,7 +90,7 @@ pub enum ProveSolverChoice {
 #[command(
     name = "vouch",
     version,
-    about = "Vouch Contract-first verifier (S2.3/K2.2, vcl-k2-v2)"
+    about = "Vouch Contract-first verifier (vcl-k3-v0)"
 )]
 pub struct Cli {
     #[arg(long, value_enum, default_value_t = OutputFormat::Text, global = true)]
@@ -321,7 +321,7 @@ pub enum Command {
         files: Vec<PathBuf>,
     },
 
-    /// Check a `.vpf` or Alethe 2.0 proof in `vouch-kernel` (`vcl-k2-v2`) and optionally emit a `.vcert` certificate.
+    /// Check a `.vpf` or Alethe 2.0 proof in `vouch-kernel` (`vcl-k3-v0`) and optionally emit a `.vcert` certificate.
     Prove {
         #[arg(required = true)]
         files: Vec<PathBuf>,
@@ -3116,7 +3116,11 @@ fn sir_to_vcl_val_opt(module: Option<&SirModule>, v: &SirValue, ty: &ValType) ->
     match (v, ty) {
         (SirValue::Bool(b), ValType::Bool) => VclValue::Bool(*b),
         (SirValue::Int(n), ValType::Int) => VclValue::Int(n.clone()),
+        (SirValue::I64(n), ValType::I64) => VclValue::I64(*n),
         (SirValue::U64(u), ValType::U64) => VclValue::U64(*u),
+        (SirValue::U32(u), ValType::U32) => VclValue::U32(*u),
+        (SirValue::U8(u), ValType::U8) => VclValue::U8(*u),
+        (SirValue::Bytes(bs), ValType::Bytes) => VclValue::Bytes(bs.clone()),
         (SirValue::Tuple(vs), ValType::Tuple(ts)) => {
             if ts.is_empty() {
                 VclValue::Unit
@@ -3225,7 +3229,11 @@ fn sir_val_untyped_to_vcl(v: &SirValue) -> VclValue {
     match v {
         SirValue::Bool(b) => VclValue::Bool(*b),
         SirValue::Int(n) => VclValue::Int(n.clone()),
+        SirValue::I64(n) => VclValue::I64(*n),
         SirValue::U64(u) => VclValue::U64(*u),
+        SirValue::U32(u) => VclValue::U32(*u),
+        SirValue::U8(u) => VclValue::U8(*u),
+        SirValue::Bytes(bs) => VclValue::Bytes(bs.clone()),
         SirValue::Tuple(vs) => {
             if vs.is_empty() {
                 VclValue::Unit
@@ -3520,7 +3528,11 @@ fn types_structurally_compatible(
     match (old_ty, new_ty) {
         (ValType::Bool, ValType::Bool)
         | (ValType::Int, ValType::Int)
-        | (ValType::U64, ValType::U64) => true,
+        | (ValType::I64, ValType::I64)
+        | (ValType::U64, ValType::U64)
+        | (ValType::U32, ValType::U32)
+        | (ValType::U8, ValType::U8)
+        | (ValType::Bytes, ValType::Bytes) => true,
         (ValType::Tuple(a), ValType::Tuple(b)) => {
             a.len() == b.len()
                 && a.iter()
@@ -3789,11 +3801,21 @@ fn container_op_contains_checked_from_proved(op: &TypedContainerOp) -> bool {
         TypedContainerOp::ListLen(e)
         | TypedContainerOp::ListIsEmpty(e)
         | TypedContainerOp::ListSumInt(e)
+        | TypedContainerOp::BytesLen(e)
+        | TypedContainerOp::BytesIsEmpty(e)
+        | TypedContainerOp::BytesToList(e)
+        | TypedContainerOp::BytesFromList(e)
         | TypedContainerOp::MapLen(e)
         | TypedContainerOp::MapKeys(e)
         | TypedContainerOp::MapValues(e) => expr_contains_checked_from_proved(e),
-        TypedContainerOp::ListGet { list, index } => {
+        TypedContainerOp::ListGet { list, index }
+        | TypedContainerOp::BytesGet { bytes: list, index } => {
             expr_contains_checked_from_proved(list) || expr_contains_checked_from_proved(index)
+        }
+        TypedContainerOp::BytesSlice { bytes, start, end } => {
+            expr_contains_checked_from_proved(bytes)
+                || expr_contains_checked_from_proved(start)
+                || expr_contains_checked_from_proved(end)
         }
         TypedContainerOp::ListContains { list, elem }
         | TypedContainerOp::ListPush { list, elem } => {
@@ -3830,7 +3852,11 @@ fn expr_contains_checked_from_proved(expr: &TypedExpr) -> bool {
     match &expr.kind {
         TypedExprKind::CheckedFromProved { .. } => true,
         TypedExprKind::IntLit(_)
+        | TypedExprKind::I64Lit(_)
         | TypedExprKind::U64Lit(_)
+        | TypedExprKind::U32Lit(_)
+        | TypedExprKind::U8Lit(_)
+        | TypedExprKind::BytesLit(_)
         | TypedExprKind::BoolLit(_)
         | TypedExprKind::Local { .. }
         | TypedExprKind::OptionNone { .. } => false,
@@ -3839,7 +3865,8 @@ fn expr_contains_checked_from_proved(expr: &TypedExpr) -> bool {
         | TypedExprKind::StructLit { fields: items, .. } => {
             items.iter().any(expr_contains_checked_from_proved)
         }
-        TypedExprKind::TupleProj { tuple: e, .. }
+        TypedExprKind::IntCast { expr: e, .. }
+        | TypedExprKind::TupleProj { tuple: e, .. }
         | TypedExprKind::OptionSome { value: e, .. }
         | TypedExprKind::FieldProj { base: e, .. }
         | TypedExprKind::Unary { expr: e, .. }
@@ -4231,7 +4258,7 @@ fn exec_audit(
             }
         };
 
-        // Pre-validate `--cert` against `vcl-k2-v2`, `proof_source == "vpf"`, and freshly generated
+        // Pre-validate `--cert` against `vcl-k3-v0`, `proof_source == "vpf"`, and freshly generated
         // source obligations BEFORE re-verifying the proof, so stale/legacy/cross-source certs exit 4.
         if let Some((_, loaded_certs)) = &loaded_certs_opt {
             for loaded_c in loaded_certs {
@@ -4424,7 +4451,7 @@ fn exec_audit(
             }
         };
 
-        // Pre-validate `--cert` against `vcl-k2-v2`, `proof_source == "alethe-reconstructed"`,
+        // Pre-validate `--cert` against `vcl-k3-v0`, `proof_source == "alethe-reconstructed"`,
         // and freshly generated source obligations BEFORE replaying Alethe reconstruction.
         if let Some((_, loaded_certs)) = &loaded_certs_opt {
             for loaded_c in loaded_certs {

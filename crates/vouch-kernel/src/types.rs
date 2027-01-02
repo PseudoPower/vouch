@@ -4,7 +4,7 @@ use std::fmt;
 use num_bigint::BigInt;
 use serde::{Deserialize, Serialize};
 
-pub const VCL_VERSION: &str = "vcl-k2-v2";
+pub const VCL_VERSION: &str = "vcl-k3-v0";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct VarId(pub u32);
@@ -30,7 +30,11 @@ pub enum VclType {
     Unit,
     Bool,
     Int,
+    I64,
     U64,
+    U32,
+    U8,
+    Bytes,
     Tuple(Vec<VclType>),
     Option(Box<VclType>),
     List(Box<VclType>),
@@ -49,7 +53,10 @@ pub enum VclType {
 
 impl VclType {
     pub fn is_valid_map_key(&self) -> bool {
-        matches!(self, VclType::U64 | VclType::Int | VclType::Bool)
+        matches!(
+            self,
+            VclType::I64 | VclType::U64 | VclType::U32 | VclType::U8 | VclType::Int | VclType::Bool
+        )
     }
 }
 
@@ -59,7 +66,11 @@ impl fmt::Display for VclType {
             VclType::Unit => write!(f, "()"),
             VclType::Bool => write!(f, "Bool"),
             VclType::Int => write!(f, "Int"),
+            VclType::I64 => write!(f, "i64"),
             VclType::U64 => write!(f, "u64"),
+            VclType::U32 => write!(f, "u32"),
+            VclType::U8 => write!(f, "u8"),
+            VclType::Bytes => write!(f, "Bytes"),
             VclType::Tuple(ts) => {
                 let s: Vec<String> = ts.iter().map(ToString::to_string).collect();
                 write!(f, "({})", s.join(", "))
@@ -95,7 +106,11 @@ pub enum VclValue {
     Unit,
     Bool(bool),
     Int(BigInt),
+    I64(i64),
     U64(u64),
+    U32(u32),
+    U8(u8),
+    Bytes(Vec<u8>),
     Tuple(Vec<VclValue>),
     Option {
         elem_ty: VclType,
@@ -165,7 +180,11 @@ impl VclValue {
             VclValue::Unit => VclType::Unit,
             VclValue::Bool(_) => VclType::Bool,
             VclValue::Int(_) => VclType::Int,
+            VclValue::I64(_) => VclType::I64,
             VclValue::U64(_) => VclType::U64,
+            VclValue::U32(_) => VclType::U32,
+            VclValue::U8(_) => VclType::U8,
+            VclValue::Bytes(_) => VclType::Bytes,
             VclValue::Tuple(vs) => VclType::Tuple(vs.iter().map(VclValue::ty).collect()),
             VclValue::Option { elem_ty, .. } => VclType::Option(Box::new(elem_ty.clone())),
             VclValue::List { elem_ty, .. } => VclType::List(Box::new(elem_ty.clone())),
@@ -194,7 +213,26 @@ impl fmt::Display for VclValue {
             VclValue::Unit => write!(f, "()"),
             VclValue::Bool(b) => write!(f, "{b}"),
             VclValue::Int(n) => write!(f, "{n}"),
+            VclValue::I64(i) => write!(f, "{i}i64"),
             VclValue::U64(u) => write!(f, "{u}u64"),
+            VclValue::U32(u) => write!(f, "{u}u32"),
+            VclValue::U8(u) => write!(f, "{u}u8"),
+            VclValue::Bytes(bs) => {
+                write!(f, "b\"")?;
+                for &b in bs {
+                    match b {
+                        b'\n' => write!(f, "\\n")?,
+                        b'\r' => write!(f, "\\r")?,
+                        b'\t' => write!(f, "\\t")?,
+                        0 => write!(f, "\\0")?,
+                        b'\\' => write!(f, "\\\\")?,
+                        b'"' => write!(f, "\\\"")?,
+                        0x20..=0x7e => write!(f, "{}", b as char)?,
+                        _ => write!(f, "\\x{b:02x}")?,
+                    }
+                }
+                write!(f, "\"")
+            }
             VclValue::Tuple(vs) => {
                 let s: Vec<String> = vs.iter().map(ToString::to_string).collect();
                 write!(f, "({})", s.join(", "))
@@ -339,6 +377,51 @@ pub enum VclContainerOp {
     MapValues {
         map: Box<VclTerm>,
     },
+    BytesLen {
+        bytes: Box<VclTerm>,
+    },
+    BytesIsEmpty {
+        bytes: Box<VclTerm>,
+    },
+    BytesGet {
+        bytes: Box<VclTerm>,
+        index: Box<VclTerm>,
+    },
+    BytesSlice {
+        bytes: Box<VclTerm>,
+        start: Box<VclTerm>,
+        end: Box<VclTerm>,
+    },
+    BytesToList {
+        bytes: Box<VclTerm>,
+    },
+    BytesFromList {
+        list: Box<VclTerm>,
+    },
+}
+
+pub fn is_valid_int_cast(from_ty: &VclType, to_ty: &VclType, checked: bool) -> bool {
+    if !checked {
+        matches!(
+            (from_ty, to_ty),
+            (
+                VclType::U8,
+                VclType::U32 | VclType::U64 | VclType::I64 | VclType::Int
+            ) | (VclType::U32, VclType::U64 | VclType::I64 | VclType::Int)
+                | (VclType::U64, VclType::Int)
+                | (VclType::I64, VclType::Int)
+        )
+    } else {
+        matches!(
+            (from_ty, to_ty),
+            (
+                VclType::Int,
+                VclType::I64 | VclType::U64 | VclType::U32 | VclType::U8
+            ) | (VclType::I64, VclType::U64 | VclType::U32 | VclType::U8)
+                | (VclType::U64, VclType::I64 | VclType::U32 | VclType::U8)
+                | (VclType::U32, VclType::U8)
+        )
+    }
 }
 
 #[derive(Debug, Eq, Serialize, Deserialize)]
@@ -509,6 +592,14 @@ pub enum VclTerm {
         expr: Box<VclTerm>,
         origin: Option<SourceOrigin>,
     },
+    /// Explicit fixed-width integer widening or checked narrowing/sign cast.
+    IntCast {
+        expr: Box<VclTerm>,
+        from_ty: VclType,
+        to_ty: VclType,
+        checked: bool,
+        origin: Option<SourceOrigin>,
+    },
 }
 
 impl VclTerm {
@@ -536,6 +627,34 @@ impl VclTerm {
     pub fn u64_lit(u: u64) -> Self {
         VclTerm::Lit {
             value: VclValue::U64(u),
+            origin: None,
+        }
+    }
+
+    pub fn i64_lit(i: i64) -> Self {
+        VclTerm::Lit {
+            value: VclValue::I64(i),
+            origin: None,
+        }
+    }
+
+    pub fn u32_lit(u: u32) -> Self {
+        VclTerm::Lit {
+            value: VclValue::U32(u),
+            origin: None,
+        }
+    }
+
+    pub fn u8_lit(u: u8) -> Self {
+        VclTerm::Lit {
+            value: VclValue::U8(u),
+            origin: None,
+        }
+    }
+
+    pub fn bytes_lit(bs: Vec<u8>) -> Self {
+        VclTerm::Lit {
+            value: VclValue::Bytes(bs),
             origin: None,
         }
     }
@@ -600,8 +719,94 @@ impl VclTerm {
             | VclTerm::MapMapValues { origin, .. }
             | VclTerm::CheckedCheck { origin, .. }
             | VclTerm::CheckedFromProved { origin, .. }
-            | VclTerm::CheckedValue { origin, .. } => origin.as_ref(),
+            | VclTerm::CheckedValue { origin, .. }
+            | VclTerm::IntCast { origin, .. } => origin.as_ref(),
         }
+    }
+}
+
+#[inline(never)]
+fn clone_container_op_build(op: &VclContainerOp, results: &mut Vec<VclTerm>) -> VclContainerOp {
+    match op {
+        VclContainerOp::ListConcat { .. } => {
+            let rhs = Box::new(results.pop().unwrap());
+            let lhs = Box::new(results.pop().unwrap());
+            VclContainerOp::ListConcat { lhs, rhs }
+        }
+        VclContainerOp::ListLen { .. } => VclContainerOp::ListLen {
+            list: Box::new(results.pop().unwrap()),
+        },
+        VclContainerOp::ListGet { .. } => {
+            let index = Box::new(results.pop().unwrap());
+            let list = Box::new(results.pop().unwrap());
+            VclContainerOp::ListGet { list, index }
+        }
+        VclContainerOp::ListContains { .. } => {
+            let elem = Box::new(results.pop().unwrap());
+            let list = Box::new(results.pop().unwrap());
+            VclContainerOp::ListContains { list, elem }
+        }
+        VclContainerOp::ListPush { .. } => {
+            let elem = Box::new(results.pop().unwrap());
+            let list = Box::new(results.pop().unwrap());
+            VclContainerOp::ListPush { list, elem }
+        }
+        VclContainerOp::ListSumInt { .. } => VclContainerOp::ListSumInt {
+            list: Box::new(results.pop().unwrap()),
+        },
+        VclContainerOp::MapLen { .. } => VclContainerOp::MapLen {
+            map: Box::new(results.pop().unwrap()),
+        },
+        VclContainerOp::MapContains { .. } => {
+            let key = Box::new(results.pop().unwrap());
+            let map = Box::new(results.pop().unwrap());
+            VclContainerOp::MapContains { map, key }
+        }
+        VclContainerOp::MapGet { .. } => {
+            let key = Box::new(results.pop().unwrap());
+            let map = Box::new(results.pop().unwrap());
+            VclContainerOp::MapGet { map, key }
+        }
+        VclContainerOp::MapSet { .. } => {
+            let val = Box::new(results.pop().unwrap());
+            let key = Box::new(results.pop().unwrap());
+            let map = Box::new(results.pop().unwrap());
+            VclContainerOp::MapSet { map, key, val }
+        }
+        VclContainerOp::MapRemove { .. } => {
+            let key = Box::new(results.pop().unwrap());
+            let map = Box::new(results.pop().unwrap());
+            VclContainerOp::MapRemove { map, key }
+        }
+        VclContainerOp::MapKeys { .. } => VclContainerOp::MapKeys {
+            map: Box::new(results.pop().unwrap()),
+        },
+        VclContainerOp::MapValues { .. } => VclContainerOp::MapValues {
+            map: Box::new(results.pop().unwrap()),
+        },
+        VclContainerOp::BytesLen { .. } => VclContainerOp::BytesLen {
+            bytes: Box::new(results.pop().unwrap()),
+        },
+        VclContainerOp::BytesIsEmpty { .. } => VclContainerOp::BytesIsEmpty {
+            bytes: Box::new(results.pop().unwrap()),
+        },
+        VclContainerOp::BytesGet { .. } => {
+            let index = Box::new(results.pop().unwrap());
+            let bytes = Box::new(results.pop().unwrap());
+            VclContainerOp::BytesGet { bytes, index }
+        }
+        VclContainerOp::BytesSlice { .. } => {
+            let end = Box::new(results.pop().unwrap());
+            let start = Box::new(results.pop().unwrap());
+            let bytes = Box::new(results.pop().unwrap());
+            VclContainerOp::BytesSlice { bytes, start, end }
+        }
+        VclContainerOp::BytesToList { .. } => VclContainerOp::BytesToList {
+            bytes: Box::new(results.pop().unwrap()),
+        },
+        VclContainerOp::BytesFromList { .. } => VclContainerOp::BytesFromList {
+            list: Box::new(results.pop().unwrap()),
+        },
     }
 }
 
@@ -667,7 +872,8 @@ impl Clone for VclTerm {
                     | VclTerm::StepReturn { value: expr, .. }
                     | VclTerm::CheckedCheck { expr, .. }
                     | VclTerm::CheckedFromProved { expr, .. }
-                    | VclTerm::CheckedValue { expr, .. } => {
+                    | VclTerm::CheckedValue { expr, .. }
+                    | VclTerm::IntCast { expr, .. } => {
                         work.push(Task::Build(term));
                         work.push(Task::Visit(expr));
                     }
@@ -733,18 +939,30 @@ impl Clone for VclTerm {
                             | VclContainerOp::ListSumInt { list: a }
                             | VclContainerOp::MapLen { map: a }
                             | VclContainerOp::MapKeys { map: a }
-                            | VclContainerOp::MapValues { map: a } => work.push(Task::Visit(a)),
+                            | VclContainerOp::MapValues { map: a }
+                            | VclContainerOp::BytesLen { bytes: a }
+                            | VclContainerOp::BytesIsEmpty { bytes: a }
+                            | VclContainerOp::BytesToList { bytes: a }
+                            | VclContainerOp::BytesFromList { list: a } => {
+                                work.push(Task::Visit(a))
+                            }
                             VclContainerOp::ListConcat { lhs: a, rhs: b }
                             | VclContainerOp::ListGet { list: a, index: b }
                             | VclContainerOp::ListContains { list: a, elem: b }
                             | VclContainerOp::ListPush { list: a, elem: b }
                             | VclContainerOp::MapContains { map: a, key: b }
                             | VclContainerOp::MapGet { map: a, key: b }
-                            | VclContainerOp::MapRemove { map: a, key: b } => {
+                            | VclContainerOp::MapRemove { map: a, key: b }
+                            | VclContainerOp::BytesGet { bytes: a, index: b } => {
                                 work.push(Task::Visit(b));
                                 work.push(Task::Visit(a));
                             }
-                            VclContainerOp::MapSet { map, key, val } => {
+                            VclContainerOp::MapSet { map, key, val }
+                            | VclContainerOp::BytesSlice {
+                                bytes: map,
+                                start: key,
+                                end: val,
+                            } => {
                                 work.push(Task::Visit(val));
                                 work.push(Task::Visit(key));
                                 work.push(Task::Visit(map));
@@ -982,64 +1200,7 @@ impl Clone for VclTerm {
                             }
                         }
                         VclTerm::Container { op, origin } => {
-                            let new_op = match op {
-                                VclContainerOp::ListConcat { .. } => {
-                                    let rhs = Box::new(results.pop().unwrap());
-                                    let lhs = Box::new(results.pop().unwrap());
-                                    VclContainerOp::ListConcat { lhs, rhs }
-                                }
-                                VclContainerOp::ListLen { .. } => VclContainerOp::ListLen {
-                                    list: Box::new(results.pop().unwrap()),
-                                },
-                                VclContainerOp::ListGet { .. } => {
-                                    let index = Box::new(results.pop().unwrap());
-                                    let list = Box::new(results.pop().unwrap());
-                                    VclContainerOp::ListGet { list, index }
-                                }
-                                VclContainerOp::ListContains { .. } => {
-                                    let elem = Box::new(results.pop().unwrap());
-                                    let list = Box::new(results.pop().unwrap());
-                                    VclContainerOp::ListContains { list, elem }
-                                }
-                                VclContainerOp::ListPush { .. } => {
-                                    let elem = Box::new(results.pop().unwrap());
-                                    let list = Box::new(results.pop().unwrap());
-                                    VclContainerOp::ListPush { list, elem }
-                                }
-                                VclContainerOp::ListSumInt { .. } => VclContainerOp::ListSumInt {
-                                    list: Box::new(results.pop().unwrap()),
-                                },
-                                VclContainerOp::MapLen { .. } => VclContainerOp::MapLen {
-                                    map: Box::new(results.pop().unwrap()),
-                                },
-                                VclContainerOp::MapContains { .. } => {
-                                    let key = Box::new(results.pop().unwrap());
-                                    let map = Box::new(results.pop().unwrap());
-                                    VclContainerOp::MapContains { map, key }
-                                }
-                                VclContainerOp::MapGet { .. } => {
-                                    let key = Box::new(results.pop().unwrap());
-                                    let map = Box::new(results.pop().unwrap());
-                                    VclContainerOp::MapGet { map, key }
-                                }
-                                VclContainerOp::MapSet { .. } => {
-                                    let val = Box::new(results.pop().unwrap());
-                                    let key = Box::new(results.pop().unwrap());
-                                    let map = Box::new(results.pop().unwrap());
-                                    VclContainerOp::MapSet { map, key, val }
-                                }
-                                VclContainerOp::MapRemove { .. } => {
-                                    let key = Box::new(results.pop().unwrap());
-                                    let map = Box::new(results.pop().unwrap());
-                                    VclContainerOp::MapRemove { map, key }
-                                }
-                                VclContainerOp::MapKeys { .. } => VclContainerOp::MapKeys {
-                                    map: Box::new(results.pop().unwrap()),
-                                },
-                                VclContainerOp::MapValues { .. } => VclContainerOp::MapValues {
-                                    map: Box::new(results.pop().unwrap()),
-                                },
-                            };
+                            let new_op = clone_container_op_build(op, &mut results);
                             VclTerm::Container {
                                 op: new_op,
                                 origin: origin.clone(),
@@ -1160,6 +1321,19 @@ impl Clone for VclTerm {
                         },
                         VclTerm::CheckedValue { origin, .. } => VclTerm::CheckedValue {
                             expr: Box::new(results.pop().unwrap()),
+                            origin: origin.clone(),
+                        },
+                        VclTerm::IntCast {
+                            from_ty,
+                            to_ty,
+                            checked,
+                            origin,
+                            ..
+                        } => VclTerm::IntCast {
+                            expr: Box::new(results.pop().unwrap()),
+                            from_ty: from_ty.clone(),
+                            to_ty: to_ty.clone(),
+                            checked: *checked,
                             origin: origin.clone(),
                         },
                     };
@@ -1779,6 +1953,27 @@ impl PartialEq for VclTerm {
                     },
                 ) => {
                     if o1 != o2 {
+                        return false;
+                    }
+                    stack.push((e1, e2));
+                }
+                (
+                    VclTerm::IntCast {
+                        expr: e1,
+                        from_ty: f1,
+                        to_ty: t1,
+                        checked: c1,
+                        origin: o1,
+                    },
+                    VclTerm::IntCast {
+                        expr: e2,
+                        from_ty: f2,
+                        to_ty: t2,
+                        checked: c2,
+                        origin: o2,
+                    },
+                ) => {
+                    if f1 != f2 || t1 != t2 || c1 != c2 || o1 != o2 {
                         return false;
                     }
                     stack.push((e1, e2));

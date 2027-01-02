@@ -15,7 +15,7 @@ fn compile_ok(name: &str, src: &str) -> vouch_sir::SirModule {
 
 #[test]
 fn sir_version_is_s2_v1() {
-    assert_eq!(SIR_VERSION, "sir-s2-v1");
+    assert_eq!(SIR_VERSION, "sir-s3-v0");
 }
 
 #[test]

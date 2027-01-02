@@ -15,7 +15,7 @@ use vouch_front::sema::{
 };
 use vouch_front::span::{DiagCode, Diagnostic, SourceMap, Span};
 
-pub const SIR_VERSION: &str = "sir-s2-v1";
+pub const SIR_VERSION: &str = "sir-s3-v0";
 
 pub use vouch_front::ast::{
     EnumId as SirEnumId, ParamMode as SirParamMode, StructId as SirStructId,
@@ -510,7 +510,11 @@ fn collect_contract_calls(
 ) {
     match &expr.kind {
         TypedExprKind::IntLit(_)
+        | TypedExprKind::I64Lit(_)
         | TypedExprKind::U64Lit(_)
+        | TypedExprKind::U32Lit(_)
+        | TypedExprKind::U8Lit(_)
+        | TypedExprKind::BytesLit(_)
         | TypedExprKind::BoolLit(_)
         | TypedExprKind::Local { .. }
         | TypedExprKind::OptionNone { .. } => {}
@@ -531,6 +535,7 @@ fn collect_contract_calls(
         | TypedExprKind::OptionSome { value: inner, .. }
         | TypedExprKind::FieldProj { base: inner, .. }
         | TypedExprKind::Unary { expr: inner, .. }
+        | TypedExprKind::IntCast { expr: inner, .. }
         | TypedExprKind::Return { value: inner }
         | TypedExprKind::CheckedCheck { expr: inner, .. }
         | TypedExprKind::CheckedFromProved { expr: inner, .. }
@@ -588,22 +593,36 @@ fn collect_contract_calls(
             TypedContainerOp::ListLen(a)
             | TypedContainerOp::ListIsEmpty(a)
             | TypedContainerOp::ListSumInt(a)
+            | TypedContainerOp::BytesLen(a)
+            | TypedContainerOp::BytesIsEmpty(a)
+            | TypedContainerOp::BytesToList(a)
+            | TypedContainerOp::BytesFromList(a)
             | TypedContainerOp::MapLen(a)
             | TypedContainerOp::MapKeys(a)
             | TypedContainerOp::MapValues(a) => collect_contract_calls(a, target, repeated, out),
             TypedContainerOp::ListGet { list: a, index: b }
             | TypedContainerOp::ListContains { list: a, elem: b }
             | TypedContainerOp::ListPush { list: a, elem: b }
+            | TypedContainerOp::BytesGet { bytes: a, index: b }
             | TypedContainerOp::MapContains { map: a, key: b }
             | TypedContainerOp::MapGet { map: a, key: b }
             | TypedContainerOp::MapRemove { map: a, key: b } => {
                 collect_contract_calls(a, target, repeated, out);
                 collect_contract_calls(b, target, repeated, out);
             }
-            TypedContainerOp::MapInsert { map, key, val } => {
-                collect_contract_calls(map, target, repeated, out);
-                collect_contract_calls(key, target, repeated, out);
-                collect_contract_calls(val, target, repeated, out);
+            TypedContainerOp::BytesSlice {
+                bytes: a,
+                start: b,
+                end: c,
+            }
+            | TypedContainerOp::MapInsert {
+                map: a,
+                key: b,
+                val: c,
+            } => {
+                collect_contract_calls(a, target, repeated, out);
+                collect_contract_calls(b, target, repeated, out);
+                collect_contract_calls(c, target, repeated, out);
             }
             TypedContainerOp::ListMap { list, body, .. }
             | TypedContainerOp::ListFilter { list, body, .. } => {
@@ -662,8 +681,26 @@ fn args_structurally_equal(a: &[SirExpr], b: &[SirExpr]) -> bool {
 fn expr_structurally_equal(a: &SirExpr, b: &SirExpr) -> bool {
     match (&a.kind, &b.kind) {
         (TypedExprKind::IntLit(x), TypedExprKind::IntLit(y)) => x == y,
+        (TypedExprKind::I64Lit(x), TypedExprKind::I64Lit(y)) => x == y,
         (TypedExprKind::U64Lit(x), TypedExprKind::U64Lit(y)) => x == y,
+        (TypedExprKind::U32Lit(x), TypedExprKind::U32Lit(y)) => x == y,
+        (TypedExprKind::U8Lit(x), TypedExprKind::U8Lit(y)) => x == y,
+        (TypedExprKind::BytesLit(x), TypedExprKind::BytesLit(y)) => x == y,
         (TypedExprKind::BoolLit(x), TypedExprKind::BoolLit(y)) => x == y,
+        (
+            TypedExprKind::IntCast {
+                expr: ex,
+                from_ty: fx,
+                to_ty: tx,
+                checked: cx,
+            },
+            TypedExprKind::IntCast {
+                expr: ey,
+                from_ty: fy,
+                to_ty: ty,
+                checked: cy,
+            },
+        ) => fx == fy && tx == ty && cx == cy && expr_structurally_equal(ex, ey),
         (TypedExprKind::Local { id: x, .. }, TypedExprKind::Local { id: y, .. }) => x == y,
         (TypedExprKind::OptionNone { elem_ty: x }, TypedExprKind::OptionNone { elem_ty: y }) => {
             x == y
@@ -812,7 +849,11 @@ fn expr_structurally_equal(a: &SirExpr, b: &SirExpr) -> bool {
 fn expr_mentions_any_local(expr: &SirExpr, locals: &BTreeSet<LocalId>) -> bool {
     match &expr.kind {
         TypedExprKind::IntLit(_)
+        | TypedExprKind::I64Lit(_)
         | TypedExprKind::U64Lit(_)
+        | TypedExprKind::U32Lit(_)
+        | TypedExprKind::U8Lit(_)
+        | TypedExprKind::BytesLit(_)
         | TypedExprKind::BoolLit(_)
         | TypedExprKind::OptionNone { .. } => false,
         TypedExprKind::Local { id, .. } => locals.contains(id),
@@ -828,6 +869,7 @@ fn expr_mentions_any_local(expr: &SirExpr, locals: &BTreeSet<LocalId>) -> bool {
         | TypedExprKind::OptionSome { value: inner, .. }
         | TypedExprKind::FieldProj { base: inner, .. }
         | TypedExprKind::Unary { expr: inner, .. }
+        | TypedExprKind::IntCast { expr: inner, .. }
         | TypedExprKind::Return { value: inner }
         | TypedExprKind::CheckedCheck { expr: inner, .. }
         | TypedExprKind::CheckedFromProved { expr: inner, .. }
@@ -865,21 +907,35 @@ fn expr_mentions_any_local(expr: &SirExpr, locals: &BTreeSet<LocalId>) -> bool {
             TypedContainerOp::ListLen(a)
             | TypedContainerOp::ListIsEmpty(a)
             | TypedContainerOp::ListSumInt(a)
+            | TypedContainerOp::BytesLen(a)
+            | TypedContainerOp::BytesIsEmpty(a)
+            | TypedContainerOp::BytesToList(a)
+            | TypedContainerOp::BytesFromList(a)
             | TypedContainerOp::MapLen(a)
             | TypedContainerOp::MapKeys(a)
             | TypedContainerOp::MapValues(a) => expr_mentions_any_local(a, locals),
             TypedContainerOp::ListGet { list: a, index: b }
             | TypedContainerOp::ListContains { list: a, elem: b }
             | TypedContainerOp::ListPush { list: a, elem: b }
+            | TypedContainerOp::BytesGet { bytes: a, index: b }
             | TypedContainerOp::MapContains { map: a, key: b }
             | TypedContainerOp::MapGet { map: a, key: b }
             | TypedContainerOp::MapRemove { map: a, key: b } => {
                 expr_mentions_any_local(a, locals) || expr_mentions_any_local(b, locals)
             }
-            TypedContainerOp::MapInsert { map, key, val } => {
-                expr_mentions_any_local(map, locals)
-                    || expr_mentions_any_local(key, locals)
-                    || expr_mentions_any_local(val, locals)
+            TypedContainerOp::BytesSlice {
+                bytes: a,
+                start: b,
+                end: c,
+            }
+            | TypedContainerOp::MapInsert {
+                map: a,
+                key: b,
+                val: c,
+            } => {
+                expr_mentions_any_local(a, locals)
+                    || expr_mentions_any_local(b, locals)
+                    || expr_mentions_any_local(c, locals)
             }
             TypedContainerOp::ListMap { list, body, .. }
             | TypedContainerOp::ListFilter { list, body, .. } => {
@@ -961,10 +1017,25 @@ fn replace_contract_calls(
     let rec = |e: &SirExpr| replace_contract_calls(e, target, replacement_local, ret_ty);
     let kind = match &expr.kind {
         TypedExprKind::IntLit(_)
+        | TypedExprKind::I64Lit(_)
         | TypedExprKind::U64Lit(_)
+        | TypedExprKind::U32Lit(_)
+        | TypedExprKind::U8Lit(_)
+        | TypedExprKind::BytesLit(_)
         | TypedExprKind::BoolLit(_)
         | TypedExprKind::Local { .. }
         | TypedExprKind::OptionNone { .. } => return expr.clone(),
+        TypedExprKind::IntCast {
+            expr: inner,
+            from_ty,
+            to_ty,
+            checked,
+        } => TypedExprKind::IntCast {
+            expr: Box::new(rec(inner)),
+            from_ty: from_ty.clone(),
+            to_ty: to_ty.clone(),
+            checked: *checked,
+        },
         TypedExprKind::TupleLit(items) => TypedExprKind::TupleLit(items.iter().map(rec).collect()),
         TypedExprKind::TupleProj { tuple, index } => TypedExprKind::TupleProj {
             tuple: Box::new(rec(tuple)),
@@ -1145,6 +1216,25 @@ fn replace_contract_calls(
                     val_param: val_param.clone(),
                     body: Box::new(rec(body)),
                 },
+                TypedContainerOp::BytesLen(a) => TypedContainerOp::BytesLen(Box::new(rec(a))),
+                TypedContainerOp::BytesIsEmpty(a) => {
+                    TypedContainerOp::BytesIsEmpty(Box::new(rec(a)))
+                }
+                TypedContainerOp::BytesGet { bytes, index } => TypedContainerOp::BytesGet {
+                    bytes: Box::new(rec(bytes)),
+                    index: Box::new(rec(index)),
+                },
+                TypedContainerOp::BytesSlice { bytes, start, end } => {
+                    TypedContainerOp::BytesSlice {
+                        bytes: Box::new(rec(bytes)),
+                        start: Box::new(rec(start)),
+                        end: Box::new(rec(end)),
+                    }
+                }
+                TypedContainerOp::BytesToList(a) => TypedContainerOp::BytesToList(Box::new(rec(a))),
+                TypedContainerOp::BytesFromList(a) => {
+                    TypedContainerOp::BytesFromList(Box::new(rec(a)))
+                }
             };
             TypedExprKind::ContainerOp(ncop)
         }
@@ -1333,7 +1423,11 @@ fn hash_val_type(
     match ty {
         ValType::Bool => hasher.update(b"TBool"),
         ValType::Int => hasher.update(b"TInt"),
+        ValType::I64 => hasher.update(b"TI64"),
         ValType::U64 => hasher.update(b"TU64"),
+        ValType::U32 => hasher.update(b"TU32"),
+        ValType::U8 => hasher.update(b"TU8"),
+        ValType::Bytes => hasher.update(b"TBytes"),
         ValType::Tuple(ts) => {
             hasher.update(b"TTup(");
             for t in ts {
@@ -1772,7 +1866,15 @@ fn hash_pattern(
         }
         TypedPattern::BoolLit(b, _) => hasher.update(if *b { b"PB1" } else { b"PB0" }),
         TypedPattern::IntLit(n, _) => hasher.update(format!("PI({n})").as_bytes()),
+        TypedPattern::I64Lit(i, _) => hasher.update(format!("PI64({i})").as_bytes()),
         TypedPattern::U64Lit(u, _) => hasher.update(format!("PU({u})").as_bytes()),
+        TypedPattern::U32Lit(u, _) => hasher.update(format!("PU32({u})").as_bytes()),
+        TypedPattern::U8Lit(u, _) => hasher.update(format!("PU8({u})").as_bytes()),
+        TypedPattern::BytesLit(b, _) => {
+            hasher.update(format!("PBytes({}:", b.len()).as_bytes());
+            hasher.update(b);
+            hasher.update(b")");
+        }
         TypedPattern::Tuple(ps, _) => {
             hasher.update(b"PT(");
             for p in ps {
@@ -1813,8 +1915,30 @@ fn hash_sir_expr(
 ) {
     match &expr.kind {
         TypedExprKind::IntLit(n) => hasher.update(format!("I({n})").as_bytes()),
+        TypedExprKind::I64Lit(i) => hasher.update(format!("I64({i})").as_bytes()),
         TypedExprKind::U64Lit(u) => hasher.update(format!("U64({u})").as_bytes()),
+        TypedExprKind::U32Lit(u) => hasher.update(format!("U32({u})").as_bytes()),
+        TypedExprKind::U8Lit(u) => hasher.update(format!("U8({u})").as_bytes()),
+        TypedExprKind::BytesLit(b) => {
+            hasher.update(format!("Bytes({}:", b.len()).as_bytes());
+            hasher.update(b);
+            hasher.update(b")");
+        }
         TypedExprKind::BoolLit(b) => hasher.update(if *b { b"B(1)" } else { b"B(0)" }),
+        TypedExprKind::IntCast {
+            expr: inner,
+            from_ty,
+            to_ty,
+            checked,
+        } => {
+            hasher.update(format!("Cast({checked},").as_bytes());
+            hash_val_type(from_ty, dctx, memo, visiting, &mut BTreeSet::new(), hasher);
+            hasher.update(b"->");
+            hash_val_type(to_ty, dctx, memo, visiting, &mut BTreeSet::new(), hasher);
+            hasher.update(b",");
+            hash_sir_expr(inner, locals, next_idx, dctx, memo, visiting, hasher);
+            hasher.update(b")");
+        }
         TypedExprKind::Local { id, .. } => {
             hasher.update(b"L(");
             let idx = locals.get(id).copied().unwrap_or(u32::MAX);
@@ -2188,6 +2312,42 @@ fn hash_sir_expr(
                 inner.insert(key_param.id, i1);
                 inner.insert(val_param.id, i2);
                 hash_sir_expr(body, &mut inner, next_idx, dctx, memo, visiting, hasher);
+                hasher.update(b")");
+            }
+            TypedContainerOp::BytesLen(a) => {
+                hasher.update(b"BLen(");
+                hash_sir_expr(a, locals, next_idx, dctx, memo, visiting, hasher);
+                hasher.update(b")");
+            }
+            TypedContainerOp::BytesIsEmpty(a) => {
+                hasher.update(b"BEmpty(");
+                hash_sir_expr(a, locals, next_idx, dctx, memo, visiting, hasher);
+                hasher.update(b")");
+            }
+            TypedContainerOp::BytesGet { bytes, index } => {
+                hasher.update(b"BGet(");
+                hash_sir_expr(bytes, locals, next_idx, dctx, memo, visiting, hasher);
+                hasher.update(b",");
+                hash_sir_expr(index, locals, next_idx, dctx, memo, visiting, hasher);
+                hasher.update(b")");
+            }
+            TypedContainerOp::BytesSlice { bytes, start, end } => {
+                hasher.update(b"BSlice(");
+                hash_sir_expr(bytes, locals, next_idx, dctx, memo, visiting, hasher);
+                hasher.update(b",");
+                hash_sir_expr(start, locals, next_idx, dctx, memo, visiting, hasher);
+                hasher.update(b",");
+                hash_sir_expr(end, locals, next_idx, dctx, memo, visiting, hasher);
+                hasher.update(b")");
+            }
+            TypedContainerOp::BytesToList(a) => {
+                hasher.update(b"BToList(");
+                hash_sir_expr(a, locals, next_idx, dctx, memo, visiting, hasher);
+                hasher.update(b")");
+            }
+            TypedContainerOp::BytesFromList(a) => {
+                hasher.update(b"BFromList(");
+                hash_sir_expr(a, locals, next_idx, dctx, memo, visiting, hasher);
                 hasher.update(b")");
             }
         },

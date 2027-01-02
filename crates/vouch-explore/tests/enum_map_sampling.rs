@@ -187,9 +187,23 @@ fn rewrite_expr_u64_map_to_pool(expr: &mut TypedExpr, pool_id: EnumId) {
     }
     match &mut expr.kind {
         TypedExprKind::IntLit(_)
+        | TypedExprKind::I64Lit(_)
         | TypedExprKind::U64Lit(_)
+        | TypedExprKind::U32Lit(_)
+        | TypedExprKind::U8Lit(_)
+        | TypedExprKind::BytesLit(_)
         | TypedExprKind::BoolLit(_)
         | TypedExprKind::Local { .. } => {}
+        TypedExprKind::IntCast {
+            expr: inner,
+            from_ty,
+            to_ty,
+            ..
+        } => {
+            rewrite_val_type_u64_map_to_pool(from_ty, pool_id);
+            rewrite_val_type_u64_map_to_pool(to_ty, pool_id);
+            rewrite_expr_u64_map_to_pool(inner, pool_id);
+        }
         TypedExprKind::TupleLit(es) | TypedExprKind::StructLit { fields: es, .. } => {
             for e in es {
                 rewrite_expr_u64_map_to_pool(e, pool_id);
@@ -266,12 +280,22 @@ fn rewrite_expr_u64_map_to_pool(expr: &mut TypedExpr, pool_id: EnumId) {
             | TypedContainerOp::ListSumInt(e)
             | TypedContainerOp::MapLen(e)
             | TypedContainerOp::MapKeys(e)
-            | TypedContainerOp::MapValues(e) => {
+            | TypedContainerOp::MapValues(e)
+            | TypedContainerOp::BytesLen(e)
+            | TypedContainerOp::BytesIsEmpty(e)
+            | TypedContainerOp::BytesToList(e)
+            | TypedContainerOp::BytesFromList(e) => {
                 rewrite_expr_u64_map_to_pool(e, pool_id);
             }
-            TypedContainerOp::ListGet { list, index } => {
+            TypedContainerOp::ListGet { list, index }
+            | TypedContainerOp::BytesGet { bytes: list, index } => {
                 rewrite_expr_u64_map_to_pool(list, pool_id);
                 rewrite_expr_u64_map_to_pool(index, pool_id);
+            }
+            TypedContainerOp::BytesSlice { bytes, start, end } => {
+                rewrite_expr_u64_map_to_pool(bytes, pool_id);
+                rewrite_expr_u64_map_to_pool(start, pool_id);
+                rewrite_expr_u64_map_to_pool(end, pool_id);
             }
             TypedContainerOp::ListContains { list, elem }
             | TypedContainerOp::ListPush { list, elem } => {
@@ -388,7 +412,7 @@ fn rewrite_module_map_u64_to_pool(module: &mut SirModule, pool_id: EnumId) {
 
 #[test]
 fn test_enum_sampling_unit_mixed_payload_and_recursive() {
-    assert_eq!(SIR_VERSION, "sir-s2-v1");
+    assert_eq!(SIR_VERSION, "sir-s3-v0");
 
     let (_sm, res) = compile_single("sampling.vch", SAMPLING_VCH);
     let module = res.unwrap_or_else(|ds| panic!("compile failed: {ds:?}"));

@@ -6,13 +6,15 @@ use num_bigint::BigInt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub const VIR_VERSION: &str = "vir-s2-v1";
+pub const VIR_VERSION: &str = "vir-s3-v0";
 
 /// Explicit runtime integer representation chosen during SIR → VIR lowering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum VirIntRepr {
     BigInt,
     CheckedU64,
+    CheckedU32,
+    CheckedU8,
     CheckedI64,
     CheckedI128,
 }
@@ -23,6 +25,7 @@ pub enum VirType {
     Unit,
     Bool,
     Int(VirIntRepr),
+    Bytes,
     Tuple(Vec<VirType>),
     Option(Box<VirType>),
     List(Box<VirType>),
@@ -44,6 +47,14 @@ impl VirType {
         Self::Int(VirIntRepr::CheckedU64)
     }
 
+    pub fn u32() -> Self {
+        Self::Int(VirIntRepr::CheckedU32)
+    }
+
+    pub fn u8() -> Self {
+        Self::Int(VirIntRepr::CheckedU8)
+    }
+
     pub fn i64() -> Self {
         Self::Int(VirIntRepr::CheckedI64)
     }
@@ -58,7 +69,11 @@ impl VirType {
             Self::Unit
             | Self::Bool
             | Self::Int(
-                VirIntRepr::CheckedU64 | VirIntRepr::CheckedI64 | VirIntRepr::CheckedI128,
+                VirIntRepr::CheckedU64
+                | VirIntRepr::CheckedU32
+                | VirIntRepr::CheckedU8
+                | VirIntRepr::CheckedI64
+                | VirIntRepr::CheckedI128,
             ) => true,
             Self::Checked { inner, .. } => inner.is_copy_scalar(),
             _ => false,
@@ -280,8 +295,11 @@ pub enum VirPattern {
     BoolLit(bool),
     IntLit(String),
     U64Lit(u64),
+    U32Lit(u32),
+    U8Lit(u8),
     I64Lit(i64),
     I128Lit(i128),
+    BytesLit(Vec<u8>),
     Tuple(Vec<VirPattern>),
     OptionSome(Box<VirPattern>),
     OptionNone,
@@ -387,21 +405,44 @@ pub enum VirStmt {
         list: VirExpr,
         body: Vec<VirStmt>,
     },
+    ForBytes {
+        elem_pat: VirPattern,
+        bytes: VirExpr,
+        body: Vec<VirStmt>,
+    },
     ForMap {
         key_pat: VirPattern,
         val_pat: VirPattern,
         map: VirExpr,
         body: Vec<VirStmt>,
     },
-    /// Early exit from the innermost `ForList` or `ForMap` loop (e.g. lowered bounded quantifiers).
+    /// Early exit from the innermost `ForList`, `ForBytes`, or `ForMap` loop.
     Break,
-    /// Skip to the next iteration of the innermost `ForList` or `ForMap` loop.
+    /// Skip to the next iteration of the innermost `ForList`, `ForBytes`, or `ForMap` loop.
     Continue,
     Expr(VirExpr),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VirContainerOp {
+    BytesEmpty,
+    BytesFromList(Box<VirExpr>),
+    BytesLen(Box<VirExpr>),
+    BytesIsEmpty(Box<VirExpr>),
+    BytesGet {
+        bytes: Box<VirExpr>,
+        index: Box<VirExpr>,
+    },
+    BytesSlice {
+        bytes: Box<VirExpr>,
+        start: Box<VirExpr>,
+        end: Box<VirExpr>,
+    },
+    BytesToList(Box<VirExpr>),
+    BytesEq {
+        lhs: Box<VirExpr>,
+        rhs: Box<VirExpr>,
+    },
     ListConcat {
         lhs: Box<VirExpr>,
         rhs: Box<VirExpr>,
@@ -479,11 +520,20 @@ pub enum VirExpr {
     BoolLit(bool),
     IntLit(String),
     U64Lit(u64),
+    U32Lit(u32),
+    U8Lit(u8),
     I64Lit(i64),
     I128Lit(i128),
+    BytesLit(Vec<u8>),
     Var(String),
     /// Reference to the immutable entry base of a staged `inout` parameter (`old(p)` in `via`).
     OldBase(String),
+    IntCast {
+        from_ty: VirType,
+        to_ty: VirType,
+        checked: bool,
+        expr: Box<VirExpr>,
+    },
     Unary {
         op: VirUnaryOp,
         operand_ty: VirType,
@@ -832,6 +882,18 @@ fn build_int_repr_notes(
                         .to_string(),
                 );
             }
+            if reprs.contains(&VirIntRepr::CheckedU32) {
+                notes.push(
+                    "CheckedU32 (`u32`): represented as Rust `u32` with explicit checked arithmetic (`vouch_rt::u32_checked_*`)."
+                        .to_string(),
+                );
+            }
+            if reprs.contains(&VirIntRepr::CheckedU8) {
+                notes.push(
+                    "CheckedU8 (`u8`): represented as Rust `u8` with explicit checked arithmetic (`vouch_rt::u8_checked_*`)."
+                        .to_string(),
+                );
+            }
             if reprs.contains(&VirIntRepr::CheckedI64) {
                 notes.push(
                     "CheckedI64 (`i64`): represented as Rust `i64` with explicit checked arithmetic (`vouch_rt::i64_checked_*`)."
@@ -852,6 +914,18 @@ fn build_int_repr_notes(
             if reprs.contains(&VirIntRepr::CheckedU64) {
                 notes.push(
                     "CheckedU64 (`u64`): crosses WASM scalar C-ABI as 64-bit unsigned `u64` (`i64` WASM value type); overflow/div-by-zero traps inside `vouch_core`."
+                        .to_string(),
+                );
+            }
+            if reprs.contains(&VirIntRepr::CheckedU32) {
+                notes.push(
+                    "CheckedU32 (`u32`): executed inside `vouch_core` via `vouch_rt::u32_checked_*`; excluded from direct scalar WASM exports."
+                        .to_string(),
+                );
+            }
+            if reprs.contains(&VirIntRepr::CheckedU8) {
+                notes.push(
+                    "CheckedU8 (`u8`): executed inside `vouch_core` via `vouch_rt::u8_checked_*`; excluded from direct scalar WASM exports."
                         .to_string(),
                 );
             }
@@ -899,6 +973,12 @@ fn build_int_repr_notes(
             if reprs.contains(&VirIntRepr::CheckedU64) {
                 notes.push("CheckedU64 (`u64`): lowered to C11 `uint64_t`.".to_string());
             }
+            if reprs.contains(&VirIntRepr::CheckedU32) {
+                notes.push("CheckedU32 (`u32`): lowered to C11 `uint32_t`.".to_string());
+            }
+            if reprs.contains(&VirIntRepr::CheckedU8) {
+                notes.push("CheckedU8 (`u8`): lowered to C11 `uint8_t`.".to_string());
+            }
             if reprs.contains(&VirIntRepr::CheckedI64) {
                 notes.push(
                     "CheckedI64 (`i64`): signed 64-bit integer fits C11 `int64_t`.".to_string(),
@@ -913,12 +993,24 @@ fn build_int_repr_notes(
         }
         VirBackendTarget::C11 => {
             notes.push(
-                "Route B v1 calling convention: C11 scalars (`()`, `bool`, `u64`, `Int`/`i64`, `Checked<Scalar, P>`) pass by value; read-only composites and slices (`Struct`, `Enum`, `Tuple`, `Option`, `List<T>`, `Checked<Composite, P>`) pass by non-null `const T *`; fixed-value `inout` parameters (`InOutMut`) pass by non-null `T *`; all return values pass by value."
+                "Route B v1 calling convention: C11 scalars (`()`, `bool`, `u64`, `u32`, `u8`, `Int`/`i64`, `Checked<Scalar, P>`) pass by value; read-only composites and slices (`Struct`, `Enum`, `Tuple`, `Option`, `List<T>`, `Bytes`, `Checked<Composite, P>`) pass by non-null `const T *`; fixed-value `inout` parameters (`InOutMut`) pass by non-null `T *`; all return values pass by value."
                     .to_string(),
             );
             if reprs.contains(&VirIntRepr::CheckedU64) {
                 notes.push(
                     "CheckedU64 (`u64`): lowered to C11 `uint64_t` with portable explicit checked arithmetic (`<prefix>_u64_checked_*`); overflow or division/remainder by zero invokes `VOUCH_C11_TRAP()` (default `abort()`)."
+                        .to_string(),
+                );
+            }
+            if reprs.contains(&VirIntRepr::CheckedU32) {
+                notes.push(
+                    "CheckedU32 (`u32`): lowered to C11 `uint32_t` with portable explicit checked arithmetic (`<prefix>_u32_checked_*`); overflow or division/remainder by zero invokes `VOUCH_C11_TRAP()`."
+                        .to_string(),
+                );
+            }
+            if reprs.contains(&VirIntRepr::CheckedU8) {
+                notes.push(
+                    "CheckedU8 (`u8`): lowered to C11 `uint8_t` with portable explicit checked arithmetic (`<prefix>_u8_checked_*`); overflow or division/remainder by zero invokes `VOUCH_C11_TRAP()`."
                         .to_string(),
                 );
             }
@@ -1023,12 +1115,19 @@ fn classify_wasm_scalar_type(ty: &VirType) -> Result<(VirWasmScalarKind, Option<
                 describe_vir_type(other)
             )),
         },
+        VirType::Int(VirIntRepr::CheckedU32) => Err(
+            "32-bit unsigned integer (`u32`) is not a scalar WASM C-ABI export type".to_string(),
+        ),
+        VirType::Int(VirIntRepr::CheckedU8) => {
+            Err("8-bit unsigned integer (`u8`) is not a scalar WASM C-ABI export type".to_string())
+        }
         VirType::Int(VirIntRepr::BigInt) => Err(
             "arbitrary-precision Int (`BigInt`) is not a scalar WASM C-ABI export type".to_string(),
         ),
         VirType::Int(VirIntRepr::CheckedI128) => {
             Err("128-bit integer (`i128`) is not a scalar WASM C-ABI export type".to_string())
         }
+        VirType::Bytes => Err("Bytes type is not a scalar WASM C-ABI export type".to_string()),
         VirType::Tuple(_) => Err("Tuple type is not a scalar WASM C-ABI export type".to_string()),
         VirType::Option(_) => Err("Option type is not a scalar WASM C-ABI export type".to_string()),
         VirType::List(_) => Err("List type is not a scalar WASM C-ABI export type".to_string()),
@@ -1048,8 +1147,11 @@ fn describe_vir_type(ty: &VirType) -> String {
         VirType::Bool => "bool".to_string(),
         VirType::Int(VirIntRepr::BigInt) => "Int".to_string(),
         VirType::Int(VirIntRepr::CheckedU64) => "u64".to_string(),
+        VirType::Int(VirIntRepr::CheckedU32) => "u32".to_string(),
+        VirType::Int(VirIntRepr::CheckedU8) => "u8".to_string(),
         VirType::Int(VirIntRepr::CheckedI64) => "i64".to_string(),
         VirType::Int(VirIntRepr::CheckedI128) => "i128".to_string(),
+        VirType::Bytes => "Bytes".to_string(),
         VirType::Tuple(_) => "Tuple".to_string(),
         VirType::Option(_) => "Option".to_string(),
         VirType::List(_) => "List".to_string(),
@@ -1094,9 +1196,14 @@ fn type_contains_i128(module: &VirModule, ty: &VirType, visited: &mut BTreeSet<S
     match ty {
         VirType::Unit
         | VirType::Bool
-        | VirType::Int(VirIntRepr::BigInt | VirIntRepr::CheckedU64 | VirIntRepr::CheckedI64) => {
-            false
-        }
+        | VirType::Bytes
+        | VirType::Int(
+            VirIntRepr::BigInt
+            | VirIntRepr::CheckedU64
+            | VirIntRepr::CheckedU32
+            | VirIntRepr::CheckedU8
+            | VirIntRepr::CheckedI64,
+        ) => false,
         VirType::Int(VirIntRepr::CheckedI128) => true,
         VirType::Tuple(ts) => ts.iter().any(|t| type_contains_i128(module, t, visited)),
         VirType::Option(inner) | VirType::List(inner) | VirType::Checked { inner, .. } => {
@@ -1173,7 +1280,7 @@ fn collect_module_int_reprs(module: &VirModule) -> BTreeSet<VirIntRepr> {
 
 fn collect_type_int_reprs(ty: &VirType, reprs: &mut BTreeSet<VirIntRepr>) {
     match ty {
-        VirType::Unit | VirType::Bool | VirType::Struct(_) | VirType::Enum(_) => {}
+        VirType::Unit | VirType::Bool | VirType::Bytes | VirType::Struct(_) | VirType::Enum(_) => {}
         VirType::Int(r) => {
             reprs.insert(*r);
         }
@@ -1204,11 +1311,20 @@ fn collect_pattern_int_reprs(pat: &VirPattern, reprs: &mut BTreeSet<VirIntRepr>)
         VirPattern::U64Lit(_) => {
             reprs.insert(VirIntRepr::CheckedU64);
         }
+        VirPattern::U32Lit(_) => {
+            reprs.insert(VirIntRepr::CheckedU32);
+        }
+        VirPattern::U8Lit(_) => {
+            reprs.insert(VirIntRepr::CheckedU8);
+        }
         VirPattern::I64Lit(_) => {
             reprs.insert(VirIntRepr::CheckedI64);
         }
         VirPattern::I128Lit(_) => {
             reprs.insert(VirIntRepr::CheckedI128);
+        }
+        VirPattern::BytesLit(_) => {
+            reprs.insert(VirIntRepr::CheckedU8);
         }
         VirPattern::Tuple(ps) => {
             for p in ps {
@@ -1250,6 +1366,18 @@ fn collect_stmt_int_reprs(stmt: &VirStmt, reprs: &mut BTreeSet<VirIntRepr>) {
                 collect_stmt_int_reprs(s, reprs);
             }
         }
+        VirStmt::ForBytes {
+            elem_pat,
+            bytes,
+            body,
+        } => {
+            reprs.insert(VirIntRepr::CheckedU8);
+            collect_pattern_int_reprs(elem_pat, reprs);
+            collect_expr_int_reprs(bytes, reprs);
+            for s in body {
+                collect_stmt_int_reprs(s, reprs);
+            }
+        }
         VirStmt::ForMap {
             key_pat,
             val_pat,
@@ -1276,11 +1404,30 @@ fn collect_expr_int_reprs(expr: &VirExpr, reprs: &mut BTreeSet<VirIntRepr>) {
         VirExpr::U64Lit(_) => {
             reprs.insert(VirIntRepr::CheckedU64);
         }
+        VirExpr::U32Lit(_) => {
+            reprs.insert(VirIntRepr::CheckedU32);
+        }
+        VirExpr::U8Lit(_) => {
+            reprs.insert(VirIntRepr::CheckedU8);
+        }
         VirExpr::I64Lit(_) => {
             reprs.insert(VirIntRepr::CheckedI64);
         }
         VirExpr::I128Lit(_) => {
             reprs.insert(VirIntRepr::CheckedI128);
+        }
+        VirExpr::BytesLit(_) => {
+            reprs.insert(VirIntRepr::CheckedU8);
+        }
+        VirExpr::IntCast {
+            from_ty,
+            to_ty,
+            expr,
+            ..
+        } => {
+            collect_type_int_reprs(from_ty, reprs);
+            collect_type_int_reprs(to_ty, reprs);
+            collect_expr_int_reprs(expr, reprs);
         }
         VirExpr::Unary {
             operand_ty, expr, ..
@@ -1371,6 +1518,40 @@ fn collect_expr_int_reprs(expr: &VirExpr, reprs: &mut BTreeSet<VirIntRepr>) {
             }
         }
         VirExpr::ContainerOp(op) => match op {
+            VirContainerOp::BytesEmpty => {
+                reprs.insert(VirIntRepr::CheckedU8);
+            }
+            VirContainerOp::BytesFromList(e) | VirContainerOp::BytesToList(e) => {
+                reprs.insert(VirIntRepr::CheckedU8);
+                collect_expr_int_reprs(e, reprs);
+            }
+            VirContainerOp::BytesLen(e) => {
+                reprs.insert(VirIntRepr::CheckedU8);
+                reprs.insert(VirIntRepr::BigInt);
+                collect_expr_int_reprs(e, reprs);
+            }
+            VirContainerOp::BytesIsEmpty(e) => {
+                reprs.insert(VirIntRepr::CheckedU8);
+                collect_expr_int_reprs(e, reprs);
+            }
+            VirContainerOp::BytesGet { bytes, index } => {
+                reprs.insert(VirIntRepr::CheckedU8);
+                reprs.insert(VirIntRepr::BigInt);
+                collect_expr_int_reprs(bytes, reprs);
+                collect_expr_int_reprs(index, reprs);
+            }
+            VirContainerOp::BytesSlice { bytes, start, end } => {
+                reprs.insert(VirIntRepr::CheckedU8);
+                reprs.insert(VirIntRepr::BigInt);
+                collect_expr_int_reprs(bytes, reprs);
+                collect_expr_int_reprs(start, reprs);
+                collect_expr_int_reprs(end, reprs);
+            }
+            VirContainerOp::BytesEq { lhs, rhs } => {
+                reprs.insert(VirIntRepr::CheckedU8);
+                collect_expr_int_reprs(lhs, reprs);
+                collect_expr_int_reprs(rhs, reprs);
+            }
             VirContainerOp::ListConcat { lhs, rhs } => {
                 collect_expr_int_reprs(lhs, reprs);
                 collect_expr_int_reprs(rhs, reprs);
@@ -1522,6 +1703,13 @@ fn stmt_uses_bool(stmt: &VirStmt) -> bool {
             list,
             body,
         } => pattern_uses_bool(elem_pat) || expr_uses_bool(list) || body.iter().any(stmt_uses_bool),
+        VirStmt::ForBytes {
+            elem_pat,
+            bytes,
+            body,
+        } => {
+            pattern_uses_bool(elem_pat) || expr_uses_bool(bytes) || body.iter().any(stmt_uses_bool)
+        }
         VirStmt::ForMap {
             key_pat,
             val_pat,
@@ -1540,6 +1728,12 @@ fn stmt_uses_bool(stmt: &VirStmt) -> bool {
 fn expr_uses_bool(expr: &VirExpr) -> bool {
     match expr {
         VirExpr::BoolLit(_) => true,
+        VirExpr::IntCast {
+            from_ty,
+            to_ty,
+            expr,
+            ..
+        } => type_uses_bool(from_ty) || type_uses_bool(to_ty) || expr_uses_bool(expr),
         VirExpr::Unary {
             op,
             operand_ty,
@@ -1606,6 +1800,17 @@ fn expr_uses_bool(expr: &VirExpr) -> bool {
             type_uses_bool(inner_ty) || expr_uses_bool(expr)
         }
         VirExpr::ContainerOp(op) => match op {
+            VirContainerOp::BytesEmpty => false,
+            VirContainerOp::BytesIsEmpty(_) | VirContainerOp::BytesEq { .. } => true,
+            VirContainerOp::BytesFromList(e)
+            | VirContainerOp::BytesLen(e)
+            | VirContainerOp::BytesToList(e) => expr_uses_bool(e),
+            VirContainerOp::BytesGet { bytes: a, index: b } => {
+                expr_uses_bool(a) || expr_uses_bool(b)
+            }
+            VirContainerOp::BytesSlice { bytes, start, end } => {
+                expr_uses_bool(bytes) || expr_uses_bool(start) || expr_uses_bool(end)
+            }
             VirContainerOp::ListIsEmpty(_)
             | VirContainerOp::MapIsEmpty(_)
             | VirContainerOp::ListContains { .. }
@@ -1717,6 +1922,9 @@ fn stmt_uses_checked(stmt: &VirStmt) -> bool {
         VirStmt::ForList { list, body, .. } => {
             expr_uses_checked(list) || body.iter().any(stmt_uses_checked)
         }
+        VirStmt::ForBytes { bytes, body, .. } => {
+            expr_uses_checked(bytes) || body.iter().any(stmt_uses_checked)
+        }
         VirStmt::ForMap { map, body, .. } => {
             expr_uses_checked(map) || body.iter().any(stmt_uses_checked)
         }
@@ -1729,6 +1937,12 @@ fn expr_uses_checked(expr: &VirExpr) -> bool {
         VirExpr::CheckedCheck { .. }
         | VirExpr::CheckedFromProved { .. }
         | VirExpr::CheckedValue { .. } => true,
+        VirExpr::IntCast {
+            from_ty,
+            to_ty,
+            expr,
+            ..
+        } => type_uses_checked(from_ty) || type_uses_checked(to_ty) || expr_uses_checked(expr),
         VirExpr::Unary {
             operand_ty, expr, ..
         } => type_uses_checked(operand_ty) || expr_uses_checked(expr),
@@ -1788,13 +2002,22 @@ fn c11_route_b_allows_inout_type(ty: &VirType) -> bool {
     match ty {
         VirType::Unit
         | VirType::Bool
-        | VirType::Int(VirIntRepr::CheckedU64 | VirIntRepr::BigInt | VirIntRepr::CheckedI64)
+        | VirType::Int(
+            VirIntRepr::CheckedU64
+            | VirIntRepr::CheckedU32
+            | VirIntRepr::CheckedU8
+            | VirIntRepr::BigInt
+            | VirIntRepr::CheckedI64,
+        )
         | VirType::Tuple(_)
         | VirType::Option(_)
         | VirType::Struct(_)
         | VirType::Enum(_) => true,
         VirType::Checked { inner, .. } => c11_route_b_allows_inout_type(inner),
-        VirType::List(_) | VirType::Map(_, _) | VirType::Int(VirIntRepr::CheckedI128) => false,
+        VirType::Bytes
+        | VirType::List(_)
+        | VirType::Map(_, _)
+        | VirType::Int(VirIntRepr::CheckedI128) => false,
     }
 }
 
@@ -1945,7 +2168,14 @@ fn c11_route_b_type_reasons(
     match ty {
         VirType::Unit
         | VirType::Bool
-        | VirType::Int(VirIntRepr::CheckedU64 | VirIntRepr::BigInt | VirIntRepr::CheckedI64) => {}
+        | VirType::Bytes
+        | VirType::Int(
+            VirIntRepr::CheckedU64
+            | VirIntRepr::CheckedU32
+            | VirIntRepr::CheckedU8
+            | VirIntRepr::BigInt
+            | VirIntRepr::CheckedI64,
+        ) => {}
         VirType::Int(VirIntRepr::CheckedI128) => {
             reasons.push(format!(
                 "{ctx}: CheckedI128 (`i128`) is unsupported in Route B v1"
@@ -2003,7 +2233,10 @@ fn c11_route_b_pattern_reasons(pat: &VirPattern, reasons: &mut Vec<String>) {
         | VirPattern::Bind(_)
         | VirPattern::BoolLit(_)
         | VirPattern::U64Lit(_)
+        | VirPattern::U32Lit(_)
+        | VirPattern::U8Lit(_)
         | VirPattern::I64Lit(_)
+        | VirPattern::BytesLit(_)
         | VirPattern::OptionNone => {}
         VirPattern::IntLit(s) => {
             if s.trim().parse::<i64>().is_err() {
@@ -2075,6 +2308,17 @@ fn c11_route_b_stmt_reasons(module: &VirModule, stmt: &VirStmt, reasons: &mut Ve
                 c11_route_b_stmt_reasons(module, s, reasons);
             }
         }
+        VirStmt::ForBytes {
+            elem_pat,
+            bytes,
+            body,
+        } => {
+            c11_route_b_pattern_reasons(elem_pat, reasons);
+            c11_route_b_expr_reasons(module, bytes, reasons);
+            for s in body {
+                c11_route_b_stmt_reasons(module, s, reasons);
+            }
+        }
         VirStmt::ForMap {
             key_pat,
             val_pat,
@@ -2099,8 +2343,33 @@ fn c11_route_b_expr_reasons(module: &VirModule, expr: &VirExpr, reasons: &mut Ve
         VirExpr::Unit
         | VirExpr::BoolLit(_)
         | VirExpr::U64Lit(_)
+        | VirExpr::U32Lit(_)
+        | VirExpr::U8Lit(_)
         | VirExpr::I64Lit(_)
+        | VirExpr::BytesLit(_)
         | VirExpr::Var(_) => {}
+        VirExpr::IntCast {
+            from_ty,
+            to_ty,
+            expr,
+            ..
+        } => {
+            c11_route_b_type_reasons(
+                module,
+                from_ty,
+                "IntCast source",
+                &mut BTreeSet::new(),
+                reasons,
+            );
+            c11_route_b_type_reasons(
+                module,
+                to_ty,
+                "IntCast target",
+                &mut BTreeSet::new(),
+                reasons,
+            );
+            c11_route_b_expr_reasons(module, expr, reasons);
+        }
         VirExpr::IntLit(s) => {
             if s.trim().parse::<i64>().is_err() {
                 reasons.push(format!(
@@ -2179,12 +2448,16 @@ fn c11_route_b_expr_reasons(module: &VirModule, expr: &VirExpr, reasons: &mut Ve
                     if !matches!(
                         operand_ty,
                         VirType::Int(
-                            VirIntRepr::CheckedU64 | VirIntRepr::BigInt | VirIntRepr::CheckedI64
+                            VirIntRepr::CheckedU64
+                                | VirIntRepr::CheckedU32
+                                | VirIntRepr::CheckedU8
+                                | VirIntRepr::BigInt
+                                | VirIntRepr::CheckedI64
                         )
                     ) =>
                 {
                     reasons.push(format!(
-                        "binary operator {:?} on '{}' is unsupported in Route B v1 (only u64/Int/i64 supported)",
+                        "binary operator {:?} on '{}' is unsupported in Route B v1 (only u64/u32/u8/Int/i64 supported)",
                         op,
                         describe_vir_type(operand_ty)
                     ));
@@ -2312,6 +2585,26 @@ fn c11_route_b_expr_reasons(module: &VirModule, expr: &VirExpr, reasons: &mut Ve
             }
         }
         VirExpr::ContainerOp(op) => match op {
+            VirContainerOp::BytesEmpty => {}
+            VirContainerOp::BytesFromList(expr)
+            | VirContainerOp::BytesLen(expr)
+            | VirContainerOp::BytesIsEmpty(expr)
+            | VirContainerOp::BytesToList(expr) => {
+                c11_route_b_expr_reasons(module, expr, reasons);
+            }
+            VirContainerOp::BytesGet { bytes, index } => {
+                c11_route_b_expr_reasons(module, bytes, reasons);
+                c11_route_b_expr_reasons(module, index, reasons);
+            }
+            VirContainerOp::BytesSlice { bytes, start, end } => {
+                c11_route_b_expr_reasons(module, bytes, reasons);
+                c11_route_b_expr_reasons(module, start, reasons);
+                c11_route_b_expr_reasons(module, end, reasons);
+            }
+            VirContainerOp::BytesEq { lhs, rhs } => {
+                c11_route_b_expr_reasons(module, lhs, reasons);
+                c11_route_b_expr_reasons(module, rhs, reasons);
+            }
             VirContainerOp::ListLen(list)
             | VirContainerOp::ListIsEmpty(list)
             | VirContainerOp::ListSumInt(list) => {
@@ -2445,12 +2738,25 @@ impl CanonicalHasher {
         self.hasher.update(n.to_le_bytes());
     }
 
+    fn u8(&mut self, n: u8) {
+        self.hasher.update([n]);
+    }
+
+    fn u32(&mut self, n: u32) {
+        self.hasher.update(n.to_le_bytes());
+    }
+
     fn i64(&mut self, n: i64) {
         self.hasher.update(n.to_le_bytes());
     }
 
     fn i128(&mut self, n: i128) {
         self.hasher.update(n.to_le_bytes());
+    }
+
+    fn bytes(&mut self, bs: &[u8]) {
+        self.len(bs.len());
+        self.hasher.update(bs);
     }
 
     fn len(&mut self, n: usize) {
@@ -2477,6 +2783,8 @@ fn hash_int_repr(r: VirIntRepr, h: &mut CanonicalHasher) {
     match r {
         VirIntRepr::BigInt => h.tag("BigInt"),
         VirIntRepr::CheckedU64 => h.tag("CheckedU64"),
+        VirIntRepr::CheckedU32 => h.tag("CheckedU32"),
+        VirIntRepr::CheckedU8 => h.tag("CheckedU8"),
         VirIntRepr::CheckedI64 => h.tag("CheckedI64"),
         VirIntRepr::CheckedI128 => h.tag("CheckedI128"),
     }
@@ -2486,6 +2794,7 @@ fn hash_ty(ty: &VirType, h: &mut CanonicalHasher) {
     match ty {
         VirType::Unit => h.tag("TyUnit"),
         VirType::Bool => h.tag("TyBool"),
+        VirType::Bytes => h.tag("TyBytes"),
         VirType::Int(r) => {
             h.tag("TyInt");
             hash_int_repr(*r, h);
@@ -2715,6 +3024,14 @@ fn hash_pattern(pat: &VirPattern, h: &mut CanonicalHasher) {
             h.tag("PatU64");
             h.u64(*n);
         }
+        VirPattern::U32Lit(n) => {
+            h.tag("PatU32");
+            h.u32(*n);
+        }
+        VirPattern::U8Lit(n) => {
+            h.tag("PatU8");
+            h.u8(*n);
+        }
         VirPattern::I64Lit(n) => {
             h.tag("PatI64");
             h.i64(*n);
@@ -2722,6 +3039,10 @@ fn hash_pattern(pat: &VirPattern, h: &mut CanonicalHasher) {
         VirPattern::I128Lit(n) => {
             h.tag("PatI128");
             h.i128(*n);
+        }
+        VirPattern::BytesLit(bs) => {
+            h.tag("PatBytes");
+            h.bytes(bs);
         }
         VirPattern::Tuple(ps) => {
             h.tag("PatTuple");
@@ -2802,6 +3123,19 @@ fn hash_stmt(stmt: &VirStmt, h: &mut CanonicalHasher) {
                 hash_stmt(s, h);
             }
         }
+        VirStmt::ForBytes {
+            elem_pat,
+            bytes,
+            body,
+        } => {
+            h.tag("StmtForBytes");
+            hash_pattern(elem_pat, h);
+            hash_expr(bytes, h);
+            h.len(body.len());
+            for s in body {
+                hash_stmt(s, h);
+            }
+        }
         VirStmt::ForMap {
             key_pat,
             val_pat,
@@ -2828,6 +3162,39 @@ fn hash_stmt(stmt: &VirStmt, h: &mut CanonicalHasher) {
 
 fn hash_container_op(op: &VirContainerOp, h: &mut CanonicalHasher) {
     match op {
+        VirContainerOp::BytesEmpty => h.tag("OpBytesEmpty"),
+        VirContainerOp::BytesFromList(list) => {
+            h.tag("OpBytesFromList");
+            hash_expr(list, h);
+        }
+        VirContainerOp::BytesLen(bytes) => {
+            h.tag("OpBytesLen");
+            hash_expr(bytes, h);
+        }
+        VirContainerOp::BytesIsEmpty(bytes) => {
+            h.tag("OpBytesIsEmpty");
+            hash_expr(bytes, h);
+        }
+        VirContainerOp::BytesGet { bytes, index } => {
+            h.tag("OpBytesGet");
+            hash_expr(bytes, h);
+            hash_expr(index, h);
+        }
+        VirContainerOp::BytesSlice { bytes, start, end } => {
+            h.tag("OpBytesSlice");
+            hash_expr(bytes, h);
+            hash_expr(start, h);
+            hash_expr(end, h);
+        }
+        VirContainerOp::BytesToList(bytes) => {
+            h.tag("OpBytesToList");
+            hash_expr(bytes, h);
+        }
+        VirContainerOp::BytesEq { lhs, rhs } => {
+            h.tag("OpBytesEq");
+            hash_expr(lhs, h);
+            hash_expr(rhs, h);
+        }
         VirContainerOp::ListConcat { lhs, rhs } => {
             h.tag("OpListConcat");
             hash_expr(lhs, h);
@@ -2973,6 +3340,14 @@ fn hash_expr(expr: &VirExpr, h: &mut CanonicalHasher) {
             h.tag("ExprU64");
             h.u64(*n);
         }
+        VirExpr::U32Lit(n) => {
+            h.tag("ExprU32");
+            h.u32(*n);
+        }
+        VirExpr::U8Lit(n) => {
+            h.tag("ExprU8");
+            h.u8(*n);
+        }
         VirExpr::I64Lit(n) => {
             h.tag("ExprI64");
             h.i64(*n);
@@ -2981,6 +3356,10 @@ fn hash_expr(expr: &VirExpr, h: &mut CanonicalHasher) {
             h.tag("ExprI128");
             h.i128(*n);
         }
+        VirExpr::BytesLit(bs) => {
+            h.tag("ExprBytes");
+            h.bytes(bs);
+        }
         VirExpr::Var(name) => {
             h.tag("ExprVar");
             h.str(name);
@@ -2988,6 +3367,18 @@ fn hash_expr(expr: &VirExpr, h: &mut CanonicalHasher) {
         VirExpr::OldBase(name) => {
             h.tag("ExprOldBase");
             h.str(name);
+        }
+        VirExpr::IntCast {
+            from_ty,
+            to_ty,
+            checked,
+            expr,
+        } => {
+            h.tag("ExprIntCast");
+            hash_ty(from_ty, h);
+            hash_ty(to_ty, h);
+            h.bool(*checked);
+            hash_expr(expr, h);
         }
         VirExpr::Unary {
             op,
@@ -3255,7 +3646,7 @@ mod tests {
 
     #[test]
     fn vir_version_and_wrapper_digest_sensitivity() {
-        assert_eq!(VIR_VERSION, "vir-s2-v1");
+        assert_eq!(VIR_VERSION, "vir-s3-v0");
 
         let base_wrapper = || VirWitnessWrapper {
             is_pub: true,

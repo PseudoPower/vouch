@@ -1885,7 +1885,13 @@ fn check_val_type_layer(
     out: &mut Vec<LayoutViolation>,
 ) {
     match ty {
-        ValType::Bool | ValType::Int | ValType::U64 => {}
+        ValType::Bool
+        | ValType::Int
+        | ValType::I64
+        | ValType::U64
+        | ValType::U32
+        | ValType::U8
+        | ValType::Bytes => {}
         ValType::Tuple(ts) => {
             for t in ts {
                 check_val_type_layer(env, from_layer, from_item, from_file, t, seen_keys, out);
@@ -2058,7 +2064,11 @@ fn check_pattern_layer(
         TypedPattern::Wildcard(_)
         | TypedPattern::BoolLit(_, _)
         | TypedPattern::IntLit(_, _)
+        | TypedPattern::I64Lit(_, _)
         | TypedPattern::U64Lit(_, _)
+        | TypedPattern::U32Lit(_, _)
+        | TypedPattern::U8Lit(_, _)
+        | TypedPattern::BytesLit(_, _)
         | TypedPattern::OptionNone(_) => {}
         TypedPattern::Bind { ty, .. } => {
             check_val_type_layer(env, from_layer, from_item, from_file, ty, seen_keys, out);
@@ -2139,9 +2149,25 @@ fn check_expr_layer(
     }
     match &expr.kind {
         TypedExprKind::IntLit(_)
+        | TypedExprKind::I64Lit(_)
         | TypedExprKind::U64Lit(_)
+        | TypedExprKind::U32Lit(_)
+        | TypedExprKind::U8Lit(_)
+        | TypedExprKind::BytesLit(_)
         | TypedExprKind::BoolLit(_)
         | TypedExprKind::Local { .. } => {}
+        TypedExprKind::IntCast {
+            expr: inner,
+            from_ty,
+            to_ty,
+            ..
+        } => {
+            check_val_type_layer(
+                env, from_layer, from_item, from_file, from_ty, seen_keys, out,
+            );
+            check_val_type_layer(env, from_layer, from_item, from_file, to_ty, seen_keys, out);
+            check_expr_layer(env, from_layer, from_item, from_file, inner, seen_keys, out);
+        }
         TypedExprKind::OptionNone { elem_ty } => {
             check_val_type_layer(
                 env, from_layer, from_item, from_file, elem_ty, seen_keys, out,
@@ -2298,6 +2324,10 @@ fn check_expr_layer(
             TypedContainerOp::ListLen(a)
             | TypedContainerOp::ListIsEmpty(a)
             | TypedContainerOp::ListSumInt(a)
+            | TypedContainerOp::BytesLen(a)
+            | TypedContainerOp::BytesIsEmpty(a)
+            | TypedContainerOp::BytesToList(a)
+            | TypedContainerOp::BytesFromList(a)
             | TypedContainerOp::MapLen(a)
             | TypedContainerOp::MapKeys(a)
             | TypedContainerOp::MapValues(a) => {
@@ -2306,16 +2336,26 @@ fn check_expr_layer(
             TypedContainerOp::ListGet { list: a, index: b }
             | TypedContainerOp::ListContains { list: a, elem: b }
             | TypedContainerOp::ListPush { list: a, elem: b }
+            | TypedContainerOp::BytesGet { bytes: a, index: b }
             | TypedContainerOp::MapContains { map: a, key: b }
             | TypedContainerOp::MapGet { map: a, key: b }
             | TypedContainerOp::MapRemove { map: a, key: b } => {
                 check_expr_layer(env, from_layer, from_item, from_file, a, seen_keys, out);
                 check_expr_layer(env, from_layer, from_item, from_file, b, seen_keys, out);
             }
-            TypedContainerOp::MapInsert { map, key, val } => {
-                check_expr_layer(env, from_layer, from_item, from_file, map, seen_keys, out);
-                check_expr_layer(env, from_layer, from_item, from_file, key, seen_keys, out);
-                check_expr_layer(env, from_layer, from_item, from_file, val, seen_keys, out);
+            TypedContainerOp::BytesSlice {
+                bytes: a,
+                start: b,
+                end: c,
+            }
+            | TypedContainerOp::MapInsert {
+                map: a,
+                key: b,
+                val: c,
+            } => {
+                check_expr_layer(env, from_layer, from_item, from_file, a, seen_keys, out);
+                check_expr_layer(env, from_layer, from_item, from_file, b, seen_keys, out);
+                check_expr_layer(env, from_layer, from_item, from_file, c, seen_keys, out);
             }
             TypedContainerOp::ListMap { list, param, body }
             | TypedContainerOp::ListFilter { list, param, body } => {
@@ -4798,7 +4838,7 @@ allow_evidence = ["Proved"]
         // Restore valid lockfile, then tamper `.vcert` file -> exit 4.
         fs::write(&lock_path, &orig_lock).unwrap();
         let orig_cert = fs::read_to_string(&cert_path).unwrap();
-        fs::write(&cert_path, orig_cert.replace("vcl-k2-v2", "vcl-k2-v1")).unwrap();
+        fs::write(&cert_path, orig_cert.replace("vcl-k3-v0", "vcl-k2-v2")).unwrap();
         let (c_cert, _) = run_gate_json(&GateOptions {
             config_path: cfg.clone(),
             ..Default::default()

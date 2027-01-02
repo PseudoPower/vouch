@@ -162,7 +162,11 @@ pub fn collect_type_predicates(ty: &ValType, out: &mut Vec<FnId>) {
     match ty {
         ValType::Bool
         | ValType::Int
+        | ValType::I64
         | ValType::U64
+        | ValType::U32
+        | ValType::U8
+        | ValType::Bytes
         | ValType::Struct(_, _)
         | ValType::Enum(_, _) => {}
         ValType::Tuple(ts) => {
@@ -213,7 +217,13 @@ fn collect_type_predicates_deep_inner(
     out: &mut Vec<FnId>,
 ) {
     match ty {
-        ValType::Bool | ValType::Int | ValType::U64 => {}
+        ValType::Bool
+        | ValType::Int
+        | ValType::I64
+        | ValType::U64
+        | ValType::U32
+        | ValType::U8
+        | ValType::Bytes => {}
         ValType::Tuple(ts) => {
             for t in ts {
                 collect_type_predicates_deep_inner(
@@ -320,7 +330,11 @@ fn collect_expr_callees_with_decls(
     }
     match &expr.kind {
         TypedExprKind::IntLit(_)
+        | TypedExprKind::I64Lit(_)
         | TypedExprKind::U64Lit(_)
+        | TypedExprKind::U32Lit(_)
+        | TypedExprKind::U8Lit(_)
+        | TypedExprKind::BytesLit(_)
         | TypedExprKind::BoolLit(_)
         | TypedExprKind::Local { .. } => {}
         TypedExprKind::OptionNone { elem_ty } => {
@@ -356,6 +370,7 @@ fn collect_expr_callees_with_decls(
         TypedExprKind::TupleProj { tuple: inner, .. }
         | TypedExprKind::FieldProj { base: inner, .. }
         | TypedExprKind::Unary { expr: inner, .. }
+        | TypedExprKind::IntCast { expr: inner, .. }
         | TypedExprKind::Return { value: inner } => {
             collect_expr_callees_with_decls(inner, structs, enums, out);
         }
@@ -423,6 +438,10 @@ fn collect_expr_callees_with_decls(
             TypedContainerOp::ListLen(a)
             | TypedContainerOp::ListIsEmpty(a)
             | TypedContainerOp::ListSumInt(a)
+            | TypedContainerOp::BytesLen(a)
+            | TypedContainerOp::BytesIsEmpty(a)
+            | TypedContainerOp::BytesToList(a)
+            | TypedContainerOp::BytesFromList(a)
             | TypedContainerOp::MapLen(a)
             | TypedContainerOp::MapKeys(a)
             | TypedContainerOp::MapValues(a) => {
@@ -431,16 +450,26 @@ fn collect_expr_callees_with_decls(
             TypedContainerOp::ListGet { list: a, index: b }
             | TypedContainerOp::ListContains { list: a, elem: b }
             | TypedContainerOp::ListPush { list: a, elem: b }
+            | TypedContainerOp::BytesGet { bytes: a, index: b }
             | TypedContainerOp::MapContains { map: a, key: b }
             | TypedContainerOp::MapGet { map: a, key: b }
             | TypedContainerOp::MapRemove { map: a, key: b } => {
                 collect_expr_callees_with_decls(a, structs, enums, out);
                 collect_expr_callees_with_decls(b, structs, enums, out);
             }
-            TypedContainerOp::MapInsert { map, key, val } => {
-                collect_expr_callees_with_decls(map, structs, enums, out);
-                collect_expr_callees_with_decls(key, structs, enums, out);
-                collect_expr_callees_with_decls(val, structs, enums, out);
+            TypedContainerOp::BytesSlice {
+                bytes: a,
+                start: b,
+                end: c,
+            }
+            | TypedContainerOp::MapInsert {
+                map: a,
+                key: b,
+                val: c,
+            } => {
+                collect_expr_callees_with_decls(a, structs, enums, out);
+                collect_expr_callees_with_decls(b, structs, enums, out);
+                collect_expr_callees_with_decls(c, structs, enums, out);
             }
             TypedContainerOp::ListMap { list, param, body }
             | TypedContainerOp::ListFilter { list, param, body } => {
@@ -538,7 +567,11 @@ fn collect_pattern_predicates_with_decls(
         TypedPattern::Wildcard(_)
         | TypedPattern::BoolLit(_, _)
         | TypedPattern::IntLit(_, _)
+        | TypedPattern::I64Lit(_, _)
         | TypedPattern::U64Lit(_, _)
+        | TypedPattern::U32Lit(_, _)
+        | TypedPattern::U8Lit(_, _)
+        | TypedPattern::BytesLit(_, _)
         | TypedPattern::OptionNone(_) => {}
         TypedPattern::Bind { ty, .. } => {
             collect_type_predicates_with_decls(ty, structs, enums, out);

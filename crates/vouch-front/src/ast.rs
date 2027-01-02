@@ -43,7 +43,11 @@ pub enum QuantifierKind {
 pub enum ValType {
     Bool,
     Int,
+    I64,
     U64,
+    U32,
+    U8,
+    Bytes,
     Tuple(Vec<ValType>),
     Option(Box<ValType>),
     List(Box<ValType>),
@@ -62,7 +66,11 @@ impl fmt::Display for ValType {
         match self {
             ValType::Bool => write!(f, "Bool"),
             ValType::Int => write!(f, "Int"),
+            ValType::I64 => write!(f, "i64"),
             ValType::U64 => write!(f, "u64"),
+            ValType::U32 => write!(f, "u32"),
+            ValType::U8 => write!(f, "u8"),
+            ValType::Bytes => write!(f, "Bytes"),
             ValType::Tuple(ts) => {
                 let s: Vec<String> = ts.iter().map(ToString::to_string).collect();
                 write!(f, "({})", s.join(", "))
@@ -368,7 +376,11 @@ pub enum PatternAst {
     Wildcard(Span),
     BoolLit(bool, Span),
     IntLit(BigInt, Span),
+    I64Lit(i64, Span),
     U64Lit(u64, Span),
+    U32Lit(u32, Span),
+    U8Lit(u8, Span),
+    BytesLit(Vec<u8>, Span),
     Tuple(Vec<PatternAst>, Span),
     /// Matches either a local variable binding `x`, a unit enum variant `Reject` / `None`,
     /// or a payload variant `Commit(p)` / `Outcome::Commit(p)` / `m::Outcome::Commit(p)`.
@@ -386,7 +398,11 @@ impl PatternAst {
             PatternAst::Wildcard(s)
             | PatternAst::BoolLit(_, s)
             | PatternAst::IntLit(_, s)
+            | PatternAst::I64Lit(_, s)
             | PatternAst::U64Lit(_, s)
+            | PatternAst::U32Lit(_, s)
+            | PatternAst::U8Lit(_, s)
+            | PatternAst::BytesLit(_, s)
             | PatternAst::Tuple(_, s)
             | PatternAst::Path { span: s, .. } => *s,
         }
@@ -448,8 +464,24 @@ pub enum ExprAst {
         value: BigInt,
         span: Span,
     },
+    I64Lit {
+        value: i64,
+        span: Span,
+    },
     U64Lit {
         value: u64,
+        span: Span,
+    },
+    U32Lit {
+        value: u32,
+        span: Span,
+    },
+    U8Lit {
+        value: u8,
+        span: Span,
+    },
+    BytesLit {
+        value: Vec<u8>,
         span: Span,
     },
     BoolLit {
@@ -564,7 +596,11 @@ impl ExprAst {
     pub fn span(&self) -> Span {
         match self {
             ExprAst::IntLit { span, .. }
+            | ExprAst::I64Lit { span, .. }
             | ExprAst::U64Lit { span, .. }
+            | ExprAst::U32Lit { span, .. }
+            | ExprAst::U8Lit { span, .. }
+            | ExprAst::BytesLit { span, .. }
             | ExprAst::BoolLit { span, .. }
             | ExprAst::Var { span, .. }
             | ExprAst::Old { span, .. }

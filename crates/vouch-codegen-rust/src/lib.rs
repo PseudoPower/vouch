@@ -1739,6 +1739,28 @@ impl<'a> RustEmitter<'a> {
                 self.pop_scope();
                 buf
             }
+            VirStmt::ForBytes {
+                elem_pat,
+                bytes,
+                body,
+            } => {
+                let bytes_code = self.emit_expr_owned(bytes, indent);
+                self.push_scope();
+                let mut extra_guards = Vec::new();
+                let pat_code = self.emit_pattern(elem_pat, Some(&VirType::u8()), &mut extra_guards);
+                let mut buf = String::new();
+                let _ = writeln!(
+                    buf,
+                    "{pad}for {pat_code} in ({bytes_code}).as_slice().iter().copied() {{"
+                );
+                for s in body {
+                    let stmt_code = self.emit_stmt(s, indent + 1);
+                    buf.push_str(&stmt_code);
+                }
+                let _ = writeln!(buf, "{pad}}}");
+                self.pop_scope();
+                buf
+            }
             VirStmt::ForMap {
                 key_pat,
                 val_pat,
@@ -1809,6 +1831,8 @@ impl<'a> RustEmitter<'a> {
             VirExpr::BoolLit(b) => if *b { "true" } else { "false" }.to_string(),
             VirExpr::IntLit(s) => emit_bigint_literal(s),
             VirExpr::U64Lit(n) => format!("{n}u64"),
+            VirExpr::U32Lit(n) => format!("{n}u32"),
+            VirExpr::U8Lit(n) => format!("{n}u8"),
             VirExpr::I64Lit(n) => {
                 if *n == i64::MIN {
                     "i64::MIN".to_string()
@@ -1822,6 +1846,28 @@ impl<'a> RustEmitter<'a> {
                 } else {
                     format!("{n}i128")
                 }
+            }
+            VirExpr::BytesLit(bs) => {
+                if bs.is_empty() {
+                    "vouch_rt::bytes_empty()".to_string()
+                } else {
+                    let elems: Vec<String> = bs.iter().map(|b| format!("{b}u8")).collect();
+                    format!("vouch_rt::bytes_from_slice(&[{}])", elems.join(", "))
+                }
+            }
+            VirExpr::IntCast {
+                from_ty,
+                to_ty,
+                checked,
+                expr: inner,
+            } => {
+                let arg = if matches!(from_ty, VirType::Int(VirIntRepr::BigInt)) {
+                    self.emit_expr_ref(inner, indent)
+                } else {
+                    self.emit_expr_owned(inner, indent)
+                };
+                let helper = rust_int_cast_helper(from_ty, to_ty, *checked);
+                format!("vouch_rt::{helper}({arg})")
             }
             VirExpr::Var(name) => match self.lookup_var(name) {
                 Some(info) => {
@@ -2126,10 +2172,14 @@ impl<'a> RustEmitter<'a> {
             }
             VirExpr::IntLit(_)
             | VirExpr::U64Lit(_)
+            | VirExpr::U32Lit(_)
+            | VirExpr::U8Lit(_)
             | VirExpr::I64Lit(_)
             | VirExpr::I128Lit(_)
+            | VirExpr::BytesLit(_)
             | VirExpr::BoolLit(_)
             | VirExpr::Unit
+            | VirExpr::IntCast { .. }
             | VirExpr::Call { .. }
             | VirExpr::ContainerOp(_) => {
                 let owned = self.emit_expr_owned(expr, indent);
@@ -2293,6 +2343,32 @@ impl<'a> RustEmitter<'a> {
                             VirBinOp::Mul => "u64_checked_mul",
                             VirBinOp::Div => "u64_checked_div",
                             VirBinOp::Mod => "u64_checked_rem",
+                            _ => unreachable!(),
+                        };
+                        format!("vouch_rt::{helper}({l}, {r})")
+                    }
+                    VirType::Int(VirIntRepr::CheckedU32) => {
+                        let l = self.emit_expr_owned(lhs, indent);
+                        let r = self.emit_expr_owned(rhs, indent);
+                        let helper = match op {
+                            VirBinOp::Add => "u32_checked_add",
+                            VirBinOp::Sub => "u32_checked_sub",
+                            VirBinOp::Mul => "u32_checked_mul",
+                            VirBinOp::Div => "u32_checked_div",
+                            VirBinOp::Mod => "u32_checked_rem",
+                            _ => unreachable!(),
+                        };
+                        format!("vouch_rt::{helper}({l}, {r})")
+                    }
+                    VirType::Int(VirIntRepr::CheckedU8) => {
+                        let l = self.emit_expr_owned(lhs, indent);
+                        let r = self.emit_expr_owned(rhs, indent);
+                        let helper = match op {
+                            VirBinOp::Add => "u8_checked_add",
+                            VirBinOp::Sub => "u8_checked_sub",
+                            VirBinOp::Mul => "u8_checked_mul",
+                            VirBinOp::Div => "u8_checked_div",
+                            VirBinOp::Mod => "u8_checked_rem",
                             _ => unreachable!(),
                         };
                         format!("vouch_rt::{helper}({l}, {r})")
@@ -2514,6 +2590,8 @@ impl<'a> RustEmitter<'a> {
                 tmp
             }
             VirPattern::U64Lit(n) => format!("{n}u64"),
+            VirPattern::U32Lit(n) => format!("{n}u32"),
+            VirPattern::U8Lit(n) => format!("{n}u8"),
             VirPattern::I64Lit(n) => {
                 if *n == i64::MIN {
                     "i64::MIN".to_string()
@@ -2527,6 +2605,16 @@ impl<'a> RustEmitter<'a> {
                 } else {
                     format!("{n}i128")
                 }
+            }
+            VirPattern::BytesLit(bs) => {
+                let tmp = self.fresh_name("pat");
+                if bs.is_empty() {
+                    extra_guards.push(format!("{tmp}.as_slice().is_empty()"));
+                } else {
+                    let elems: Vec<String> = bs.iter().map(|b| format!("{b}u8")).collect();
+                    extra_guards.push(format!("({tmp}.as_slice() == &[{}])", elems.join(", ")));
+                }
+                tmp
             }
             VirPattern::Tuple(pats) => {
                 let elem_tys = match expected_ty {
@@ -2586,6 +2674,39 @@ impl<'a> RustEmitter<'a> {
 
     fn emit_container_op(&mut self, op: &VirContainerOp, indent: usize) -> String {
         match op {
+            VirContainerOp::BytesEmpty => "vouch_rt::bytes_empty()".to_string(),
+            VirContainerOp::BytesFromList(list) => {
+                let xs = self.emit_slice_ref(list, indent);
+                format!("vouch_rt::bytes_from_list({xs})")
+            }
+            VirContainerOp::BytesLen(bytes) => {
+                let b = self.emit_expr_ref(bytes, indent);
+                format!("vouch_rt::bytes_len({b})")
+            }
+            VirContainerOp::BytesIsEmpty(bytes) => {
+                let b = self.emit_expr_ref(bytes, indent);
+                format!("vouch_rt::bytes_is_empty({b})")
+            }
+            VirContainerOp::BytesGet { bytes, index } => {
+                let b = self.emit_expr_ref(bytes, indent);
+                let idx = self.emit_expr_ref(index, indent);
+                format!("vouch_rt::bytes_get({b}, {idx})")
+            }
+            VirContainerOp::BytesSlice { bytes, start, end } => {
+                let b = self.emit_expr_ref(bytes, indent);
+                let s = self.emit_expr_ref(start, indent);
+                let e = self.emit_expr_ref(end, indent);
+                format!("vouch_rt::bytes_slice({b}, {s}, {e})")
+            }
+            VirContainerOp::BytesToList(bytes) => {
+                let b = self.emit_expr_ref(bytes, indent);
+                format!("vouch_rt::bytes_to_list({b})")
+            }
+            VirContainerOp::BytesEq { lhs, rhs } => {
+                let l = self.emit_expr_ref(lhs, indent);
+                let r = self.emit_expr_ref(rhs, indent);
+                format!("vouch_rt::bytes_eq({l}, {r})")
+            }
             VirContainerOp::ListConcat { lhs, rhs } => {
                 let a = self.emit_slice_ref(lhs, indent);
                 let b = self.emit_slice_ref(rhs, indent);
@@ -3405,8 +3526,18 @@ impl<'a> RustEmitter<'a> {
             VirExpr::BoolLit(_) => Some(VirType::Bool),
             VirExpr::IntLit(_) => Some(VirType::big_int()),
             VirExpr::U64Lit(_) => Some(VirType::u64()),
+            VirExpr::U32Lit(_) => Some(VirType::u32()),
+            VirExpr::U8Lit(_) => Some(VirType::u8()),
             VirExpr::I64Lit(_) => Some(VirType::i64()),
             VirExpr::I128Lit(_) => Some(VirType::i128()),
+            VirExpr::BytesLit(_) => Some(VirType::Bytes),
+            VirExpr::IntCast { to_ty, checked, .. } => {
+                if *checked {
+                    Some(VirType::Option(Box::new(to_ty.clone())))
+                } else {
+                    Some(to_ty.clone())
+                }
+            }
             VirExpr::Var(name) | VirExpr::OldBase(name) => {
                 self.lookup_var(name).and_then(|v| v.ty.clone())
             }
@@ -3482,6 +3613,18 @@ impl<'a> RustEmitter<'a> {
                 None => Some(VirType::Unit),
             },
             VirExpr::ContainerOp(op) => match op {
+                VirContainerOp::BytesEmpty | VirContainerOp::BytesFromList(_) => {
+                    Some(VirType::Bytes)
+                }
+                VirContainerOp::BytesLen(_) => Some(VirType::big_int()),
+                VirContainerOp::BytesIsEmpty(_) | VirContainerOp::BytesEq { .. } => {
+                    Some(VirType::Bool)
+                }
+                VirContainerOp::BytesGet { .. } => Some(VirType::Option(Box::new(VirType::u8()))),
+                VirContainerOp::BytesSlice { .. } => {
+                    Some(VirType::Option(Box::new(VirType::Bytes)))
+                }
+                VirContainerOp::BytesToList(_) => Some(VirType::List(Box::new(VirType::u8()))),
                 VirContainerOp::ListConcat { lhs, .. } => self.infer_expr_ty(lhs),
                 VirContainerOp::ListLen(_) | VirContainerOp::MapLen(_) => Some(VirType::big_int()),
                 VirContainerOp::ListIsEmpty(_)
@@ -3578,8 +3721,11 @@ fn format_type(ty: &VirType) -> String {
         VirType::Bool => "bool".to_string(),
         VirType::Int(VirIntRepr::BigInt) => "vouch_rt::Int".to_string(),
         VirType::Int(VirIntRepr::CheckedU64) => "u64".to_string(),
+        VirType::Int(VirIntRepr::CheckedU32) => "u32".to_string(),
+        VirType::Int(VirIntRepr::CheckedU8) => "u8".to_string(),
         VirType::Int(VirIntRepr::CheckedI64) => "i64".to_string(),
         VirType::Int(VirIntRepr::CheckedI128) => "i128".to_string(),
+        VirType::Bytes => "vouch_rt::Bytes".to_string(),
         VirType::Tuple(elems) => {
             if elems.is_empty() {
                 "()".to_string()
@@ -3673,10 +3819,58 @@ fn record_checked_pred(
     }
 }
 
+fn rust_int_cast_helper(from_ty: &VirType, to_ty: &VirType, checked: bool) -> &'static str {
+    let from_slug = match from_ty {
+        VirType::Int(VirIntRepr::BigInt) => "int",
+        VirType::Int(VirIntRepr::CheckedI64) => "i64",
+        VirType::Int(VirIntRepr::CheckedU64) => "u64",
+        VirType::Int(VirIntRepr::CheckedU32) => "u32",
+        VirType::Int(VirIntRepr::CheckedU8) => "u8",
+        other => panic!("unexpected IntCast source type in Rust codegen: {other:?}"),
+    };
+    let to_slug = match to_ty {
+        VirType::Int(VirIntRepr::BigInt) => "int",
+        VirType::Int(VirIntRepr::CheckedI64) => "i64",
+        VirType::Int(VirIntRepr::CheckedU64) => "u64",
+        VirType::Int(VirIntRepr::CheckedU32) => "u32",
+        VirType::Int(VirIntRepr::CheckedU8) => "u8",
+        other => panic!("unexpected IntCast target type in Rust codegen: {other:?}"),
+    };
+    match (from_slug, to_slug, checked) {
+        ("u8", "u32", false) => "u8_to_u32",
+        ("u8", "u64", false) => "u8_to_u64",
+        ("u8", "i64", false) => "u8_to_i64",
+        ("u8", "int", false) => "u8_to_int",
+        ("u32", "u64", false) => "u32_to_u64",
+        ("u32", "i64", false) => "u32_to_i64",
+        ("u32", "int", false) => "u32_to_int",
+        ("u64", "int", false) => "u64_to_int",
+        ("i64", "int", false) => "i64_to_int",
+        ("int", "i64", true) => "int_try_to_i64",
+        ("int", "u64", true) => "int_try_to_u64",
+        ("int", "u32", true) => "int_try_to_u32",
+        ("int", "u8", true) => "int_try_to_u8",
+        ("i64", "u64", true) => "i64_try_to_u64",
+        ("i64", "u32", true) => "i64_try_to_u32",
+        ("i64", "u8", true) => "i64_try_to_u8",
+        ("u64", "i64", true) => "u64_try_to_i64",
+        ("u64", "u32", true) => "u64_try_to_u32",
+        ("u64", "u8", true) => "u64_try_to_u8",
+        ("u32", "u8", true) => "u32_try_to_u8",
+        _ => {
+            panic!("unsupported IntCast pair in Rust codegen: ({from_slug}, {to_slug}, {checked})")
+        }
+    }
+}
+
 fn collect_checked_in_vir_type(ty: &VirType, map: &mut BTreeMap<String, (VirType, bool)>) {
     match ty {
-        VirType::Unit | VirType::Bool | VirType::Int(_) | VirType::Struct(_) | VirType::Enum(_) => {
-        }
+        VirType::Unit
+        | VirType::Bool
+        | VirType::Bytes
+        | VirType::Int(_)
+        | VirType::Struct(_)
+        | VirType::Enum(_) => {}
         VirType::Tuple(elems) => {
             for e in elems {
                 collect_checked_in_vir_type(e, map);
@@ -3717,6 +3911,12 @@ fn collect_checked_in_vir_stmt(stmt: &VirStmt, acc: &mut BTreeMap<String, (VirTy
                 collect_checked_in_vir_stmt(s, acc);
             }
         }
+        VirStmt::ForBytes { bytes, body, .. } => {
+            collect_checked_in_vir_expr(bytes, acc);
+            for s in body {
+                collect_checked_in_vir_stmt(s, acc);
+            }
+        }
         VirStmt::ForMap { map, body, .. } => {
             collect_checked_in_vir_expr(map, acc);
             for s in body {
@@ -3733,10 +3933,23 @@ fn collect_checked_in_vir_expr(expr: &VirExpr, acc: &mut BTreeMap<String, (VirTy
         | VirExpr::BoolLit(_)
         | VirExpr::IntLit(_)
         | VirExpr::U64Lit(_)
+        | VirExpr::U32Lit(_)
+        | VirExpr::U8Lit(_)
         | VirExpr::I64Lit(_)
         | VirExpr::I128Lit(_)
+        | VirExpr::BytesLit(_)
         | VirExpr::Var(_)
         | VirExpr::OldBase(_) => {}
+        VirExpr::IntCast {
+            from_ty,
+            to_ty,
+            expr: inner,
+            ..
+        } => {
+            collect_checked_in_vir_type(from_ty, acc);
+            collect_checked_in_vir_type(to_ty, acc);
+            collect_checked_in_vir_expr(inner, acc);
+        }
         VirExpr::OptionNone { elem_ty } => collect_checked_in_vir_type(elem_ty, acc),
         VirExpr::OptionSome(inner)
         | VirExpr::TupleProj { tuple: inner, .. }
@@ -3827,6 +4040,21 @@ fn collect_checked_in_vir_expr(expr: &VirExpr, acc: &mut BTreeMap<String, (VirTy
             }
         }
         VirExpr::ContainerOp(op) => match op {
+            VirContainerOp::BytesEmpty => {}
+            VirContainerOp::BytesFromList(a)
+            | VirContainerOp::BytesLen(a)
+            | VirContainerOp::BytesIsEmpty(a)
+            | VirContainerOp::BytesToList(a) => collect_checked_in_vir_expr(a, acc),
+            VirContainerOp::BytesGet { bytes: a, index: b }
+            | VirContainerOp::BytesEq { lhs: a, rhs: b } => {
+                collect_checked_in_vir_expr(a, acc);
+                collect_checked_in_vir_expr(b, acc);
+            }
+            VirContainerOp::BytesSlice { bytes, start, end } => {
+                collect_checked_in_vir_expr(bytes, acc);
+                collect_checked_in_vir_expr(start, acc);
+                collect_checked_in_vir_expr(end, acc);
+            }
             VirContainerOp::ListConcat { lhs, rhs } => {
                 collect_checked_in_vir_expr(lhs, acc);
                 collect_checked_in_vir_expr(rhs, acc);
@@ -3965,12 +4193,16 @@ fn collect_mutated_vars_expr(expr: &VirExpr, out: &mut BTreeSet<String>) {
         | VirExpr::BoolLit(_)
         | VirExpr::IntLit(_)
         | VirExpr::U64Lit(_)
+        | VirExpr::U32Lit(_)
+        | VirExpr::U8Lit(_)
         | VirExpr::I64Lit(_)
         | VirExpr::I128Lit(_)
+        | VirExpr::BytesLit(_)
         | VirExpr::Var(_)
         | VirExpr::OldBase(_)
         | VirExpr::OptionNone { .. } => {}
         VirExpr::Unary { expr: inner, .. }
+        | VirExpr::IntCast { expr: inner, .. }
         | VirExpr::TupleProj { tuple: inner, .. }
         | VirExpr::OptionSome(inner)
         | VirExpr::FieldAccess { base: inner, .. }
@@ -4042,18 +4274,29 @@ fn collect_mutated_vars_expr(expr: &VirExpr, out: &mut BTreeSet<String>) {
             }
         }
         VirExpr::ContainerOp(op) => match op {
-            VirContainerOp::ListConcat { lhs, rhs } => {
+            VirContainerOp::BytesEmpty => {}
+            VirContainerOp::ListConcat { lhs, rhs } | VirContainerOp::BytesEq { lhs, rhs } => {
                 collect_mutated_vars_expr(lhs, out);
                 collect_mutated_vars_expr(rhs, out);
+            }
+            VirContainerOp::BytesSlice { bytes, start, end } => {
+                collect_mutated_vars_expr(bytes, out);
+                collect_mutated_vars_expr(start, out);
+                collect_mutated_vars_expr(end, out);
             }
             VirContainerOp::ListLen(e)
             | VirContainerOp::ListIsEmpty(e)
             | VirContainerOp::ListSumInt(e)
+            | VirContainerOp::BytesLen(e)
+            | VirContainerOp::BytesIsEmpty(e)
+            | VirContainerOp::BytesToList(e)
+            | VirContainerOp::BytesFromList(e)
             | VirContainerOp::MapLen(e)
             | VirContainerOp::MapIsEmpty(e)
             | VirContainerOp::MapKeys(e)
             | VirContainerOp::MapValues(e) => collect_mutated_vars_expr(e, out),
             VirContainerOp::ListGet { list: a, index: b }
+            | VirContainerOp::BytesGet { bytes: a, index: b }
             | VirContainerOp::ListContains { list: a, elem: b }
             | VirContainerOp::ListPush { list: a, elem: b }
             | VirContainerOp::MapContains { map: a, key: b }
@@ -4113,6 +4356,12 @@ fn collect_mutated_vars_stmt(stmt: &VirStmt, out: &mut BTreeSet<String>) {
                 collect_mutated_vars_stmt(s, out);
             }
         }
+        VirStmt::ForBytes { bytes, body, .. } => {
+            collect_mutated_vars_expr(bytes, out);
+            for s in body {
+                collect_mutated_vars_stmt(s, out);
+            }
+        }
         VirStmt::ForMap { map, body, .. } => {
             collect_mutated_vars_expr(map, out);
             for s in body {
@@ -4130,11 +4379,15 @@ fn expr_mentions_var(expr: &VirExpr, var: &str) -> bool {
         | VirExpr::BoolLit(_)
         | VirExpr::IntLit(_)
         | VirExpr::U64Lit(_)
+        | VirExpr::U32Lit(_)
+        | VirExpr::U8Lit(_)
         | VirExpr::I64Lit(_)
         | VirExpr::I128Lit(_)
+        | VirExpr::BytesLit(_)
         | VirExpr::OptionNone { .. } => false,
         VirExpr::Var(name) | VirExpr::OldBase(name) => name == var,
         VirExpr::Unary { expr: inner, .. }
+        | VirExpr::IntCast { expr: inner, .. }
         | VirExpr::TupleProj { tuple: inner, .. }
         | VirExpr::OptionSome(inner)
         | VirExpr::FieldAccess { base: inner, .. }
@@ -4179,17 +4432,28 @@ fn expr_mentions_var(expr: &VirExpr, var: &str) -> bool {
                 || tail.as_ref().is_some_and(|t| expr_mentions_var(t, var))
         }
         VirExpr::ContainerOp(op) => match op {
-            VirContainerOp::ListConcat { lhs, rhs } => {
+            VirContainerOp::BytesEmpty => false,
+            VirContainerOp::ListConcat { lhs, rhs } | VirContainerOp::BytesEq { lhs, rhs } => {
                 expr_mentions_var(lhs, var) || expr_mentions_var(rhs, var)
+            }
+            VirContainerOp::BytesSlice { bytes, start, end } => {
+                expr_mentions_var(bytes, var)
+                    || expr_mentions_var(start, var)
+                    || expr_mentions_var(end, var)
             }
             VirContainerOp::ListLen(e)
             | VirContainerOp::ListIsEmpty(e)
             | VirContainerOp::ListSumInt(e)
+            | VirContainerOp::BytesLen(e)
+            | VirContainerOp::BytesIsEmpty(e)
+            | VirContainerOp::BytesToList(e)
+            | VirContainerOp::BytesFromList(e)
             | VirContainerOp::MapLen(e)
             | VirContainerOp::MapIsEmpty(e)
             | VirContainerOp::MapKeys(e)
             | VirContainerOp::MapValues(e) => expr_mentions_var(e, var),
             VirContainerOp::ListGet { list: a, index: b }
+            | VirContainerOp::BytesGet { bytes: a, index: b }
             | VirContainerOp::ListContains { list: a, elem: b }
             | VirContainerOp::ListPush { list: a, elem: b }
             | VirContainerOp::MapContains { map: a, key: b }
@@ -4231,6 +4495,9 @@ fn stmt_mentions_var(stmt: &VirStmt, var: &str) -> bool {
         VirStmt::ListPush { target, elem } => target == var || expr_mentions_var(elem, var),
         VirStmt::ForList { list, body, .. } => {
             expr_mentions_var(list, var) || body.iter().any(|s| stmt_mentions_var(s, var))
+        }
+        VirStmt::ForBytes { bytes, body, .. } => {
+            expr_mentions_var(bytes, var) || body.iter().any(|s| stmt_mentions_var(s, var))
         }
         VirStmt::ForMap { map, body, .. } => {
             expr_mentions_var(map, var) || body.iter().any(|s| stmt_mentions_var(s, var))

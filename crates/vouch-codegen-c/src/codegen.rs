@@ -262,6 +262,28 @@ pub fn emit_c11_header(
             });
         }
     }
+    for arith_op in ["add", "sub", "mul", "div", "rem"] {
+        let sym = format!("{p_lo}_u32_checked_{arith_op}");
+        if !occupied.insert(sym.clone()) {
+            return Err(C11CodegenError::SymbolCollision {
+                symbol: sym,
+                detail:
+                    "built-in CheckedU32 arithmetic helper collides with an existing layout symbol"
+                        .to_string(),
+            });
+        }
+    }
+    for arith_op in ["add", "sub", "mul", "div", "rem"] {
+        let sym = format!("{p_lo}_u8_checked_{arith_op}");
+        if !occupied.insert(sym.clone()) {
+            return Err(C11CodegenError::SymbolCollision {
+                symbol: sym,
+                detail:
+                    "built-in CheckedU8 arithmetic helper collides with an existing layout symbol"
+                        .to_string(),
+            });
+        }
+    }
     for arith_op in ["add", "sub", "mul", "div", "rem", "neg"] {
         let sym = format!("{p_lo}_i64_checked_{arith_op}");
         if !occupied.insert(sym.clone()) {
@@ -466,8 +488,14 @@ pub fn emit_c11_header(
     // Section 3: Shared `vouch-c11-abi-v1` type declarations & deep `_eq_` helpers.
     layout.emit_declarations_with_catalog(&catalog, &mut out);
 
-    // Section 4: Portable CheckedU64 (and, when used in v1, CheckedI64) arithmetic helpers.
+    // Section 4: Portable CheckedU64 (and, when used in v1, CheckedU32/CheckedU8/CheckedI64) arithmetic helpers.
     emit_u64_checked_arith_helpers(&prefix, &mut out);
+    if validated.uses_u32 {
+        emit_u32_checked_arith_helpers(&prefix, &mut out);
+    }
+    if validated.uses_u8 {
+        emit_u8_checked_arith_helpers(&prefix, &mut out);
+    }
     if validated.uses_i64 {
         emit_i64_checked_arith_helpers(&prefix, &mut out);
     }
@@ -521,29 +549,42 @@ fn is_c11_scalar(ty: &VirType) -> bool {
     match ty {
         VirType::Unit
         | VirType::Bool
-        | VirType::Int(VirIntRepr::CheckedU64 | VirIntRepr::BigInt | VirIntRepr::CheckedI64) => {
-            true
-        }
+        | VirType::Int(
+            VirIntRepr::CheckedU64
+            | VirIntRepr::CheckedU32
+            | VirIntRepr::CheckedU8
+            | VirIntRepr::BigInt
+            | VirIntRepr::CheckedI64,
+        ) => true,
         VirType::Checked { inner, .. } => is_c11_scalar(inner),
         _ => false,
     }
 }
 
 /// Whether `InOutMut` (`T *`) is permitted for `ty` in zero-heap Route B v1.
-/// Fixed-value types (`Unit`, `Bool`, `u64`, `Int`/`i64`, `Tuple`, `Option`, `Struct`,
-/// `Enum`, and `Checked` over those) are allowed; heap/resizable containers (`List`, `Map`)
-/// are rejected fail-closed (deferred to v2 bounded buffers).
+/// Fixed-value types (`Unit`, `Bool`, `u64`, `u32`, `u8`, `Int`/`i64`, `Tuple`, `Option`,
+/// `Struct`, `Enum`, and `Checked` over those) are allowed; slice/heap containers
+/// (`Bytes`, `List`, `Map`) are rejected fail-closed.
 fn is_allowed_inout_type(ty: &VirType) -> bool {
     match ty {
         VirType::Unit
         | VirType::Bool
-        | VirType::Int(VirIntRepr::CheckedU64 | VirIntRepr::BigInt | VirIntRepr::CheckedI64)
+        | VirType::Int(
+            VirIntRepr::CheckedU64
+            | VirIntRepr::CheckedU32
+            | VirIntRepr::CheckedU8
+            | VirIntRepr::BigInt
+            | VirIntRepr::CheckedI64,
+        )
         | VirType::Tuple(_)
         | VirType::Option(_)
         | VirType::Struct(_)
         | VirType::Enum(_) => true,
         VirType::Checked { inner, .. } => is_allowed_inout_type(inner),
-        VirType::List(_) | VirType::Map(_, _) | VirType::Int(VirIntRepr::CheckedI128) => false,
+        VirType::Bytes
+        | VirType::List(_)
+        | VirType::Map(_, _)
+        | VirType::Int(VirIntRepr::CheckedI128) => false,
     }
 }
 
@@ -634,6 +675,8 @@ fn is_folded_i64_min_neg(op: VirUnaryOp, operand_ty: &VirType, inner: &VirExpr) 
 struct ValidatedVirInfo {
     all_types: BTreeSet<VirType>,
     used_checked: BTreeSet<(VirType, String)>,
+    uses_u32: bool,
+    uses_u8: bool,
     uses_i64: bool,
     uses_v1: bool,
 }
@@ -657,6 +700,7 @@ fn normalize_vir_type(ty: &VirType) -> VirType {
     match ty {
         VirType::Unit => VirType::Unit,
         VirType::Bool => VirType::Bool,
+        VirType::Bytes => VirType::Bytes,
         VirType::Int(r) => VirType::Int(*r),
         VirType::Tuple(elems) => {
             if elems.is_empty() {
@@ -686,6 +730,8 @@ struct PreValidator<'a> {
     fn_map: BTreeMap<&'a str, &'a VirFn>,
     all_types: BTreeSet<VirType>,
     used_checked: BTreeSet<(VirType, String)>,
+    uses_u32: bool,
+    uses_u8: bool,
     uses_i64: bool,
     uses_v1: bool,
     loop_depth: usize,
@@ -739,6 +785,8 @@ fn validate_and_collect_vir_types(module: &VirModule) -> Result<ValidatedVirInfo
         fn_map,
         all_types: BTreeSet::new(),
         used_checked: BTreeSet::new(),
+        uses_u32: false,
+        uses_u8: false,
         uses_i64: false,
         uses_v1: false,
         loop_depth: 0,
@@ -810,6 +858,8 @@ fn validate_and_collect_vir_types(module: &VirModule) -> Result<ValidatedVirInfo
     Ok(ValidatedVirInfo {
         all_types: v.all_types,
         used_checked: v.used_checked,
+        uses_u32: v.uses_u32,
+        uses_u8: v.uses_u8,
         uses_i64: v.uses_i64,
         uses_v1: v.uses_v1,
     })
@@ -819,6 +869,16 @@ impl PreValidator<'_> {
     fn record_type(&mut self, ty: &VirType) {
         let norm = normalize_vir_type(ty);
         self.all_types.insert(norm);
+    }
+
+    fn mark_u32(&mut self) {
+        self.uses_u32 = true;
+        self.uses_v1 = true;
+    }
+
+    fn mark_u8(&mut self) {
+        self.uses_u8 = true;
+        self.uses_v1 = true;
     }
 
     fn mark_i64(&mut self) {
@@ -860,8 +920,23 @@ impl PreValidator<'_> {
                 self.record_type(ty);
                 Ok(())
             }
+            VirType::Int(VirIntRepr::CheckedU32) => {
+                self.mark_u32();
+                self.record_type(ty);
+                Ok(())
+            }
+            VirType::Int(VirIntRepr::CheckedU8) => {
+                self.mark_u8();
+                self.record_type(ty);
+                Ok(())
+            }
             VirType::Int(VirIntRepr::BigInt | VirIntRepr::CheckedI64) => {
                 self.mark_i64();
+                self.record_type(ty);
+                Ok(())
+            }
+            VirType::Bytes => {
+                self.uses_v1 = true;
                 self.record_type(ty);
                 Ok(())
             }
@@ -950,6 +1025,21 @@ impl PreValidator<'_> {
     ) -> Result<(), C11CodegenError> {
         match pat {
             VirPattern::Wildcard | VirPattern::BoolLit(_) | VirPattern::U64Lit(_) => Ok(()),
+            VirPattern::U32Lit(_) => {
+                self.mark_u32();
+                self.record_type(&VirType::u32());
+                Ok(())
+            }
+            VirPattern::U8Lit(_) => {
+                self.mark_u8();
+                self.record_type(&VirType::u8());
+                Ok(())
+            }
+            VirPattern::BytesLit(_) => {
+                self.uses_v1 = true;
+                self.record_type(&VirType::Bytes);
+                Ok(())
+            }
             VirPattern::Bind(name) => {
                 if name != "_"
                     && let Some(ty) = scrut_ty
@@ -1143,6 +1233,37 @@ impl PreValidator<'_> {
                 scopes.pop();
                 Ok(matches!(list_ty, ExprTy::Never))
             }
+            VirStmt::ForBytes {
+                elem_pat,
+                bytes,
+                body,
+            } => {
+                self.mark_u8();
+                self.record_type(&VirType::Bytes);
+                self.record_type(&VirType::u8());
+                let bytes_ty = self.validate_expr(fn_name, bytes, scopes)?;
+                let elem_ty = match &bytes_ty {
+                    ExprTy::Known(VirType::Bytes) => Some(VirType::u8()),
+                    ExprTy::Never => None,
+                    ExprTy::Known(other) => {
+                        return Err(C11CodegenError::UnsupportedStmt {
+                            fn_name: fn_name.to_string(),
+                            kind: "ForBytes",
+                            detail: format!("ForBytes expects Bytes, found {other:?}"),
+                        });
+                    }
+                };
+                let mut loop_scope = BTreeMap::new();
+                self.validate_pattern(fn_name, elem_pat, elem_ty.as_ref(), &mut loop_scope)?;
+                scopes.push(loop_scope);
+                self.loop_depth += 1;
+                for s in body {
+                    let _ = self.validate_stmt(fn_name, s, scopes)?;
+                }
+                self.loop_depth -= 1;
+                scopes.pop();
+                Ok(matches!(bytes_ty, ExprTy::Never))
+            }
             VirStmt::ForMap { .. } => Err(C11CodegenError::UnsupportedStmt {
                 fn_name: fn_name.to_string(),
                 kind: "ForMap",
@@ -1192,6 +1313,16 @@ impl PreValidator<'_> {
                 self.record_type(&VirType::u64());
                 Ok(ExprTy::Known(VirType::u64()))
             }
+            VirExpr::U32Lit(_) => {
+                self.mark_u32();
+                self.record_type(&VirType::u32());
+                Ok(ExprTy::Known(VirType::u32()))
+            }
+            VirExpr::U8Lit(_) => {
+                self.mark_u8();
+                self.record_type(&VirType::u8());
+                Ok(ExprTy::Known(VirType::u8()))
+            }
             VirExpr::IntLit(s) => {
                 let _ = parse_i64_str(s, &format!("integer literal in function '{fn_name}'"))?;
                 self.mark_i64();
@@ -1202,6 +1333,33 @@ impl PreValidator<'_> {
                 self.mark_i64();
                 self.record_type(&VirType::i64());
                 Ok(ExprTy::Known(VirType::i64()))
+            }
+            VirExpr::BytesLit(_) => {
+                self.uses_v1 = true;
+                self.record_type(&VirType::Bytes);
+                Ok(ExprTy::Known(VirType::Bytes))
+            }
+            VirExpr::IntCast {
+                from_ty,
+                to_ty,
+                checked,
+                expr: inner,
+            } => {
+                self.uses_v1 = true;
+                self.validate_type(from_ty, &format!("IntCast source in '{fn_name}'"))?;
+                self.validate_type(to_ty, &format!("IntCast target in '{fn_name}'"))?;
+                let inner_ty = self.validate_expr(fn_name, inner, scopes)?;
+                let res_ty = if *checked {
+                    VirType::Option(Box::new(normalize_vir_type(to_ty)))
+                } else {
+                    normalize_vir_type(to_ty)
+                };
+                self.record_type(&res_ty);
+                if matches!(inner_ty, ExprTy::Never) {
+                    Ok(ExprTy::Never)
+                } else {
+                    Ok(ExprTy::Known(res_ty))
+                }
             }
             VirExpr::I128Lit(_) => Err(C11CodegenError::UnsupportedExpr {
                 fn_name: fn_name.to_string(),
@@ -1239,6 +1397,135 @@ impl PreValidator<'_> {
             VirExpr::ContainerOp(op) => {
                 self.uses_v1 = true;
                 match op {
+                    VirContainerOp::BytesEmpty => {
+                        self.record_type(&VirType::Bytes);
+                        Ok(ExprTy::Known(VirType::Bytes))
+                    }
+                    VirContainerOp::BytesFromList(list) => {
+                        let list_ty = self.validate_expr(fn_name, list, scopes)?;
+                        self.record_type(&VirType::Bytes);
+                        match list_ty {
+                            ExprTy::Never => Ok(ExprTy::Never),
+                            ExprTy::Known(VirType::List(_)) => Ok(ExprTy::Known(VirType::Bytes)),
+                            ExprTy::Known(other) => Err(C11CodegenError::InternalInvariant {
+                                detail: format!(
+                                    "BytesFromList on non-List type {other:?} in '{fn_name}'"
+                                ),
+                            }),
+                        }
+                    }
+                    VirContainerOp::BytesLen(bytes) => {
+                        let b_ty = self.validate_expr(fn_name, bytes, scopes)?;
+                        self.mark_i64();
+                        match b_ty {
+                            ExprTy::Never => Ok(ExprTy::Never),
+                            ExprTy::Known(VirType::Bytes) => Ok(ExprTy::Known(VirType::big_int())),
+                            ExprTy::Known(other) => Err(C11CodegenError::InternalInvariant {
+                                detail: format!(
+                                    "BytesLen on non-Bytes type {other:?} in '{fn_name}'"
+                                ),
+                            }),
+                        }
+                    }
+                    VirContainerOp::BytesIsEmpty(bytes) => {
+                        let b_ty = self.validate_expr(fn_name, bytes, scopes)?;
+                        self.record_type(&VirType::Bool);
+                        match b_ty {
+                            ExprTy::Never => Ok(ExprTy::Never),
+                            ExprTy::Known(VirType::Bytes) => Ok(ExprTy::Known(VirType::Bool)),
+                            ExprTy::Known(other) => Err(C11CodegenError::InternalInvariant {
+                                detail: format!(
+                                    "BytesIsEmpty on non-Bytes type {other:?} in '{fn_name}'"
+                                ),
+                            }),
+                        }
+                    }
+                    VirContainerOp::BytesGet { bytes, index } => {
+                        let b_ty = self.validate_expr(fn_name, bytes, scopes)?;
+                        let idx_ty = self.validate_expr(fn_name, index, scopes)?;
+                        self.mark_i64();
+                        self.mark_u8();
+                        let opt_u8 = VirType::Option(Box::new(VirType::u8()));
+                        self.record_type(&opt_u8);
+                        if let ExprTy::Known(ref it) = idx_ty
+                            && !matches!(
+                                it,
+                                VirType::Int(VirIntRepr::BigInt | VirIntRepr::CheckedI64)
+                            )
+                        {
+                            return Err(C11CodegenError::UnsupportedExpr {
+                                fn_name: fn_name.to_string(),
+                                kind: "ContainerOp::BytesGet",
+                                detail: format!(
+                                    "BytesGet index requires Int/i64, found {it:?}"
+                                ),
+                            });
+                        }
+                        match b_ty {
+                            ExprTy::Never => Ok(ExprTy::Never),
+                            ExprTy::Known(VirType::Bytes) => {
+                                if matches!(idx_ty, ExprTy::Never) {
+                                    Ok(ExprTy::Never)
+                                } else {
+                                    Ok(ExprTy::Known(opt_u8))
+                                }
+                            }
+                            ExprTy::Known(other) => Err(C11CodegenError::InternalInvariant {
+                                detail: format!(
+                                    "BytesGet on non-Bytes type {other:?} in '{fn_name}'"
+                                ),
+                            }),
+                        }
+                    }
+                    VirContainerOp::BytesSlice { bytes, start, end } => {
+                        let b_ty = self.validate_expr(fn_name, bytes, scopes)?;
+                        let s_ty = self.validate_expr(fn_name, start, scopes)?;
+                        let e_ty = self.validate_expr(fn_name, end, scopes)?;
+                        self.mark_i64();
+                        let opt_bytes = VirType::Option(Box::new(VirType::Bytes));
+                        self.record_type(&opt_bytes);
+                        match b_ty {
+                            ExprTy::Never => Ok(ExprTy::Never),
+                            ExprTy::Known(VirType::Bytes) => {
+                                if matches!(s_ty, ExprTy::Never) || matches!(e_ty, ExprTy::Never) {
+                                    Ok(ExprTy::Never)
+                                } else {
+                                    Ok(ExprTy::Known(opt_bytes))
+                                }
+                            }
+                            ExprTy::Known(other) => Err(C11CodegenError::InternalInvariant {
+                                detail: format!(
+                                    "BytesSlice on non-Bytes type {other:?} in '{fn_name}'"
+                                ),
+                            }),
+                        }
+                    }
+                    VirContainerOp::BytesToList(bytes) => {
+                        let b_ty = self.validate_expr(fn_name, bytes, scopes)?;
+                        self.mark_u8();
+                        let list_u8 = VirType::List(Box::new(VirType::u8()));
+                        self.record_type(&list_u8);
+                        match b_ty {
+                            ExprTy::Never => Ok(ExprTy::Never),
+                            ExprTy::Known(VirType::Bytes) => Ok(ExprTy::Known(list_u8)),
+                            ExprTy::Known(other) => Err(C11CodegenError::InternalInvariant {
+                                detail: format!(
+                                    "BytesToList on non-Bytes type {other:?} in '{fn_name}'"
+                                ),
+                            }),
+                        }
+                    }
+                    VirContainerOp::BytesEq { lhs, rhs } => {
+                        let lt = self.validate_expr(fn_name, lhs, scopes)?;
+                        let rt = self.validate_expr(fn_name, rhs, scopes)?;
+                        self.record_type(&VirType::Bool);
+                        self.record_type(&VirType::Bytes);
+                        if matches!(lt, ExprTy::Never) || matches!(rt, ExprTy::Never) {
+                            Ok(ExprTy::Never)
+                        } else {
+                            Ok(ExprTy::Known(VirType::Bool))
+                        }
+                    }
                     VirContainerOp::ListLen(list) => {
                         let list_ty = self.validate_expr(fn_name, list, scopes)?;
                         match list_ty {
@@ -1460,6 +1747,8 @@ impl PreValidator<'_> {
                             operand_ty,
                             VirType::Int(
                                 VirIntRepr::CheckedU64
+                                    | VirIntRepr::CheckedU32
+                                    | VirIntRepr::CheckedU8
                                     | VirIntRepr::BigInt
                                     | VirIntRepr::CheckedI64
                             )
@@ -1469,7 +1758,7 @@ impl PreValidator<'_> {
                             fn_name: fn_name.to_string(),
                             kind: "Binary",
                             detail: format!(
-                                "operator {op:?} only supports u64/Int/i64 in Route B v1, found {operand_ty:?}"
+                                "operator {op:?} only supports u64/u32/u8/Int/i64 in Route B v1, found {operand_ty:?}"
                             ),
                         });
                     }
@@ -1982,9 +2271,13 @@ impl<'a> ModuleEmitCtx<'a> {
         let brace = self.zero_init_brace(&norm)?;
         match norm {
             VirType::Bool
-            | VirType::Int(VirIntRepr::CheckedU64 | VirIntRepr::BigInt | VirIntRepr::CheckedI64) => {
-                Ok(brace)
-            }
+            | VirType::Int(
+                VirIntRepr::CheckedU64
+                | VirIntRepr::CheckedU32
+                | VirIntRepr::CheckedU8
+                | VirIntRepr::BigInt
+                | VirIntRepr::CheckedI64,
+            ) => Ok(brace),
             _ => {
                 let c_ty = self.c_type(&norm)?;
                 Ok(format!("(({c_ty}){brace})"))
@@ -2220,6 +2513,122 @@ fn emit_u64_checked_arith_helpers(prefix: &C11Prefix, out: &mut String) {
          \x20       return UINT64_C(0);\n\
          \x20   }}\n\
          \x20   return _vouch_a % _vouch_b;\n\
+         }}"
+    );
+    let _ = writeln!(out, "#endif\n");
+}
+
+fn emit_u32_checked_arith_helpers(prefix: &C11Prefix, out: &mut String) {
+    let p_up = &prefix.upper;
+    let p_lo = &prefix.lower;
+    let _ = writeln!(out, "#ifndef {p_up}_U32_CHECKED_ARITH_DEFINED");
+    let _ = writeln!(out, "#define {p_up}_U32_CHECKED_ARITH_DEFINED");
+    let _ = writeln!(
+        out,
+        "VOUCH_C11_UNUSED static inline uint32_t {p_lo}_u32_checked_add(uint32_t _vouch_a, uint32_t _vouch_b) {{\n\
+         \x20   if (_vouch_a > UINT32_MAX - _vouch_b) {{\n\
+         \x20       VOUCH_C11_TRAP();\n\
+         \x20       return UINT32_C(0);\n\
+         \x20   }}\n\
+         \x20   return _vouch_a + _vouch_b;\n\
+         }}\n"
+    );
+    let _ = writeln!(
+        out,
+        "VOUCH_C11_UNUSED static inline uint32_t {p_lo}_u32_checked_sub(uint32_t _vouch_a, uint32_t _vouch_b) {{\n\
+         \x20   if (_vouch_a < _vouch_b) {{\n\
+         \x20       VOUCH_C11_TRAP();\n\
+         \x20       return UINT32_C(0);\n\
+         \x20   }}\n\
+         \x20   return _vouch_a - _vouch_b;\n\
+         }}\n"
+    );
+    let _ = writeln!(
+        out,
+        "VOUCH_C11_UNUSED static inline uint32_t {p_lo}_u32_checked_mul(uint32_t _vouch_a, uint32_t _vouch_b) {{\n\
+         \x20   if (_vouch_b != UINT32_C(0) && _vouch_a > UINT32_MAX / _vouch_b) {{\n\
+         \x20       VOUCH_C11_TRAP();\n\
+         \x20       return UINT32_C(0);\n\
+         \x20   }}\n\
+         \x20   return _vouch_a * _vouch_b;\n\
+         }}\n"
+    );
+    let _ = writeln!(
+        out,
+        "VOUCH_C11_UNUSED static inline uint32_t {p_lo}_u32_checked_div(uint32_t _vouch_a, uint32_t _vouch_b) {{\n\
+         \x20   if (_vouch_b == UINT32_C(0)) {{\n\
+         \x20       VOUCH_C11_TRAP();\n\
+         \x20       return UINT32_C(0);\n\
+         \x20   }}\n\
+         \x20   return _vouch_a / _vouch_b;\n\
+         }}\n"
+    );
+    let _ = writeln!(
+        out,
+        "VOUCH_C11_UNUSED static inline uint32_t {p_lo}_u32_checked_rem(uint32_t _vouch_a, uint32_t _vouch_b) {{\n\
+         \x20   if (_vouch_b == UINT32_C(0)) {{\n\
+         \x20       VOUCH_C11_TRAP();\n\
+         \x20       return UINT32_C(0);\n\
+         \x20   }}\n\
+         \x20   return _vouch_a % _vouch_b;\n\
+         }}"
+    );
+    let _ = writeln!(out, "#endif\n");
+}
+
+fn emit_u8_checked_arith_helpers(prefix: &C11Prefix, out: &mut String) {
+    let p_up = &prefix.upper;
+    let p_lo = &prefix.lower;
+    let _ = writeln!(out, "#ifndef {p_up}_U8_CHECKED_ARITH_DEFINED");
+    let _ = writeln!(out, "#define {p_up}_U8_CHECKED_ARITH_DEFINED");
+    let _ = writeln!(
+        out,
+        "VOUCH_C11_UNUSED static inline uint8_t {p_lo}_u8_checked_add(uint8_t _vouch_a, uint8_t _vouch_b) {{\n\
+         \x20   if ((unsigned int)_vouch_a > 255u - (unsigned int)_vouch_b) {{\n\
+         \x20       VOUCH_C11_TRAP();\n\
+         \x20       return (uint8_t)0u;\n\
+         \x20   }}\n\
+         \x20   return (uint8_t)((unsigned int)_vouch_a + (unsigned int)_vouch_b);\n\
+         }}\n"
+    );
+    let _ = writeln!(
+        out,
+        "VOUCH_C11_UNUSED static inline uint8_t {p_lo}_u8_checked_sub(uint8_t _vouch_a, uint8_t _vouch_b) {{\n\
+         \x20   if (_vouch_a < _vouch_b) {{\n\
+         \x20       VOUCH_C11_TRAP();\n\
+         \x20       return (uint8_t)0u;\n\
+         \x20   }}\n\
+         \x20   return (uint8_t)((unsigned int)_vouch_a - (unsigned int)_vouch_b);\n\
+         }}\n"
+    );
+    let _ = writeln!(
+        out,
+        "VOUCH_C11_UNUSED static inline uint8_t {p_lo}_u8_checked_mul(uint8_t _vouch_a, uint8_t _vouch_b) {{\n\
+         \x20   if (_vouch_b != (uint8_t)0u && (unsigned int)_vouch_a > 255u / (unsigned int)_vouch_b) {{\n\
+         \x20       VOUCH_C11_TRAP();\n\
+         \x20       return (uint8_t)0u;\n\
+         \x20   }}\n\
+         \x20   return (uint8_t)((unsigned int)_vouch_a * (unsigned int)_vouch_b);\n\
+         }}\n"
+    );
+    let _ = writeln!(
+        out,
+        "VOUCH_C11_UNUSED static inline uint8_t {p_lo}_u8_checked_div(uint8_t _vouch_a, uint8_t _vouch_b) {{\n\
+         \x20   if (_vouch_b == (uint8_t)0u) {{\n\
+         \x20       VOUCH_C11_TRAP();\n\
+         \x20       return (uint8_t)0u;\n\
+         \x20   }}\n\
+         \x20   return (uint8_t)((unsigned int)_vouch_a / (unsigned int)_vouch_b);\n\
+         }}\n"
+    );
+    let _ = writeln!(
+        out,
+        "VOUCH_C11_UNUSED static inline uint8_t {p_lo}_u8_checked_rem(uint8_t _vouch_a, uint8_t _vouch_b) {{\n\
+         \x20   if (_vouch_b == (uint8_t)0u) {{\n\
+         \x20       VOUCH_C11_TRAP();\n\
+         \x20       return (uint8_t)0u;\n\
+         \x20   }}\n\
+         \x20   return (uint8_t)((unsigned int)_vouch_a % (unsigned int)_vouch_b);\n\
          }}"
     );
     let _ = writeln!(out, "#endif\n");
@@ -2577,8 +2986,27 @@ impl<'a> FnEmitter<'a> {
             VirExpr::Unit => Ok(ExprTy::Known(VirType::Unit)),
             VirExpr::BoolLit(_) => Ok(ExprTy::Known(VirType::Bool)),
             VirExpr::U64Lit(_) => Ok(ExprTy::Known(VirType::u64())),
+            VirExpr::U32Lit(_) => Ok(ExprTy::Known(VirType::u32())),
+            VirExpr::U8Lit(_) => Ok(ExprTy::Known(VirType::u8())),
             VirExpr::IntLit(_) => Ok(ExprTy::Known(VirType::big_int())),
             VirExpr::I64Lit(_) => Ok(ExprTy::Known(VirType::i64())),
+            VirExpr::BytesLit(_) => Ok(ExprTy::Known(VirType::Bytes)),
+            VirExpr::IntCast {
+                to_ty,
+                checked,
+                expr: inner,
+                ..
+            } => {
+                if matches!(self.infer_expr_ty_in(inner, scopes)?, ExprTy::Never) {
+                    Ok(ExprTy::Never)
+                } else if *checked {
+                    Ok(ExprTy::Known(VirType::Option(Box::new(
+                        normalize_vir_type(to_ty),
+                    ))))
+                } else {
+                    Ok(ExprTy::Known(normalize_vir_type(to_ty)))
+                }
+            }
             VirExpr::Var(name) => {
                 for frame in scopes.iter().rev() {
                     if let Some(ty) = frame.get(name) {
@@ -2670,6 +3098,58 @@ impl<'a> FnEmitter<'a> {
                 normalize_vir_type(elem_ty),
             )))),
             VirExpr::ContainerOp(op) => match op {
+                VirContainerOp::BytesEmpty => Ok(ExprTy::Known(VirType::Bytes)),
+                VirContainerOp::BytesFromList(list) => {
+                    match self.infer_expr_ty_in(list, scopes)? {
+                        ExprTy::Never => Ok(ExprTy::Never),
+                        ExprTy::Known(_) => Ok(ExprTy::Known(VirType::Bytes)),
+                    }
+                }
+                VirContainerOp::BytesLen(bytes) => match self.infer_expr_ty_in(bytes, scopes)? {
+                    ExprTy::Never => Ok(ExprTy::Never),
+                    ExprTy::Known(_) => Ok(ExprTy::Known(VirType::big_int())),
+                },
+                VirContainerOp::BytesIsEmpty(bytes) => {
+                    match self.infer_expr_ty_in(bytes, scopes)? {
+                        ExprTy::Never => Ok(ExprTy::Never),
+                        ExprTy::Known(_) => Ok(ExprTy::Known(VirType::Bool)),
+                    }
+                }
+                VirContainerOp::BytesGet { bytes, index } => {
+                    let bt = self.infer_expr_ty_in(bytes, scopes)?;
+                    let it = self.infer_expr_ty_in(index, scopes)?;
+                    if matches!(bt, ExprTy::Never) || matches!(it, ExprTy::Never) {
+                        Ok(ExprTy::Never)
+                    } else {
+                        Ok(ExprTy::Known(VirType::Option(Box::new(VirType::u8()))))
+                    }
+                }
+                VirContainerOp::BytesSlice { bytes, start, end } => {
+                    let bt = self.infer_expr_ty_in(bytes, scopes)?;
+                    let st = self.infer_expr_ty_in(start, scopes)?;
+                    let et = self.infer_expr_ty_in(end, scopes)?;
+                    if matches!(bt, ExprTy::Never)
+                        || matches!(st, ExprTy::Never)
+                        || matches!(et, ExprTy::Never)
+                    {
+                        Ok(ExprTy::Never)
+                    } else {
+                        Ok(ExprTy::Known(VirType::Option(Box::new(VirType::Bytes))))
+                    }
+                }
+                VirContainerOp::BytesToList(bytes) => match self.infer_expr_ty_in(bytes, scopes)? {
+                    ExprTy::Never => Ok(ExprTy::Never),
+                    ExprTy::Known(_) => Ok(ExprTy::Known(VirType::List(Box::new(VirType::u8())))),
+                },
+                VirContainerOp::BytesEq { lhs, rhs } => {
+                    let lt = self.infer_expr_ty_in(lhs, scopes)?;
+                    let rt = self.infer_expr_ty_in(rhs, scopes)?;
+                    if matches!(lt, ExprTy::Never) || matches!(rt, ExprTy::Never) {
+                        Ok(ExprTy::Never)
+                    } else {
+                        Ok(ExprTy::Known(VirType::Bool))
+                    }
+                }
                 VirContainerOp::ListLen(list) => match self.infer_expr_ty_in(list, scopes)? {
                     ExprTy::Never => Ok(ExprTy::Never),
                     ExprTy::Known(_) => Ok(ExprTy::Known(VirType::big_int())),
@@ -2827,6 +3307,12 @@ impl<'a> FnEmitter<'a> {
                         }
                         VirStmt::ForList { list, .. } => {
                             if matches!(self.infer_expr_ty_in(list, scopes)?, ExprTy::Never) {
+                                diverged = true;
+                                break;
+                            }
+                        }
+                        VirStmt::ForBytes { bytes, .. } => {
+                            if matches!(self.infer_expr_ty_in(bytes, scopes)?, ExprTy::Never) {
                                 diverged = true;
                                 break;
                             }
@@ -3049,10 +3535,29 @@ impl<'a> FnEmitter<'a> {
             VirExpr::Unit
             | VirExpr::BoolLit(_)
             | VirExpr::U64Lit(_)
+            | VirExpr::U32Lit(_)
+            | VirExpr::U8Lit(_)
             | VirExpr::IntLit(_)
             | VirExpr::I64Lit(_)
             | VirExpr::OptionNone { .. } => true,
+            VirExpr::BytesLit(bs) => bs.is_empty(),
             VirExpr::ListLit { items, .. } => items.is_empty(),
+            VirExpr::IntCast {
+                from_ty,
+                to_ty,
+                checked,
+                expr: base,
+            } => {
+                !*checked
+                    && !matches!(
+                        (from_ty, to_ty),
+                        (
+                            VirType::Int(VirIntRepr::CheckedU64),
+                            VirType::Int(VirIntRepr::BigInt)
+                        )
+                    )
+                    && self.expr_is_pure_immutable(base)
+            }
             VirExpr::Var(name) => self.lookup_var(name).is_ok_and(|b| !b.kind.is_mutable()),
             VirExpr::Unary {
                 op,
@@ -3088,11 +3593,17 @@ impl<'a> FnEmitter<'a> {
             VirExpr::Unit
             | VirExpr::BoolLit(_)
             | VirExpr::U64Lit(_)
+            | VirExpr::U32Lit(_)
+            | VirExpr::U8Lit(_)
             | VirExpr::IntLit(_)
             | VirExpr::I64Lit(_)
             | VirExpr::Var(_)
             | VirExpr::OptionNone { .. } => false,
+            VirExpr::BytesLit(bs) => !bs.is_empty(),
             VirExpr::ListLit { items, .. } => !items.is_empty(),
+            VirExpr::IntCast { checked, expr, .. } => {
+                *checked || self.expr_may_emit_stmts_or_assign(expr)
+            }
             VirExpr::Unary { expr, .. }
             | VirExpr::TupleProj { tuple: expr, .. }
             | VirExpr::OptionSome(expr)
@@ -3120,7 +3631,7 @@ impl<'a> FnEmitter<'a> {
                     return true;
                 }
                 if matches!(op, VirBinOp::Eq | VirBinOp::Ne) {
-                    if matches!(operand_ty, VirType::List(_)) {
+                    if matches!(operand_ty, VirType::List(_) | VirType::Bytes) {
                         return true;
                     }
                     if !matches!(
@@ -3128,6 +3639,8 @@ impl<'a> FnEmitter<'a> {
                         VirType::Bool
                             | VirType::Int(
                                 VirIntRepr::CheckedU64
+                                    | VirIntRepr::CheckedU32
+                                    | VirIntRepr::CheckedU8
                                     | VirIntRepr::BigInt
                                     | VirIntRepr::CheckedI64
                             )
@@ -3347,6 +3860,16 @@ impl<'a> FnEmitter<'a> {
                         break;
                     }
                 }
+                VirStmt::ForBytes {
+                    elem_pat,
+                    bytes,
+                    body,
+                } => {
+                    if self.lower_for_list(elem_pat, bytes, body, indent)? {
+                        diverged = true;
+                        break;
+                    }
+                }
                 VirStmt::Break => {
                     self.push_line(indent, "break;");
                     diverged = true;
@@ -3379,46 +3902,50 @@ impl<'a> FnEmitter<'a> {
         expr: &VirExpr,
         indent: usize,
     ) -> Result<Option<SliceRef>, C11CodegenError> {
-        let ExprTy::Known(list_ty) = self.infer_expr_ty(expr)? else {
+        let ExprTy::Known(slice_ty) = self.infer_expr_ty(expr)? else {
             let _ = self.lower_expr_to_dest(expr, &Dest::Discard, indent)?;
             return Ok(None);
         };
-        let VirType::List(elem_ty) = list_ty.clone() else {
-            return Err(C11CodegenError::InternalInvariant {
-                detail: format!("expected List type for slice op, found {list_ty:?}"),
-            });
+        let elem_ty = match slice_ty.clone() {
+            VirType::List(elem_ty) => *elem_ty,
+            VirType::Bytes => VirType::u8(),
+            other => {
+                return Err(C11CodegenError::InternalInvariant {
+                    detail: format!("expected List or Bytes type for slice op, found {other:?}"),
+                });
+            }
         };
         if let Some(place) = self.as_borrowable_place(expr, false)? {
             if place.is_direct_ptr {
                 return Ok(Some(SliceRef {
                     access_prefix: format!("{}->", place.ptr_expr),
-                    elem_ty: *elem_ty,
+                    elem_ty,
                 }));
             }
             if matches!(expr, VirExpr::Var(_)) {
                 return Ok(Some(SliceRef {
                     access_prefix: format!("{}.", place.val_expr),
-                    elem_ty: *elem_ty,
+                    elem_ty,
                 }));
             }
-            let c_ty = self.ctx.c_type(&list_ty)?;
+            let c_ty = self.ctx.c_type(&slice_ty)?;
             let tmp = self.alloc_tmp();
             self.push_line(indent, format!("const {c_ty} *{tmp} = {};", place.ptr_expr));
             return Ok(Some(SliceRef {
                 access_prefix: format!("{tmp}->"),
-                elem_ty: *elem_ty,
+                elem_ty,
             }));
         }
         let val = match self.lower_expr_to_val(expr, indent)? {
             LoweredVal::Diverged => return Ok(None),
             LoweredVal::Expr(v) => v,
         };
-        let c_ty = self.ctx.c_type(&list_ty)?;
+        let c_ty = self.ctx.c_type(&slice_ty)?;
         let tmp = self.alloc_tmp();
         self.push_line(indent, format!("const {c_ty} {tmp} = {val};"));
         Ok(Some(SliceRef {
             access_prefix: format!("{tmp}."),
-            elem_ty: *elem_ty,
+            elem_ty,
         }))
     }
 
@@ -3490,7 +4017,10 @@ impl<'a> FnEmitter<'a> {
             | VirPattern::BoolLit(_)
             | VirPattern::IntLit(_)
             | VirPattern::U64Lit(_)
+            | VirPattern::U32Lit(_)
+            | VirPattern::U8Lit(_)
             | VirPattern::I64Lit(_)
+            | VirPattern::BytesLit(_)
             | VirPattern::OptionNone => Ok(()),
             VirPattern::Bind(name) => {
                 if name == "_" {
@@ -4130,6 +4660,14 @@ impl<'a> FnEmitter<'a> {
                 out.push(format!("{} == UINT64_C({u})", path.val_expr));
                 Ok(())
             }
+            VirPattern::U32Lit(u) => {
+                out.push(format!("{} == UINT32_C({u})", path.val_expr));
+                Ok(())
+            }
+            VirPattern::U8Lit(u) => {
+                out.push(format!("{} == (uint8_t){u}u", path.val_expr));
+                Ok(())
+            }
             VirPattern::IntLit(s) => {
                 let v = parse_i64_str(s, &format!("pattern in '{}'", self.func.name))?;
                 out.push(format!("{} == {}", path.val_expr, format_i64_c_lit(v)));
@@ -4137,6 +4675,24 @@ impl<'a> FnEmitter<'a> {
             }
             VirPattern::I64Lit(v) => {
                 out.push(format!("{} == {}", path.val_expr, format_i64_c_lit(*v)));
+                Ok(())
+            }
+            VirPattern::BytesLit(bs) => {
+                if bs.is_empty() {
+                    let len_expr = path.member("len").val_expr;
+                    out.push(format!("{len_expr} == (size_t)0u"));
+                } else {
+                    let eq_fn = self.ctx.eq_fn(&VirType::Bytes)?;
+                    let bytes_c_ty = self.ctx.c_type(&VirType::Bytes)?;
+                    let elems: Vec<String> =
+                        bs.iter().map(|b| format!("(uint8_t)0x{b:02x}u")).collect();
+                    out.push(format!(
+                        "{eq_fn}({}, &((const {bytes_c_ty}){{ .data = (const uint8_t[]){{ {} }}, .len = (size_t){}u }}))",
+                        path.ptr_expr,
+                        elems.join(", "),
+                        bs.len()
+                    ));
+                }
                 Ok(())
             }
             VirPattern::Tuple(pats) => {
@@ -4227,7 +4783,10 @@ impl<'a> FnEmitter<'a> {
             | VirPattern::BoolLit(_)
             | VirPattern::IntLit(_)
             | VirPattern::U64Lit(_)
+            | VirPattern::U32Lit(_)
+            | VirPattern::U8Lit(_)
             | VirPattern::I64Lit(_)
+            | VirPattern::BytesLit(_)
             | VirPattern::OptionNone => Ok(()),
             VirPattern::Bind(name) => {
                 if name == "_" {
@@ -4334,11 +4893,42 @@ impl<'a> FnEmitter<'a> {
                 if *b { "true" } else { "false" }.to_string(),
             )),
             VirExpr::U64Lit(u) => Ok(LoweredVal::Expr(format!("UINT64_C({u})"))),
+            VirExpr::U32Lit(u) => Ok(LoweredVal::Expr(format!("UINT32_C({u})"))),
+            VirExpr::U8Lit(u) => Ok(LoweredVal::Expr(format!("((uint8_t){u}u)"))),
             VirExpr::IntLit(s) => {
                 let v = parse_i64_str(s, &format!("literal in '{}'", self.func.name))?;
                 Ok(LoweredVal::Expr(format_i64_c_lit(v)))
             }
             VirExpr::I64Lit(v) => Ok(LoweredVal::Expr(format_i64_c_lit(*v))),
+            VirExpr::BytesLit(bs) => {
+                let bytes_c_ty = self.ctx.c_type(&VirType::Bytes)?;
+                if bs.is_empty() {
+                    return Ok(LoweredVal::Expr(format!(
+                        "(({bytes_c_ty}){{ .data = NULL, .len = (size_t)0u }})"
+                    )));
+                }
+                let arr = self.alloc_tmp();
+                let elems: Vec<String> =
+                    bs.iter().map(|b| format!("(uint8_t)0x{b:02x}u")).collect();
+                self.push_line(
+                    indent,
+                    format!(
+                        "static const uint8_t {arr}[{}] = {{ {} }};",
+                        bs.len(),
+                        elems.join(", ")
+                    ),
+                );
+                Ok(LoweredVal::Expr(format!(
+                    "(({bytes_c_ty}){{ .data = {arr}, .len = (size_t){}u }})",
+                    bs.len()
+                )))
+            }
+            VirExpr::IntCast {
+                from_ty,
+                to_ty,
+                checked,
+                expr: inner,
+            } => self.lower_int_cast_to_val(from_ty, to_ty, *checked, inner, indent),
             VirExpr::Var(name) => {
                 let b = self.lookup_var(name)?;
                 if b.kind.is_ptr() {
@@ -4748,6 +5338,176 @@ impl<'a> FnEmitter<'a> {
     ) -> Result<LoweredVal, C11CodegenError> {
         let p_lo = &self.ctx.prefix.lower;
         match op {
+            VirContainerOp::BytesEmpty => {
+                let bytes_c_ty = self.ctx.c_type(&VirType::Bytes)?;
+                Ok(LoweredVal::Expr(format!(
+                    "(({bytes_c_ty}){{ .data = NULL, .len = (size_t)0u }})"
+                )))
+            }
+            VirContainerOp::BytesFromList(list) => {
+                self.lower_bytes_list_conversion(list, true, indent)
+            }
+            VirContainerOp::BytesToList(bytes) => {
+                self.lower_bytes_list_conversion(bytes, false, indent)
+            }
+            VirContainerOp::BytesLen(bytes) => {
+                let Some(sref) = self.lower_slice_to_ref(bytes, indent)? else {
+                    return Ok(LoweredVal::Diverged);
+                };
+                let int_c_ty = self.ctx.c_type(&VirType::big_int())?;
+                let tmp = self.alloc_tmp();
+                let len_e = sref.len_expr();
+                self.push_line(indent, format!("{int_c_ty} {tmp} = INT64_C(0);"));
+                self.push_line(
+                    indent,
+                    format!("if ((uint64_t)({len_e}) > (uint64_t)INT64_MAX) {{"),
+                );
+                self.push_line(indent + 1, "VOUCH_C11_TRAP();");
+                self.push_line(indent, "} else {");
+                self.push_line(indent + 1, format!("{tmp} = ({int_c_ty})({len_e});"));
+                self.push_line(indent, "}");
+                Ok(LoweredVal::Expr(tmp))
+            }
+            VirContainerOp::BytesIsEmpty(bytes) => {
+                let Some(sref) = self.lower_slice_to_ref(bytes, indent)? else {
+                    return Ok(LoweredVal::Diverged);
+                };
+                let len_e = sref.len_expr();
+                Ok(LoweredVal::Expr(format!("(bool)({len_e} == (size_t)0u)")))
+            }
+            VirContainerOp::BytesGet { bytes, index } => {
+                if matches!(self.infer_expr_ty(bytes)?, ExprTy::Never) {
+                    let _ = self.lower_expr_to_dest(bytes, &Dest::Discard, indent)?;
+                    return Ok(LoweredVal::Diverged);
+                }
+                if matches!(self.infer_expr_ty(index)?, ExprTy::Never) {
+                    let _ = self.lower_expr_to_dest(bytes, &Dest::Discard, indent)?;
+                    let _ = self.lower_expr_to_dest(index, &Dest::Discard, indent)?;
+                    return Ok(LoweredVal::Diverged);
+                }
+                let Some(sref) = self.lower_slice_to_ref(bytes, indent)? else {
+                    return Ok(LoweredVal::Diverged);
+                };
+                let idx_val = match self.lower_expr_to_val(index, indent)? {
+                    LoweredVal::Diverged => return Ok(LoweredVal::Diverged),
+                    LoweredVal::Expr(v) => v,
+                };
+                let int_c_ty = self.ctx.c_type(&VirType::big_int())?;
+                let opt_ty = VirType::Option(Box::new(VirType::u8()));
+                let opt_c_ty = self.ctx.c_type(&opt_ty)?;
+                let idx_tmp = self.alloc_tmp();
+                let res_tmp = self.alloc_tmp();
+                let len_e = sref.len_expr();
+                let data_e = sref.data_expr();
+                let elem_at = sref.data_at(&format!("(size_t){idx_tmp}"));
+
+                self.push_line(indent, format!("const {int_c_ty} {idx_tmp} = {idx_val};"));
+                self.push_line(
+                    indent,
+                    format!(
+                        "{opt_c_ty} {res_tmp} = (({opt_c_ty}){{ .is_some = false, .value = (uint8_t)0u }});"
+                    ),
+                );
+                self.push_line(
+                    indent,
+                    format!(
+                        "if ({idx_tmp} >= INT64_C(0) && (uint64_t){idx_tmp} < (uint64_t)({len_e})) {{"
+                    ),
+                );
+                self.push_line(indent + 1, format!("if ({data_e} == NULL) {{"));
+                self.push_line(indent + 2, "VOUCH_C11_TRAP();");
+                self.push_line(indent + 1, "} else {");
+                self.push_line(
+                    indent + 2,
+                    format!("{res_tmp} = (({opt_c_ty}){{ .is_some = true, .value = {elem_at} }});"),
+                );
+                self.push_line(indent + 1, "}");
+                self.push_line(indent, "}");
+                Ok(LoweredVal::Expr(res_tmp))
+            }
+            VirContainerOp::BytesSlice { bytes, start, end } => {
+                if matches!(self.infer_expr_ty(bytes)?, ExprTy::Never) {
+                    let _ = self.lower_expr_to_dest(bytes, &Dest::Discard, indent)?;
+                    return Ok(LoweredVal::Diverged);
+                }
+                if matches!(self.infer_expr_ty(start)?, ExprTy::Never) {
+                    let _ = self.lower_expr_to_dest(bytes, &Dest::Discard, indent)?;
+                    let _ = self.lower_expr_to_dest(start, &Dest::Discard, indent)?;
+                    return Ok(LoweredVal::Diverged);
+                }
+                if matches!(self.infer_expr_ty(end)?, ExprTy::Never) {
+                    let _ = self.lower_expr_to_dest(bytes, &Dest::Discard, indent)?;
+                    let _ = self.lower_expr_to_dest(start, &Dest::Discard, indent)?;
+                    let _ = self.lower_expr_to_dest(end, &Dest::Discard, indent)?;
+                    return Ok(LoweredVal::Diverged);
+                }
+                let Some(sref) = self.lower_slice_to_ref(bytes, indent)? else {
+                    return Ok(LoweredVal::Diverged);
+                };
+                let start_val = match self.lower_expr_to_val(start, indent)? {
+                    LoweredVal::Diverged => return Ok(LoweredVal::Diverged),
+                    LoweredVal::Expr(v) => v,
+                };
+                let end_val = match self.lower_expr_to_val(end, indent)? {
+                    LoweredVal::Diverged => return Ok(LoweredVal::Diverged),
+                    LoweredVal::Expr(v) => v,
+                };
+                let int_c_ty = self.ctx.c_type(&VirType::big_int())?;
+                let bytes_c_ty = self.ctx.c_type(&VirType::Bytes)?;
+                let opt_bytes_ty = VirType::Option(Box::new(VirType::Bytes));
+                let opt_c_ty = self.ctx.c_type(&opt_bytes_ty)?;
+                let s_tmp = self.alloc_tmp();
+                let e_tmp = self.alloc_tmp();
+                let res_tmp = self.alloc_tmp();
+                let len_e = sref.len_expr();
+                let data_e = sref.data_expr();
+
+                self.push_line(indent, format!("const {int_c_ty} {s_tmp} = {start_val};"));
+                self.push_line(indent, format!("const {int_c_ty} {e_tmp} = {end_val};"));
+                self.push_line(
+                    indent,
+                    format!(
+                        "{opt_c_ty} {res_tmp} = (({opt_c_ty}){{ .is_some = false, .value = (({bytes_c_ty}){{ .data = NULL, .len = (size_t)0u }}) }});"
+                    ),
+                );
+                self.push_line(
+                    indent,
+                    format!("if ({len_e} > (size_t)0u && {data_e} == NULL) {{"),
+                );
+                self.push_line(indent + 1, "VOUCH_C11_TRAP();");
+                self.push_line(
+                    indent,
+                    format!(
+                        "}} else if ({s_tmp} >= INT64_C(0) && {e_tmp} >= {s_tmp} && (uint64_t){e_tmp} <= (uint64_t)({len_e})) {{"
+                    ),
+                );
+                self.push_line(
+                    indent + 1,
+                    format!(
+                        "const size_t _vouch_slen = (size_t)((uint64_t){e_tmp} - (uint64_t){s_tmp});"
+                    ),
+                );
+                self.push_line(indent + 1, "if (_vouch_slen == (size_t)0u) {");
+                self.push_line(
+                    indent + 2,
+                    format!(
+                        "{res_tmp} = (({opt_c_ty}){{ .is_some = true, .value = (({bytes_c_ty}){{ .data = NULL, .len = (size_t)0u }}) }});"
+                    ),
+                );
+                self.push_line(indent + 1, "} else {");
+                self.push_line(
+                    indent + 2,
+                    format!(
+                        "{res_tmp} = (({opt_c_ty}){{ .is_some = true, .value = (({bytes_c_ty}){{ .data = {data_e} + (size_t){s_tmp}, .len = _vouch_slen }}) }});"
+                    ),
+                );
+                self.push_line(indent + 1, "}");
+                self.push_line(indent, "}");
+                Ok(LoweredVal::Expr(res_tmp))
+            }
+            VirContainerOp::BytesEq { lhs, rhs } => {
+                self.lower_binary_to_val(VirBinOp::Eq, &VirType::Bytes, lhs, rhs, indent)
+            }
             VirContainerOp::ListLen(list) => {
                 let Some(sref) = self.lower_slice_to_ref(list, indent)? else {
                     return Ok(LoweredVal::Diverged);
@@ -4841,7 +5601,11 @@ impl<'a> FnEmitter<'a> {
                     sref.elem_ty,
                     VirType::Bool
                         | VirType::Int(
-                            VirIntRepr::CheckedU64 | VirIntRepr::BigInt | VirIntRepr::CheckedI64
+                            VirIntRepr::CheckedU64
+                                | VirIntRepr::CheckedU32
+                                | VirIntRepr::CheckedU8
+                                | VirIntRepr::BigInt
+                                | VirIntRepr::CheckedI64
                         )
                 );
                 let needle_expr = if is_prim_eq {
@@ -4892,7 +5656,7 @@ impl<'a> FnEmitter<'a> {
                     self.push_line(indent + 2, "}");
                 } else {
                     let eq_fn = self.ctx.eq_fn(&sref.elem_ty)?;
-                    if matches!(sref.elem_ty, VirType::List(_)) {
+                    if matches!(sref.elem_ty, VirType::List(_) | VirType::Bytes) {
                         self.push_line(
                             indent + 2,
                             format!(
@@ -5023,7 +5787,11 @@ impl<'a> FnEmitter<'a> {
                 norm_op_ty,
                 VirType::Bool
                     | VirType::Int(
-                        VirIntRepr::CheckedU64 | VirIntRepr::BigInt | VirIntRepr::CheckedI64
+                        VirIntRepr::CheckedU64
+                            | VirIntRepr::CheckedU32
+                            | VirIntRepr::CheckedU8
+                            | VirIntRepr::BigInt
+                            | VirIntRepr::CheckedI64
                     )
             )
         {
@@ -5058,7 +5826,7 @@ impl<'a> FnEmitter<'a> {
             } else {
                 format!("(bool)(!{eq_fn}({lhs_ptr}, {rhs_ptr}))")
             };
-            if matches!(norm_op_ty, VirType::List(_)) {
+            if matches!(norm_op_ty, VirType::List(_) | VirType::Bytes) {
                 let tmp = self.alloc_tmp();
                 self.push_line(indent, format!("bool {tmp} = false;"));
                 self.push_line(
@@ -5076,7 +5844,7 @@ impl<'a> FnEmitter<'a> {
             return Ok(LoweredVal::Expr(call_expr));
         }
 
-        // Scalar binary operations (`CheckedU64` / `Int` / `CheckedI64` arith & cmp, `Bool` `==`/`!=`).
+        // Scalar binary operations (`CheckedU64`/`CheckedU32`/`CheckedU8`/`Int`/`CheckedI64` arith & cmp, `Bool` `==`/`!=`).
         let rhs_assign = expr_contains_assign(rhs);
         let rhs_stmts = self.expr_may_emit_stmts_or_assign(rhs);
         let lhs_raw = match self.lower_expr_to_val(lhs, indent)? {
@@ -5100,6 +5868,8 @@ impl<'a> FnEmitter<'a> {
 
         let arith_kind = match norm_op_ty {
             VirType::Int(VirIntRepr::BigInt | VirIntRepr::CheckedI64) => "i64",
+            VirType::Int(VirIntRepr::CheckedU32) => "u32",
+            VirType::Int(VirIntRepr::CheckedU8) => "u8",
             _ => "u64",
         };
         let out_expr = match op {
@@ -5117,6 +5887,156 @@ impl<'a> FnEmitter<'a> {
             VirBinOp::And | VirBinOp::Or => unreachable!("handled above"),
         };
         Ok(LoweredVal::Expr(out_expr))
+    }
+
+    fn lower_bytes_list_conversion(
+        &mut self,
+        arg: &VirExpr,
+        to_bytes: bool,
+        indent: usize,
+    ) -> Result<LoweredVal, C11CodegenError> {
+        let Some(sref) = self.lower_slice_to_ref(arg, indent)? else {
+            return Ok(LoweredVal::Diverged);
+        };
+        let ret_ty = if to_bytes {
+            VirType::Bytes
+        } else {
+            VirType::List(Box::new(VirType::u8()))
+        };
+        let ret_c_ty = self.ctx.c_type(&ret_ty)?;
+        let tmp = self.alloc_tmp();
+        let len_e = sref.len_expr();
+        let data_e = sref.data_expr();
+        self.push_line(
+            indent,
+            format!("{ret_c_ty} {tmp} = (({ret_c_ty}){{ .data = NULL, .len = (size_t)0u }});"),
+        );
+        self.push_line(indent, format!("if ({len_e} > (size_t)0u) {{"));
+        self.push_line(indent + 1, format!("if ({data_e} == NULL) {{"));
+        self.push_line(indent + 2, "VOUCH_C11_TRAP();");
+        self.push_line(indent + 1, "} else {");
+        self.push_line(
+            indent + 2,
+            format!("{tmp} = (({ret_c_ty}){{ .data = {data_e}, .len = {len_e} }});"),
+        );
+        self.push_line(indent + 1, "}");
+        self.push_line(indent, "}");
+        Ok(LoweredVal::Expr(tmp))
+    }
+
+    fn lower_int_cast_to_val(
+        &mut self,
+        from_ty: &VirType,
+        to_ty: &VirType,
+        checked: bool,
+        inner: &VirExpr,
+        indent: usize,
+    ) -> Result<LoweredVal, C11CodegenError> {
+        let val = match self.lower_expr_to_val(inner, indent)? {
+            LoweredVal::Diverged => return Ok(LoweredVal::Diverged),
+            LoweredVal::Expr(v) => v,
+        };
+        let norm_from = normalize_vir_type(from_ty);
+        let norm_to = normalize_vir_type(to_ty);
+        let from_c_ty = self.ctx.c_type(&norm_from)?;
+        let to_c_ty = self.ctx.c_type(&norm_to)?;
+
+        if !checked {
+            if matches!(
+                (&norm_from, &norm_to),
+                (
+                    VirType::Int(VirIntRepr::CheckedU64),
+                    VirType::Int(VirIntRepr::BigInt),
+                )
+            ) {
+                let src_tmp = self.alloc_tmp();
+                let res_tmp = self.alloc_tmp();
+                self.push_line(indent, format!("const {from_c_ty} {src_tmp} = {val};"));
+                self.push_line(indent, format!("{to_c_ty} {res_tmp} = INT64_C(0);"));
+                self.push_line(indent, format!("if ({src_tmp} > (uint64_t)INT64_MAX) {{"));
+                self.push_line(indent + 1, "VOUCH_C11_TRAP();");
+                self.push_line(indent, "} else {");
+                self.push_line(indent + 1, format!("{res_tmp} = ({to_c_ty}){src_tmp};"));
+                self.push_line(indent, "}");
+                return Ok(LoweredVal::Expr(res_tmp));
+            }
+            return Ok(LoweredVal::Expr(format!("(({to_c_ty})({val}))")));
+        }
+
+        let opt_ty = VirType::Option(Box::new(norm_to.clone()));
+        let opt_c_ty = self.ctx.c_type(&opt_ty)?;
+        let zero_to = self.ctx.zero_init_brace(&norm_to)?;
+        let src_tmp = self.alloc_tmp();
+        let res_tmp = self.alloc_tmp();
+        self.push_line(indent, format!("const {from_c_ty} {src_tmp} = {val};"));
+        self.push_line(
+            indent,
+            format!(
+                "{opt_c_ty} {res_tmp} = (({opt_c_ty}){{ .is_some = false, .value = {zero_to} }});"
+            ),
+        );
+
+        let cond: Option<String> = match (&norm_from, &norm_to) {
+            (
+                VirType::Int(VirIntRepr::BigInt | VirIntRepr::CheckedI64),
+                VirType::Int(VirIntRepr::BigInt | VirIntRepr::CheckedI64),
+            ) => None,
+            (
+                VirType::Int(VirIntRepr::BigInt | VirIntRepr::CheckedI64),
+                VirType::Int(VirIntRepr::CheckedU64),
+            ) => Some(format!("{src_tmp} >= INT64_C(0)")),
+            (
+                VirType::Int(VirIntRepr::BigInt | VirIntRepr::CheckedI64),
+                VirType::Int(VirIntRepr::CheckedU32),
+            ) => Some(format!(
+                "{src_tmp} >= INT64_C(0) && {src_tmp} <= (int64_t)UINT32_MAX"
+            )),
+            (
+                VirType::Int(VirIntRepr::BigInt | VirIntRepr::CheckedI64),
+                VirType::Int(VirIntRepr::CheckedU8),
+            ) => Some(format!(
+                "{src_tmp} >= INT64_C(0) && {src_tmp} <= INT64_C(255)"
+            )),
+            (
+                VirType::Int(VirIntRepr::CheckedU64),
+                VirType::Int(VirIntRepr::BigInt | VirIntRepr::CheckedI64),
+            ) => Some(format!("{src_tmp} <= (uint64_t)INT64_MAX")),
+            (VirType::Int(VirIntRepr::CheckedU64), VirType::Int(VirIntRepr::CheckedU32)) => {
+                Some(format!("{src_tmp} <= (uint64_t)UINT32_MAX"))
+            }
+            (VirType::Int(VirIntRepr::CheckedU64), VirType::Int(VirIntRepr::CheckedU8)) => {
+                Some(format!("{src_tmp} <= UINT64_C(255)"))
+            }
+            (VirType::Int(VirIntRepr::CheckedU32), VirType::Int(VirIntRepr::CheckedU8)) => {
+                Some(format!("{src_tmp} <= UINT32_C(255)"))
+            }
+            _ => {
+                return Err(C11CodegenError::InternalInvariant {
+                    detail: format!(
+                        "unsupported checked IntCast in C11 codegen: {norm_from:?} -> {norm_to:?}"
+                    ),
+                });
+            }
+        };
+
+        if let Some(c) = cond {
+            self.push_line(indent, format!("if ({c}) {{"));
+            self.push_line(
+                indent + 1,
+                format!(
+                    "{res_tmp} = (({opt_c_ty}){{ .is_some = true, .value = ({to_c_ty}){src_tmp} }});"
+                ),
+            );
+            self.push_line(indent, "}");
+        } else {
+            self.push_line(
+                indent,
+                format!(
+                    "{res_tmp} = (({opt_c_ty}){{ .is_some = true, .value = ({to_c_ty}){src_tmp} }});"
+                ),
+            );
+        }
+        Ok(LoweredVal::Expr(res_tmp))
     }
 
     fn first_diverging_index<'b>(
@@ -5207,8 +6127,11 @@ fn pattern_is_irrefutable(pat: &VirPattern) -> bool {
         VirPattern::BoolLit(_)
         | VirPattern::IntLit(_)
         | VirPattern::U64Lit(_)
+        | VirPattern::U32Lit(_)
+        | VirPattern::U8Lit(_)
         | VirPattern::I64Lit(_)
         | VirPattern::I128Lit(_)
+        | VirPattern::BytesLit(_)
         | VirPattern::OptionSome(_)
         | VirPattern::OptionNone
         | VirPattern::EnumVariant { .. } => false,
@@ -5257,6 +6180,11 @@ fn stmts_and_tail_read_var(stmts: &[VirStmt], tail: Option<&VirExpr>, target: &s
                 elem_pat,
                 list,
                 body,
+            }
+            | VirStmt::ForBytes {
+                elem_pat,
+                bytes: list,
+                body,
             } => {
                 if expr_reads_var(list, target) {
                     return true;
@@ -5277,6 +6205,7 @@ fn expr_reads_var(expr: &VirExpr, target: &str) -> bool {
     match expr {
         VirExpr::Var(name) => name == target,
         VirExpr::Unary { expr, .. }
+        | VirExpr::IntCast { expr, .. }
         | VirExpr::TupleProj { tuple: expr, .. }
         | VirExpr::OptionSome(expr)
         | VirExpr::FieldAccess { base: expr, .. }
@@ -5322,10 +6251,21 @@ fn expr_reads_var(expr: &VirExpr, target: &str) -> bool {
         VirExpr::ContainerOp(op) => match op {
             VirContainerOp::ListLen(e)
             | VirContainerOp::ListIsEmpty(e)
-            | VirContainerOp::ListSumInt(e) => expr_reads_var(e, target),
+            | VirContainerOp::ListSumInt(e)
+            | VirContainerOp::BytesFromList(e)
+            | VirContainerOp::BytesLen(e)
+            | VirContainerOp::BytesIsEmpty(e)
+            | VirContainerOp::BytesToList(e) => expr_reads_var(e, target),
             VirContainerOp::ListGet { list: a, index: b }
-            | VirContainerOp::ListContains { list: a, elem: b } => {
+            | VirContainerOp::ListContains { list: a, elem: b }
+            | VirContainerOp::BytesGet { bytes: a, index: b }
+            | VirContainerOp::BytesEq { lhs: a, rhs: b } => {
                 expr_reads_var(a, target) || expr_reads_var(b, target)
+            }
+            VirContainerOp::BytesSlice { bytes, start, end } => {
+                expr_reads_var(bytes, target)
+                    || expr_reads_var(start, target)
+                    || expr_reads_var(end, target)
             }
             _ => false,
         },
@@ -5337,9 +6277,10 @@ fn stmt_contains_assign(stmt: &VirStmt) -> bool {
     match stmt {
         VirStmt::Assign { .. } => true,
         VirStmt::Let { value, .. } | VirStmt::Expr(value) => expr_contains_assign(value),
-        VirStmt::ForList { list, body, .. } => {
-            expr_contains_assign(list) || body.iter().any(stmt_contains_assign)
-        }
+        VirStmt::ForList { list, body, .. }
+        | VirStmt::ForBytes {
+            bytes: list, body, ..
+        } => expr_contains_assign(list) || body.iter().any(stmt_contains_assign),
         _ => false,
     }
 }
@@ -5347,6 +6288,7 @@ fn stmt_contains_assign(stmt: &VirStmt) -> bool {
 fn expr_contains_assign(expr: &VirExpr) -> bool {
     match expr {
         VirExpr::Unary { expr, .. }
+        | VirExpr::IntCast { expr, .. }
         | VirExpr::TupleProj { tuple: expr, .. }
         | VirExpr::OptionSome(expr)
         | VirExpr::FieldAccess { base: expr, .. }
@@ -5388,10 +6330,21 @@ fn expr_contains_assign(expr: &VirExpr) -> bool {
         VirExpr::ContainerOp(op) => match op {
             VirContainerOp::ListLen(e)
             | VirContainerOp::ListIsEmpty(e)
-            | VirContainerOp::ListSumInt(e) => expr_contains_assign(e),
+            | VirContainerOp::ListSumInt(e)
+            | VirContainerOp::BytesFromList(e)
+            | VirContainerOp::BytesLen(e)
+            | VirContainerOp::BytesIsEmpty(e)
+            | VirContainerOp::BytesToList(e) => expr_contains_assign(e),
             VirContainerOp::ListGet { list: a, index: b }
-            | VirContainerOp::ListContains { list: a, elem: b } => {
+            | VirContainerOp::ListContains { list: a, elem: b }
+            | VirContainerOp::BytesGet { bytes: a, index: b }
+            | VirContainerOp::BytesEq { lhs: a, rhs: b } => {
                 expr_contains_assign(a) || expr_contains_assign(b)
+            }
+            VirContainerOp::BytesSlice { bytes, start, end } => {
+                expr_contains_assign(bytes)
+                    || expr_contains_assign(start)
+                    || expr_contains_assign(end)
             }
             _ => false,
         },
@@ -5449,7 +6402,10 @@ fn collect_stmt_callees(stmt: &VirStmt, out: &mut BTreeSet<String>) {
         VirStmt::Let { value, .. } | VirStmt::Assign { value, .. } | VirStmt::Expr(value) => {
             collect_expr_callees(value, out)
         }
-        VirStmt::ForList { list, body, .. } => {
+        VirStmt::ForList { list, body, .. }
+        | VirStmt::ForBytes {
+            bytes: list, body, ..
+        } => {
             collect_expr_callees(list, out);
             for s in body {
                 collect_stmt_callees(s, out);
@@ -5472,6 +6428,7 @@ fn collect_expr_callees(expr: &VirExpr, out: &mut BTreeSet<String>) {
             collect_expr_callees(expr, out);
         }
         VirExpr::Unary { expr, .. }
+        | VirExpr::IntCast { expr, .. }
         | VirExpr::TupleProj { tuple: expr, .. }
         | VirExpr::OptionSome(expr)
         | VirExpr::FieldAccess { base: expr, .. }
@@ -5528,11 +6485,22 @@ fn collect_expr_callees(expr: &VirExpr, out: &mut BTreeSet<String>) {
         VirExpr::ContainerOp(op) => match op {
             VirContainerOp::ListLen(e)
             | VirContainerOp::ListIsEmpty(e)
-            | VirContainerOp::ListSumInt(e) => collect_expr_callees(e, out),
+            | VirContainerOp::ListSumInt(e)
+            | VirContainerOp::BytesFromList(e)
+            | VirContainerOp::BytesLen(e)
+            | VirContainerOp::BytesIsEmpty(e)
+            | VirContainerOp::BytesToList(e) => collect_expr_callees(e, out),
             VirContainerOp::ListGet { list: a, index: b }
-            | VirContainerOp::ListContains { list: a, elem: b } => {
+            | VirContainerOp::ListContains { list: a, elem: b }
+            | VirContainerOp::BytesGet { bytes: a, index: b }
+            | VirContainerOp::BytesEq { lhs: a, rhs: b } => {
                 collect_expr_callees(a, out);
                 collect_expr_callees(b, out);
+            }
+            VirContainerOp::BytesSlice { bytes, start, end } => {
+                collect_expr_callees(bytes, out);
+                collect_expr_callees(start, out);
+                collect_expr_callees(end, out);
             }
             _ => {}
         },
@@ -5552,9 +6520,10 @@ fn count_stmt_composite_lets(stmt: &VirStmt) -> usize {
             name, ty, value, ..
         } => usize::from(name != "_" && !is_c11_scalar(ty)) + count_composite_lets(value),
         VirStmt::Assign { value, .. } | VirStmt::Expr(value) => count_composite_lets(value),
-        VirStmt::ForList { list, body, .. } => {
-            count_composite_lets(list) + body.iter().map(count_stmt_composite_lets).sum::<usize>()
-        }
+        VirStmt::ForList { list, body, .. }
+        | VirStmt::ForBytes {
+            bytes: list, body, ..
+        } => count_composite_lets(list) + body.iter().map(count_stmt_composite_lets).sum::<usize>(),
         _ => 0,
     }
 }
@@ -5562,6 +6531,7 @@ fn count_stmt_composite_lets(stmt: &VirStmt) -> usize {
 fn count_composite_lets(expr: &VirExpr) -> usize {
     match expr {
         VirExpr::Unary { expr, .. }
+        | VirExpr::IntCast { expr, .. }
         | VirExpr::TupleProj { tuple: expr, .. }
         | VirExpr::OptionSome(expr)
         | VirExpr::FieldAccess { base: expr, .. }
@@ -5604,10 +6574,21 @@ fn count_composite_lets(expr: &VirExpr) -> usize {
         VirExpr::ContainerOp(op) => match op {
             VirContainerOp::ListLen(e)
             | VirContainerOp::ListIsEmpty(e)
-            | VirContainerOp::ListSumInt(e) => count_composite_lets(e),
+            | VirContainerOp::ListSumInt(e)
+            | VirContainerOp::BytesFromList(e)
+            | VirContainerOp::BytesLen(e)
+            | VirContainerOp::BytesIsEmpty(e)
+            | VirContainerOp::BytesToList(e) => count_composite_lets(e),
             VirContainerOp::ListGet { list: a, index: b }
-            | VirContainerOp::ListContains { list: a, elem: b } => {
+            | VirContainerOp::ListContains { list: a, elem: b }
+            | VirContainerOp::BytesGet { bytes: a, index: b }
+            | VirContainerOp::BytesEq { lhs: a, rhs: b } => {
                 count_composite_lets(a) + count_composite_lets(b)
+            }
+            VirContainerOp::BytesSlice { bytes, start, end } => {
+                count_composite_lets(bytes)
+                    + count_composite_lets(start)
+                    + count_composite_lets(end)
             }
             _ => 0,
         },

@@ -149,7 +149,11 @@ pub fn lower_val_type(ty: &ValType) -> VclType {
     match ty {
         ValType::Bool => VclType::Bool,
         ValType::Int => VclType::Int,
+        ValType::I64 => VclType::I64,
         ValType::U64 => VclType::U64,
+        ValType::U32 => VclType::U32,
+        ValType::U8 => VclType::U8,
+        ValType::Bytes => VclType::Bytes,
         ValType::Tuple(ts) => {
             if ts.is_empty() {
                 VclType::Unit
@@ -180,7 +184,11 @@ fn collect_pattern_preds_in_module(pat: &TypedPattern, module: &SirModule, out: 
         TypedPattern::Wildcard(_)
         | TypedPattern::BoolLit(_, _)
         | TypedPattern::IntLit(_, _)
+        | TypedPattern::I64Lit(_, _)
         | TypedPattern::U64Lit(_, _)
+        | TypedPattern::U32Lit(_, _)
+        | TypedPattern::U8Lit(_, _)
+        | TypedPattern::BytesLit(_, _)
         | TypedPattern::OptionNone(_) => {}
         TypedPattern::Bind { ty, .. } => collect_type_preds_in_module(ty, module, out),
         TypedPattern::Tuple(ps, _) => {
@@ -228,9 +236,23 @@ fn collect_expr_deps_in_module(expr: &SirExpr, module: &SirModule, out: &mut Vec
     }
     match &expr.kind {
         TypedExprKind::IntLit(_)
+        | TypedExprKind::I64Lit(_)
         | TypedExprKind::U64Lit(_)
+        | TypedExprKind::U32Lit(_)
+        | TypedExprKind::U8Lit(_)
+        | TypedExprKind::BytesLit(_)
         | TypedExprKind::BoolLit(_)
         | TypedExprKind::Local { .. } => {}
+        TypedExprKind::IntCast {
+            expr: inner,
+            from_ty,
+            to_ty,
+            ..
+        } => {
+            collect_type_preds_in_module(from_ty, module, out);
+            collect_type_preds_in_module(to_ty, module, out);
+            collect_expr_deps_in_module(inner, module, out);
+        }
         TypedExprKind::OptionNone { elem_ty } => {
             collect_type_preds_in_module(elem_ty, module, out);
         }
@@ -333,17 +355,27 @@ fn collect_expr_deps_in_module(expr: &SirExpr, module: &SirModule, out: &mut Vec
             | TypedContainerOp::ListSumInt(a)
             | TypedContainerOp::MapLen(a)
             | TypedContainerOp::MapKeys(a)
-            | TypedContainerOp::MapValues(a) => collect_expr_deps_in_module(a, module, out),
+            | TypedContainerOp::MapValues(a)
+            | TypedContainerOp::BytesLen(a)
+            | TypedContainerOp::BytesIsEmpty(a)
+            | TypedContainerOp::BytesToList(a)
+            | TypedContainerOp::BytesFromList(a) => collect_expr_deps_in_module(a, module, out),
             TypedContainerOp::ListGet { list: a, index: b }
             | TypedContainerOp::ListContains { list: a, elem: b }
             | TypedContainerOp::ListPush { list: a, elem: b }
             | TypedContainerOp::MapContains { map: a, key: b }
             | TypedContainerOp::MapGet { map: a, key: b }
-            | TypedContainerOp::MapRemove { map: a, key: b } => {
+            | TypedContainerOp::MapRemove { map: a, key: b }
+            | TypedContainerOp::BytesGet { bytes: a, index: b } => {
                 collect_expr_deps_in_module(a, module, out);
                 collect_expr_deps_in_module(b, module, out);
             }
-            TypedContainerOp::MapInsert { map, key, val } => {
+            TypedContainerOp::MapInsert { map, key, val }
+            | TypedContainerOp::BytesSlice {
+                bytes: map,
+                start: key,
+                end: val,
+            } => {
                 collect_expr_deps_in_module(map, module, out);
                 collect_expr_deps_in_module(key, module, out);
                 collect_expr_deps_in_module(val, module, out);
@@ -3144,7 +3176,11 @@ impl<'a> LowerBuilder<'a> {
             }
             TypedPattern::BoolLit(b, _) => Ok(VclPattern::Lit(VclValue::Bool(*b))),
             TypedPattern::IntLit(n, _) => Ok(VclPattern::Lit(VclValue::Int(n.clone()))),
+            TypedPattern::I64Lit(i, _) => Ok(VclPattern::Lit(VclValue::I64(*i))),
             TypedPattern::U64Lit(u, _) => Ok(VclPattern::Lit(VclValue::U64(*u))),
+            TypedPattern::U32Lit(u, _) => Ok(VclPattern::Lit(VclValue::U32(*u))),
+            TypedPattern::U8Lit(u, _) => Ok(VclPattern::Lit(VclValue::U8(*u))),
+            TypedPattern::BytesLit(b, _) => Ok(VclPattern::Lit(VclValue::Bytes(b.clone()))),
             TypedPattern::Tuple(ps, _) => {
                 if ps.is_empty() {
                     Ok(VclPattern::Lit(VclValue::Unit))
@@ -3422,10 +3458,38 @@ impl<'a> LowerBuilder<'a> {
                     origin,
                 },
             )),
+            TypedExprKind::I64Lit(i) => Ok((
+                Vec::new(),
+                VclTerm::Lit {
+                    value: VclValue::I64(*i),
+                    origin,
+                },
+            )),
             TypedExprKind::U64Lit(u) => Ok((
                 Vec::new(),
                 VclTerm::Lit {
                     value: VclValue::U64(*u),
+                    origin,
+                },
+            )),
+            TypedExprKind::U32Lit(u) => Ok((
+                Vec::new(),
+                VclTerm::Lit {
+                    value: VclValue::U32(*u),
+                    origin,
+                },
+            )),
+            TypedExprKind::U8Lit(u) => Ok((
+                Vec::new(),
+                VclTerm::Lit {
+                    value: VclValue::U8(*u),
+                    origin,
+                },
+            )),
+            TypedExprKind::BytesLit(b) => Ok((
+                Vec::new(),
+                VclTerm::Lit {
+                    value: VclValue::Bytes(b.clone()),
                     origin,
                 },
             )),
@@ -3646,6 +3710,24 @@ impl<'a> LowerBuilder<'a> {
                     lets,
                     VclTerm::CheckedValue {
                         expr: Box::new(v),
+                        origin,
+                    },
+                ))
+            }
+            TypedExprKind::IntCast {
+                expr: inner,
+                from_ty,
+                to_ty,
+                checked,
+            } => {
+                let (lets, v) = self.lower_expr_effects(inner, var_map, mut_locals, ret_ctx)?;
+                Ok((
+                    lets,
+                    VclTerm::IntCast {
+                        expr: Box::new(v),
+                        from_ty: lower_val_type(from_ty),
+                        to_ty: lower_val_type(to_ty),
+                        checked: *checked,
                         origin,
                     },
                 ))
@@ -4440,6 +4522,87 @@ impl<'a> LowerBuilder<'a> {
                         map: Box::new(vmap),
                         map_def,
                         env_args,
+                        origin,
+                    },
+                ))
+            }
+            TypedContainerOp::BytesLen(bytes) => {
+                let (lets, vb) = self.lower_expr_effects(bytes, var_map, mut_locals, ret_ctx)?;
+                Ok((
+                    lets,
+                    VclTerm::Container {
+                        op: VclContainerOp::BytesLen {
+                            bytes: Box::new(vb),
+                        },
+                        origin,
+                    },
+                ))
+            }
+            TypedContainerOp::BytesIsEmpty(bytes) => {
+                let (lets, vb) = self.lower_expr_effects(bytes, var_map, mut_locals, ret_ctx)?;
+                Ok((
+                    lets,
+                    VclTerm::Container {
+                        op: VclContainerOp::BytesIsEmpty {
+                            bytes: Box::new(vb),
+                        },
+                        origin,
+                    },
+                ))
+            }
+            TypedContainerOp::BytesGet { bytes, index } => {
+                let (mut lets, vb) =
+                    self.lower_expr_effects(bytes, var_map, mut_locals, ret_ctx)?;
+                let (il, vi) = self.lower_expr_effects(index, var_map, mut_locals, ret_ctx)?;
+                lets.extend(il);
+                Ok((
+                    lets,
+                    VclTerm::Container {
+                        op: VclContainerOp::BytesGet {
+                            bytes: Box::new(vb),
+                            index: Box::new(vi),
+                        },
+                        origin,
+                    },
+                ))
+            }
+            TypedContainerOp::BytesSlice { bytes, start, end } => {
+                let (mut lets, vb) =
+                    self.lower_expr_effects(bytes, var_map, mut_locals, ret_ctx)?;
+                let (sl, vs) = self.lower_expr_effects(start, var_map, mut_locals, ret_ctx)?;
+                lets.extend(sl);
+                let (el, ve) = self.lower_expr_effects(end, var_map, mut_locals, ret_ctx)?;
+                lets.extend(el);
+                Ok((
+                    lets,
+                    VclTerm::Container {
+                        op: VclContainerOp::BytesSlice {
+                            bytes: Box::new(vb),
+                            start: Box::new(vs),
+                            end: Box::new(ve),
+                        },
+                        origin,
+                    },
+                ))
+            }
+            TypedContainerOp::BytesToList(bytes) => {
+                let (lets, vb) = self.lower_expr_effects(bytes, var_map, mut_locals, ret_ctx)?;
+                Ok((
+                    lets,
+                    VclTerm::Container {
+                        op: VclContainerOp::BytesToList {
+                            bytes: Box::new(vb),
+                        },
+                        origin,
+                    },
+                ))
+            }
+            TypedContainerOp::BytesFromList(list) => {
+                let (lets, vl) = self.lower_expr_effects(list, var_map, mut_locals, ret_ctx)?;
+                Ok((
+                    lets,
+                    VclTerm::Container {
+                        op: VclContainerOp::BytesFromList { list: Box::new(vl) },
                         origin,
                     },
                 ))
@@ -5680,7 +5843,11 @@ impl<'a> LowerBuilder<'a> {
                 | TypedContainerOp::ListSumInt(a)
                 | TypedContainerOp::MapLen(a)
                 | TypedContainerOp::MapKeys(a)
-                | TypedContainerOp::MapValues(a) => self.eval_subexpr_and_then(
+                | TypedContainerOp::MapValues(a)
+                | TypedContainerOp::BytesLen(a)
+                | TypedContainerOp::BytesIsEmpty(a)
+                | TypedContainerOp::BytesToList(a)
+                | TypedContainerOp::BytesFromList(a) => self.eval_subexpr_and_then(
                     a,
                     var_map,
                     mut_locals,
@@ -5717,6 +5884,28 @@ impl<'a> LowerBuilder<'a> {
                                 op: VclContainerOp::MapValues { map: Box::new(va) },
                                 origin: origin.clone(),
                             },
+                            TypedContainerOp::BytesLen(_) => VclTerm::Container {
+                                op: VclContainerOp::BytesLen {
+                                    bytes: Box::new(va),
+                                },
+                                origin: origin.clone(),
+                            },
+                            TypedContainerOp::BytesIsEmpty(_) => VclTerm::Container {
+                                op: VclContainerOp::BytesIsEmpty {
+                                    bytes: Box::new(va),
+                                },
+                                origin: origin.clone(),
+                            },
+                            TypedContainerOp::BytesToList(_) => VclTerm::Container {
+                                op: VclContainerOp::BytesToList {
+                                    bytes: Box::new(va),
+                                },
+                                origin: origin.clone(),
+                            },
+                            TypedContainerOp::BytesFromList(_) => VclTerm::Container {
+                                op: VclContainerOp::BytesFromList { list: Box::new(va) },
+                                origin: origin.clone(),
+                            },
                             _ => unreachable!(),
                         };
                         this.finish_step_value(
@@ -5735,7 +5924,8 @@ impl<'a> LowerBuilder<'a> {
                 | TypedContainerOp::ListPush { list: a, elem: b }
                 | TypedContainerOp::MapContains { map: a, key: b }
                 | TypedContainerOp::MapGet { map: a, key: b }
-                | TypedContainerOp::MapRemove { map: a, key: b } => self
+                | TypedContainerOp::MapRemove { map: a, key: b }
+                | TypedContainerOp::BytesGet { bytes: a, index: b } => self
                     .eval_subexpr_list_and_then(
                         &[a.as_ref(), b.as_ref()],
                         var_map,
@@ -5775,6 +5965,10 @@ impl<'a> LowerBuilder<'a> {
                                     map: Box::new(va),
                                     key: Box::new(vb),
                                 },
+                                TypedContainerOp::BytesGet { .. } => VclContainerOp::BytesGet {
+                                    bytes: Box::new(va),
+                                    index: Box::new(vb),
+                                },
                                 _ => unreachable!(),
                             };
                             this.finish_step_value(
@@ -5782,6 +5976,36 @@ impl<'a> LowerBuilder<'a> {
                                 val_ty,
                                 VclTerm::Container {
                                     op,
+                                    origin: origin.clone(),
+                                },
+                                state_vars,
+                                &payload_ty,
+                                next_map,
+                                ret_ctx,
+                            )
+                        },
+                    ),
+                TypedContainerOp::BytesSlice { bytes, start, end } => self
+                    .eval_subexpr_list_and_then(
+                        &[bytes.as_ref(), start.as_ref(), end.as_ref()],
+                        var_map,
+                        mut_locals,
+                        ret_ctx,
+                        StepTarget::Step(&payload_ty),
+                        |this, vals, next_map| {
+                            let mut it = vals.into_iter();
+                            let vb = it.next().unwrap();
+                            let vs = it.next().unwrap();
+                            let ve = it.next().unwrap();
+                            this.finish_step_value(
+                                expr,
+                                val_ty,
+                                VclTerm::Container {
+                                    op: VclContainerOp::BytesSlice {
+                                        bytes: Box::new(vb),
+                                        start: Box::new(vs),
+                                        end: Box::new(ve),
+                                    },
                                     origin: origin.clone(),
                                 },
                                 state_vars,
@@ -6065,8 +6289,42 @@ impl<'a> LowerBuilder<'a> {
                     )
                 },
             ),
+            TypedExprKind::IntCast {
+                expr: inner,
+                from_ty,
+                to_ty,
+                checked,
+            } => self.eval_subexpr_and_then(
+                inner,
+                var_map,
+                mut_locals,
+                ret_ctx,
+                StepTarget::Step(&payload_ty),
+                |this, v, next_map| {
+                    let term = VclTerm::IntCast {
+                        expr: Box::new(v),
+                        from_ty: lower_val_type(from_ty),
+                        to_ty: lower_val_type(to_ty),
+                        checked: *checked,
+                        origin: origin.clone(),
+                    };
+                    this.finish_step_value(
+                        expr,
+                        val_ty,
+                        term,
+                        state_vars,
+                        &payload_ty,
+                        next_map,
+                        ret_ctx,
+                    )
+                },
+            ),
             TypedExprKind::IntLit(_)
+            | TypedExprKind::I64Lit(_)
             | TypedExprKind::U64Lit(_)
+            | TypedExprKind::U32Lit(_)
+            | TypedExprKind::U8Lit(_)
+            | TypedExprKind::BytesLit(_)
             | TypedExprKind::BoolLit(_)
             | TypedExprKind::Local { .. }
             | TypedExprKind::OptionNone { .. }
@@ -7502,7 +7760,11 @@ fn pack_val_step_payload(
 fn expr_may_return(expr: &SirExpr) -> bool {
     match &expr.kind {
         TypedExprKind::IntLit(_)
+        | TypedExprKind::I64Lit(_)
         | TypedExprKind::U64Lit(_)
+        | TypedExprKind::U32Lit(_)
+        | TypedExprKind::U8Lit(_)
+        | TypedExprKind::BytesLit(_)
         | TypedExprKind::BoolLit(_)
         | TypedExprKind::Local { .. }
         | TypedExprKind::OptionNone { .. } => false,
@@ -7519,7 +7781,8 @@ fn expr_may_return(expr: &SirExpr) -> bool {
         | TypedExprKind::Unary { expr: inner, .. }
         | TypedExprKind::CheckedCheck { expr: inner, .. }
         | TypedExprKind::CheckedFromProved { expr: inner, .. }
-        | TypedExprKind::CheckedValue { expr: inner, .. } => expr_may_return(inner),
+        | TypedExprKind::CheckedValue { expr: inner, .. }
+        | TypedExprKind::IntCast { expr: inner, .. } => expr_may_return(inner),
         TypedExprKind::EnumLit { payload, .. } => payload.as_deref().is_some_and(expr_may_return),
         TypedExprKind::Binary { lhs, rhs, .. } => expr_may_return(lhs) || expr_may_return(rhs),
         TypedExprKind::If {
@@ -7545,6 +7808,10 @@ fn expr_may_return(expr: &SirExpr) -> bool {
             | TypedContainerOp::MapLen(a)
             | TypedContainerOp::MapKeys(a)
             | TypedContainerOp::MapValues(a)
+            | TypedContainerOp::BytesLen(a)
+            | TypedContainerOp::BytesIsEmpty(a)
+            | TypedContainerOp::BytesToList(a)
+            | TypedContainerOp::BytesFromList(a)
             | TypedContainerOp::ListMap { list: a, .. }
             | TypedContainerOp::ListFilter { list: a, .. }
             | TypedContainerOp::MapMapValues { map: a, .. } => expr_may_return(a),
@@ -7554,12 +7821,16 @@ fn expr_may_return(expr: &SirExpr) -> bool {
             | TypedContainerOp::MapContains { map: a, key: b }
             | TypedContainerOp::MapGet { map: a, key: b }
             | TypedContainerOp::MapRemove { map: a, key: b }
+            | TypedContainerOp::BytesGet { bytes: a, index: b }
             | TypedContainerOp::ListFold {
                 list: a, init: b, ..
             } => expr_may_return(a) || expr_may_return(b),
-            TypedContainerOp::MapInsert { map, key, val } => {
-                expr_may_return(map) || expr_may_return(key) || expr_may_return(val)
-            }
+            TypedContainerOp::MapInsert { map, key, val }
+            | TypedContainerOp::BytesSlice {
+                bytes: map,
+                start: key,
+                end: val,
+            } => expr_may_return(map) || expr_may_return(key) || expr_may_return(val),
         },
         TypedExprKind::Quantifier { coll, .. } => expr_may_return(coll),
         TypedExprKind::Block { stmts, tail } => {
@@ -7677,7 +7948,11 @@ fn collect_all_locals_in_stmts(stmts: &[TypedStmt], out: &mut BTreeSet<u32>) {
 fn collect_all_locals_in_expr(expr: &SirExpr, out: &mut BTreeSet<u32>) {
     match &expr.kind {
         TypedExprKind::IntLit(_)
+        | TypedExprKind::I64Lit(_)
         | TypedExprKind::U64Lit(_)
+        | TypedExprKind::U32Lit(_)
+        | TypedExprKind::U8Lit(_)
+        | TypedExprKind::BytesLit(_)
         | TypedExprKind::BoolLit(_)
         | TypedExprKind::OptionNone { .. } => {}
         TypedExprKind::Local { id, .. } => {
@@ -7703,6 +7978,7 @@ fn collect_all_locals_in_expr(expr: &SirExpr, out: &mut BTreeSet<u32>) {
         | TypedExprKind::CheckedCheck { expr: inner, .. }
         | TypedExprKind::CheckedFromProved { expr: inner, .. }
         | TypedExprKind::CheckedValue { expr: inner, .. }
+        | TypedExprKind::IntCast { expr: inner, .. }
         | TypedExprKind::Return { value: inner } => {
             collect_all_locals_in_expr(inner, out);
         }
@@ -7750,17 +8026,27 @@ fn collect_all_locals_in_expr(expr: &SirExpr, out: &mut BTreeSet<u32>) {
             | TypedContainerOp::ListSumInt(a)
             | TypedContainerOp::MapLen(a)
             | TypedContainerOp::MapKeys(a)
-            | TypedContainerOp::MapValues(a) => collect_all_locals_in_expr(a, out),
+            | TypedContainerOp::MapValues(a)
+            | TypedContainerOp::BytesLen(a)
+            | TypedContainerOp::BytesIsEmpty(a)
+            | TypedContainerOp::BytesToList(a)
+            | TypedContainerOp::BytesFromList(a) => collect_all_locals_in_expr(a, out),
             TypedContainerOp::ListGet { list: a, index: b }
             | TypedContainerOp::ListContains { list: a, elem: b }
             | TypedContainerOp::ListPush { list: a, elem: b }
             | TypedContainerOp::MapContains { map: a, key: b }
             | TypedContainerOp::MapGet { map: a, key: b }
-            | TypedContainerOp::MapRemove { map: a, key: b } => {
+            | TypedContainerOp::MapRemove { map: a, key: b }
+            | TypedContainerOp::BytesGet { bytes: a, index: b } => {
                 collect_all_locals_in_expr(a, out);
                 collect_all_locals_in_expr(b, out);
             }
-            TypedContainerOp::MapInsert { map, key, val } => {
+            TypedContainerOp::MapInsert { map, key, val }
+            | TypedContainerOp::BytesSlice {
+                bytes: map,
+                start: key,
+                end: val,
+            } => {
                 collect_all_locals_in_expr(map, out);
                 collect_all_locals_in_expr(key, out);
                 collect_all_locals_in_expr(val, out);
@@ -7869,7 +8155,8 @@ fn collect_vcl_vars_in_term(root: &VclTerm, out: &mut BTreeSet<u32>) {
             | VclTerm::StepContinue { state: expr, .. }
             | VclTerm::CheckedCheck { expr, .. }
             | VclTerm::CheckedFromProved { expr, .. }
-            | VclTerm::CheckedValue { expr, .. } => stack.push(expr),
+            | VclTerm::CheckedValue { expr, .. }
+            | VclTerm::IntCast { expr, .. } => stack.push(expr),
             VclTerm::Binary { lhs, rhs, .. }
             | VclTerm::ListCons {
                 head: lhs,
@@ -7930,18 +8217,28 @@ fn collect_vcl_vars_in_term(root: &VclTerm, out: &mut BTreeSet<u32>) {
                 | VclContainerOp::ListSumInt { list: a }
                 | VclContainerOp::MapLen { map: a }
                 | VclContainerOp::MapKeys { map: a }
-                | VclContainerOp::MapValues { map: a } => stack.push(a),
+                | VclContainerOp::MapValues { map: a }
+                | VclContainerOp::BytesLen { bytes: a }
+                | VclContainerOp::BytesIsEmpty { bytes: a }
+                | VclContainerOp::BytesToList { bytes: a }
+                | VclContainerOp::BytesFromList { list: a } => stack.push(a),
                 VclContainerOp::ListGet { list: a, index: b }
                 | VclContainerOp::ListContains { list: a, elem: b }
                 | VclContainerOp::ListPush { list: a, elem: b }
                 | VclContainerOp::ListConcat { lhs: a, rhs: b }
                 | VclContainerOp::MapContains { map: a, key: b }
                 | VclContainerOp::MapGet { map: a, key: b }
-                | VclContainerOp::MapRemove { map: a, key: b } => {
+                | VclContainerOp::MapRemove { map: a, key: b }
+                | VclContainerOp::BytesGet { bytes: a, index: b } => {
                     stack.push(a);
                     stack.push(b);
                 }
-                VclContainerOp::MapSet { map, key, val } => {
+                VclContainerOp::MapSet { map, key, val }
+                | VclContainerOp::BytesSlice {
+                    bytes: map,
+                    start: key,
+                    end: val,
+                } => {
                     stack.push(map);
                     stack.push(key);
                     stack.push(val);
@@ -8076,7 +8373,11 @@ fn collect_pattern_locals(pat: &TypedPattern, out: &mut BTreeSet<LocalId>) {
         TypedPattern::Wildcard(_)
         | TypedPattern::BoolLit(_, _)
         | TypedPattern::IntLit(_, _)
+        | TypedPattern::I64Lit(_, _)
         | TypedPattern::U64Lit(_, _)
+        | TypedPattern::U32Lit(_, _)
+        | TypedPattern::U8Lit(_, _)
+        | TypedPattern::BytesLit(_, _)
         | TypedPattern::OptionNone(_) => {}
         TypedPattern::Bind { id, .. } => {
             out.insert(*id);
@@ -8127,7 +8428,11 @@ fn collect_assigned_locals_expr(
 ) {
     match &expr.kind {
         TypedExprKind::IntLit(_)
+        | TypedExprKind::I64Lit(_)
         | TypedExprKind::U64Lit(_)
+        | TypedExprKind::U32Lit(_)
+        | TypedExprKind::U8Lit(_)
+        | TypedExprKind::BytesLit(_)
         | TypedExprKind::BoolLit(_)
         | TypedExprKind::Local { .. }
         | TypedExprKind::OptionNone { .. } => {}
@@ -8151,6 +8456,7 @@ fn collect_assigned_locals_expr(
         | TypedExprKind::CheckedCheck { expr: inner, .. }
         | TypedExprKind::CheckedFromProved { expr: inner, .. }
         | TypedExprKind::CheckedValue { expr: inner, .. }
+        | TypedExprKind::IntCast { expr: inner, .. }
         | TypedExprKind::Return { value: inner } => {
             collect_assigned_locals_expr(inner, candidate_muts, out);
         }
@@ -8200,7 +8506,11 @@ fn collect_assigned_locals_expr(
             | TypedContainerOp::ListSumInt(a)
             | TypedContainerOp::MapLen(a)
             | TypedContainerOp::MapKeys(a)
-            | TypedContainerOp::MapValues(a) => {
+            | TypedContainerOp::MapValues(a)
+            | TypedContainerOp::BytesLen(a)
+            | TypedContainerOp::BytesIsEmpty(a)
+            | TypedContainerOp::BytesToList(a)
+            | TypedContainerOp::BytesFromList(a) => {
                 collect_assigned_locals_expr(a, candidate_muts, out);
             }
             TypedContainerOp::ListGet { list: a, index: b }
@@ -8208,11 +8518,17 @@ fn collect_assigned_locals_expr(
             | TypedContainerOp::ListPush { list: a, elem: b }
             | TypedContainerOp::MapContains { map: a, key: b }
             | TypedContainerOp::MapGet { map: a, key: b }
-            | TypedContainerOp::MapRemove { map: a, key: b } => {
+            | TypedContainerOp::MapRemove { map: a, key: b }
+            | TypedContainerOp::BytesGet { bytes: a, index: b } => {
                 collect_assigned_locals_expr(a, candidate_muts, out);
                 collect_assigned_locals_expr(b, candidate_muts, out);
             }
-            TypedContainerOp::MapInsert { map, key, val } => {
+            TypedContainerOp::MapInsert { map, key, val }
+            | TypedContainerOp::BytesSlice {
+                bytes: map,
+                start: key,
+                end: val,
+            } => {
                 collect_assigned_locals_expr(map, candidate_muts, out);
                 collect_assigned_locals_expr(key, candidate_muts, out);
                 collect_assigned_locals_expr(val, candidate_muts, out);
@@ -8248,7 +8564,11 @@ fn collect_free_in_expr(
 ) {
     match &expr.kind {
         TypedExprKind::IntLit(_)
+        | TypedExprKind::I64Lit(_)
         | TypedExprKind::U64Lit(_)
+        | TypedExprKind::U32Lit(_)
+        | TypedExprKind::U8Lit(_)
+        | TypedExprKind::BytesLit(_)
         | TypedExprKind::BoolLit(_)
         | TypedExprKind::OptionNone { .. } => {}
         TypedExprKind::Local { id, .. } => {
@@ -8275,7 +8595,8 @@ fn collect_free_in_expr(
         | TypedExprKind::Unary { expr: inner, .. }
         | TypedExprKind::CheckedCheck { expr: inner, .. }
         | TypedExprKind::CheckedFromProved { expr: inner, .. }
-        | TypedExprKind::CheckedValue { expr: inner, .. } => {
+        | TypedExprKind::CheckedValue { expr: inner, .. }
+        | TypedExprKind::IntCast { expr: inner, .. } => {
             collect_free_in_expr(inner, bound, inout_pack_locals, free_out);
         }
         TypedExprKind::Return { value: inner } => {
@@ -8328,7 +8649,11 @@ fn collect_free_in_expr(
             | TypedContainerOp::ListSumInt(a)
             | TypedContainerOp::MapLen(a)
             | TypedContainerOp::MapKeys(a)
-            | TypedContainerOp::MapValues(a) => {
+            | TypedContainerOp::MapValues(a)
+            | TypedContainerOp::BytesLen(a)
+            | TypedContainerOp::BytesIsEmpty(a)
+            | TypedContainerOp::BytesToList(a)
+            | TypedContainerOp::BytesFromList(a) => {
                 collect_free_in_expr(a, bound, inout_pack_locals, free_out);
             }
             TypedContainerOp::ListGet { list: a, index: b }
@@ -8336,11 +8661,17 @@ fn collect_free_in_expr(
             | TypedContainerOp::ListPush { list: a, elem: b }
             | TypedContainerOp::MapContains { map: a, key: b }
             | TypedContainerOp::MapGet { map: a, key: b }
-            | TypedContainerOp::MapRemove { map: a, key: b } => {
+            | TypedContainerOp::MapRemove { map: a, key: b }
+            | TypedContainerOp::BytesGet { bytes: a, index: b } => {
                 collect_free_in_expr(a, bound, inout_pack_locals, free_out);
                 collect_free_in_expr(b, bound, inout_pack_locals, free_out);
             }
-            TypedContainerOp::MapInsert { map, key, val } => {
+            TypedContainerOp::MapInsert { map, key, val }
+            | TypedContainerOp::BytesSlice {
+                bytes: map,
+                start: key,
+                end: val,
+            } => {
                 collect_free_in_expr(map, bound, inout_pack_locals, free_out);
                 collect_free_in_expr(key, bound, inout_pack_locals, free_out);
                 collect_free_in_expr(val, bound, inout_pack_locals, free_out);
@@ -8473,7 +8804,8 @@ fn count_free_var_uses_in_vcl_term(root: &VclTerm, target: VarId) -> usize {
             | VclTerm::StepReturn { value: expr, .. }
             | VclTerm::CheckedCheck { expr, .. }
             | VclTerm::CheckedFromProved { expr, .. }
-            | VclTerm::CheckedValue { expr, .. } => stack.push(expr),
+            | VclTerm::CheckedValue { expr, .. }
+            | VclTerm::IntCast { expr, .. } => stack.push(expr),
             VclTerm::Binary { lhs, rhs, .. }
             | VclTerm::ListCons {
                 head: lhs,
@@ -8530,18 +8862,28 @@ fn count_free_var_uses_in_vcl_term(root: &VclTerm, target: VarId) -> usize {
                 | VclContainerOp::ListSumInt { list: a }
                 | VclContainerOp::MapLen { map: a }
                 | VclContainerOp::MapKeys { map: a }
-                | VclContainerOp::MapValues { map: a } => stack.push(a),
+                | VclContainerOp::MapValues { map: a }
+                | VclContainerOp::BytesLen { bytes: a }
+                | VclContainerOp::BytesIsEmpty { bytes: a }
+                | VclContainerOp::BytesToList { bytes: a }
+                | VclContainerOp::BytesFromList { list: a } => stack.push(a),
                 VclContainerOp::ListConcat { lhs: a, rhs: b }
                 | VclContainerOp::ListGet { list: a, index: b }
                 | VclContainerOp::ListContains { list: a, elem: b }
                 | VclContainerOp::ListPush { list: a, elem: b }
                 | VclContainerOp::MapContains { map: a, key: b }
                 | VclContainerOp::MapGet { map: a, key: b }
-                | VclContainerOp::MapRemove { map: a, key: b } => {
+                | VclContainerOp::MapRemove { map: a, key: b }
+                | VclContainerOp::BytesGet { bytes: a, index: b } => {
                     stack.push(a);
                     stack.push(b);
                 }
-                VclContainerOp::MapSet { map, key, val } => {
+                VclContainerOp::MapSet { map, key, val }
+                | VclContainerOp::BytesSlice {
+                    bytes: map,
+                    start: key,
+                    end: val,
+                } => {
                     stack.push(map);
                     stack.push(key);
                     stack.push(val);

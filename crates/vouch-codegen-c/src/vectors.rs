@@ -262,7 +262,32 @@ impl VectorEmitter<'_> {
         match (val, ty) {
             (SirValue::Bool(b), ValType::Bool) => Ok(if *b { "true" } else { "false" }.to_string()),
             (SirValue::U64(u), ValType::U64) => Ok(format!("{u}ULL")),
+            (SirValue::U32(u), ValType::U32) => Ok(format!("UINT32_C({u})")),
+            (SirValue::U8(u), ValType::U8) => Ok(format!("(uint8_t){u}u")),
+            (SirValue::I64(n), ValType::I64) => {
+                format_i64_literal(&num_bigint::BigInt::from(*n), context)
+            }
             (SirValue::Int(n), ValType::Int) => format_i64_literal(n, context),
+            (SirValue::Bytes(bs), ValType::Bytes) => {
+                if bs.is_empty() {
+                    return Ok("{ .data = NULL, .len = (size_t)0u }".to_string());
+                }
+                let vec_name = self.alloc_vec_name();
+                let _ = writeln!(
+                    self.hoisted_arrays,
+                    "VOUCH_C11_UNUSED static const uint8_t {vec_name}[{}] = {{",
+                    bs.len()
+                );
+                for (idx, b) in bs.iter().enumerate() {
+                    let comma = if idx + 1 < bs.len() { "," } else { "" };
+                    let _ = writeln!(self.hoisted_arrays, "    (uint8_t)0x{b:02x}u{comma}");
+                }
+                self.hoisted_arrays.push_str("};\n\n");
+                Ok(format!(
+                    "{{ .data = {vec_name}, .len = (size_t){}u }}",
+                    bs.len()
+                ))
+            }
             (SirValue::Tuple(vs), ValType::Tuple(ts)) => {
                 if vs.len() != ts.len() {
                     return Err(C11ExportError::TypeValueMismatch {

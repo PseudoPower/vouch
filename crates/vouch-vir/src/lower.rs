@@ -546,6 +546,10 @@ fn collect_checked_preds_in_type(ty: &ValType, owner: &str, out: &mut Vec<(Strin
         ValType::Bool
         | ValType::Int
         | ValType::U64
+        | ValType::I64
+        | ValType::U32
+        | ValType::U8
+        | ValType::Bytes
         | ValType::Struct(_, _)
         | ValType::Enum(_, _) => {}
         ValType::Tuple(ts) => {
@@ -580,7 +584,11 @@ fn collect_checked_preds_in_pattern(
         TypedPattern::Wildcard(_)
         | TypedPattern::BoolLit(_, _)
         | TypedPattern::IntLit(_, _)
+        | TypedPattern::I64Lit(_, _)
         | TypedPattern::U64Lit(_, _)
+        | TypedPattern::U32Lit(_, _)
+        | TypedPattern::U8Lit(_, _)
+        | TypedPattern::BytesLit(_, _)
         | TypedPattern::OptionNone(_) => {}
         TypedPattern::Bind { ty, .. } => collect_checked_preds_in_type(ty, owner, out),
         TypedPattern::Tuple(ps, _) => {
@@ -637,9 +645,23 @@ fn collect_checked_preds_in_expr(
     }
     match &expr.kind {
         TypedExprKind::IntLit(_)
+        | TypedExprKind::I64Lit(_)
         | TypedExprKind::U64Lit(_)
+        | TypedExprKind::U32Lit(_)
+        | TypedExprKind::U8Lit(_)
+        | TypedExprKind::BytesLit(_)
         | TypedExprKind::BoolLit(_)
         | TypedExprKind::Local { .. } => {}
+        TypedExprKind::IntCast {
+            expr: inner,
+            from_ty,
+            to_ty,
+            ..
+        } => {
+            collect_checked_preds_in_type(from_ty, owner, out);
+            collect_checked_preds_in_type(to_ty, owner, out);
+            collect_checked_preds_in_expr(inner, owner, out);
+        }
         TypedExprKind::OptionNone { elem_ty } => collect_checked_preds_in_type(elem_ty, owner, out),
         TypedExprKind::OptionSome { elem_ty, value } => {
             collect_checked_preds_in_type(elem_ty, owner, out);
@@ -713,22 +735,36 @@ fn collect_checked_preds_in_expr(
             TypedContainerOp::ListLen(a)
             | TypedContainerOp::ListIsEmpty(a)
             | TypedContainerOp::ListSumInt(a)
+            | TypedContainerOp::BytesLen(a)
+            | TypedContainerOp::BytesIsEmpty(a)
+            | TypedContainerOp::BytesToList(a)
+            | TypedContainerOp::BytesFromList(a)
             | TypedContainerOp::MapLen(a)
             | TypedContainerOp::MapKeys(a)
             | TypedContainerOp::MapValues(a) => collect_checked_preds_in_expr(a, owner, out),
             TypedContainerOp::ListGet { list: a, index: b }
             | TypedContainerOp::ListContains { list: a, elem: b }
             | TypedContainerOp::ListPush { list: a, elem: b }
+            | TypedContainerOp::BytesGet { bytes: a, index: b }
             | TypedContainerOp::MapContains { map: a, key: b }
             | TypedContainerOp::MapGet { map: a, key: b }
             | TypedContainerOp::MapRemove { map: a, key: b } => {
                 collect_checked_preds_in_expr(a, owner, out);
                 collect_checked_preds_in_expr(b, owner, out);
             }
-            TypedContainerOp::MapInsert { map, key, val } => {
-                collect_checked_preds_in_expr(map, owner, out);
-                collect_checked_preds_in_expr(key, owner, out);
-                collect_checked_preds_in_expr(val, owner, out);
+            TypedContainerOp::BytesSlice {
+                bytes: a,
+                start: b,
+                end: c,
+            }
+            | TypedContainerOp::MapInsert {
+                map: a,
+                key: b,
+                val: c,
+            } => {
+                collect_checked_preds_in_expr(a, owner, out);
+                collect_checked_preds_in_expr(b, owner, out);
+                collect_checked_preds_in_expr(c, owner, out);
             }
             TypedContainerOp::ListMap { list, param, body }
             | TypedContainerOp::ListFilter { list, param, body } => {
@@ -818,7 +854,11 @@ fn collect_callees_and_preds_in_expr(expr: &TypedExpr, out: &mut Vec<(FnId, Stri
 fn collect_direct_fn_callees_in_expr(expr: &TypedExpr, out: &mut Vec<(FnId, String)>) {
     match &expr.kind {
         TypedExprKind::IntLit(_)
+        | TypedExprKind::I64Lit(_)
         | TypedExprKind::U64Lit(_)
+        | TypedExprKind::U32Lit(_)
+        | TypedExprKind::U8Lit(_)
+        | TypedExprKind::BytesLit(_)
         | TypedExprKind::BoolLit(_)
         | TypedExprKind::Local { .. }
         | TypedExprKind::OptionNone { .. } => {}
@@ -839,6 +879,7 @@ fn collect_direct_fn_callees_in_expr(expr: &TypedExpr, out: &mut Vec<(FnId, Stri
         | TypedExprKind::OptionSome { value: inner, .. }
         | TypedExprKind::FieldProj { base: inner, .. }
         | TypedExprKind::Unary { expr: inner, .. }
+        | TypedExprKind::IntCast { expr: inner, .. }
         | TypedExprKind::Return { value: inner }
         | TypedExprKind::CheckedCheck { expr: inner, .. }
         | TypedExprKind::CheckedFromProved { expr: inner, .. }
@@ -891,22 +932,36 @@ fn collect_direct_fn_callees_in_expr(expr: &TypedExpr, out: &mut Vec<(FnId, Stri
             TypedContainerOp::ListLen(a)
             | TypedContainerOp::ListIsEmpty(a)
             | TypedContainerOp::ListSumInt(a)
+            | TypedContainerOp::BytesLen(a)
+            | TypedContainerOp::BytesIsEmpty(a)
+            | TypedContainerOp::BytesToList(a)
+            | TypedContainerOp::BytesFromList(a)
             | TypedContainerOp::MapLen(a)
             | TypedContainerOp::MapKeys(a)
             | TypedContainerOp::MapValues(a) => collect_direct_fn_callees_in_expr(a, out),
             TypedContainerOp::ListGet { list: a, index: b }
             | TypedContainerOp::ListContains { list: a, elem: b }
             | TypedContainerOp::ListPush { list: a, elem: b }
+            | TypedContainerOp::BytesGet { bytes: a, index: b }
             | TypedContainerOp::MapContains { map: a, key: b }
             | TypedContainerOp::MapGet { map: a, key: b }
             | TypedContainerOp::MapRemove { map: a, key: b } => {
                 collect_direct_fn_callees_in_expr(a, out);
                 collect_direct_fn_callees_in_expr(b, out);
             }
-            TypedContainerOp::MapInsert { map, key, val } => {
-                collect_direct_fn_callees_in_expr(map, out);
-                collect_direct_fn_callees_in_expr(key, out);
-                collect_direct_fn_callees_in_expr(val, out);
+            TypedContainerOp::BytesSlice {
+                bytes: a,
+                start: b,
+                end: c,
+            }
+            | TypedContainerOp::MapInsert {
+                map: a,
+                key: b,
+                val: c,
+            } => {
+                collect_direct_fn_callees_in_expr(a, out);
+                collect_direct_fn_callees_in_expr(b, out);
+                collect_direct_fn_callees_in_expr(c, out);
             }
             TypedContainerOp::ListMap { list, body, .. }
             | TypedContainerOp::ListFilter { list, body, .. } => {
@@ -970,7 +1025,11 @@ fn lower_type(
     match ty {
         ValType::Bool => Ok(VirType::Bool),
         ValType::Int => Ok(VirType::big_int()),
+        ValType::I64 => Ok(VirType::i64()),
         ValType::U64 => Ok(VirType::u64()),
+        ValType::U32 => Ok(VirType::u32()),
+        ValType::U8 => Ok(VirType::u8()),
+        ValType::Bytes => Ok(VirType::Bytes),
         ValType::Tuple(ts) => {
             if ts.is_empty() {
                 Ok(VirType::Unit)
@@ -1510,6 +1569,15 @@ impl<'a, 'r> FnLowerer<'a, 'r> {
                             body: vir_body,
                         })
                     }
+                    ValType::Bytes => {
+                        let elem_pat = self.lower_pattern(pattern)?;
+                        let vir_body = self.lower_stmts(body)?;
+                        Ok(VirStmt::ForBytes {
+                            elem_pat,
+                            bytes: vir_iter,
+                            body: vir_body,
+                        })
+                    }
                     ValType::Map(_, _) => match pattern {
                         TypedPattern::Tuple(ps, _) if ps.len() == 2 => {
                             let key_pat = self.lower_pattern(&ps[0])?;
@@ -1580,7 +1648,11 @@ impl<'a, 'r> FnLowerer<'a, 'r> {
             }
             TypedPattern::BoolLit(b, _) => Ok(VirPattern::BoolLit(*b)),
             TypedPattern::IntLit(n, _) => Ok(VirPattern::from_bigint(n)),
+            TypedPattern::I64Lit(i, _) => Ok(VirPattern::I64Lit(*i)),
             TypedPattern::U64Lit(u, _) => Ok(VirPattern::U64Lit(*u)),
+            TypedPattern::U32Lit(u, _) => Ok(VirPattern::U32Lit(*u)),
+            TypedPattern::U8Lit(u, _) => Ok(VirPattern::U8Lit(*u)),
+            TypedPattern::BytesLit(bs, _) => Ok(VirPattern::BytesLit(bs.clone())),
             TypedPattern::Tuple(ps, _) => {
                 let mut lowered = Vec::with_capacity(ps.len());
                 for p in ps {
@@ -1624,8 +1696,23 @@ impl<'a, 'r> FnLowerer<'a, 'r> {
     fn lower_expr(&mut self, expr: &TypedExpr) -> Result<VirExpr, VirLowerError> {
         match &expr.kind {
             TypedExprKind::IntLit(n) => Ok(VirExpr::from_bigint(n)),
+            TypedExprKind::I64Lit(i) => Ok(VirExpr::I64Lit(*i)),
             TypedExprKind::U64Lit(u) => Ok(VirExpr::U64Lit(*u)),
+            TypedExprKind::U32Lit(u) => Ok(VirExpr::U32Lit(*u)),
+            TypedExprKind::U8Lit(u) => Ok(VirExpr::U8Lit(*u)),
+            TypedExprKind::BytesLit(bs) => Ok(VirExpr::BytesLit(bs.clone())),
             TypedExprKind::BoolLit(b) => Ok(VirExpr::BoolLit(*b)),
+            TypedExprKind::IntCast {
+                expr: inner,
+                from_ty,
+                to_ty,
+                checked,
+            } => Ok(VirExpr::IntCast {
+                from_ty: self.lower_val_type(from_ty)?,
+                to_ty: self.lower_val_type(to_ty)?,
+                checked: *checked,
+                expr: Box::new(self.lower_expr(inner)?),
+            }),
             TypedExprKind::Local { id, name } => {
                 if let Some(orig_param_name) = self.old_local_to_param_name.get(id) {
                     return Ok(VirExpr::OldBase(orig_param_name.clone()));
@@ -2062,6 +2149,27 @@ impl<'a, 'r> FnLowerer<'a, 'r> {
         cop: &TypedContainerOp,
     ) -> Result<VirContainerOp, VirLowerError> {
         match cop {
+            TypedContainerOp::BytesLen(bytes) => {
+                Ok(VirContainerOp::BytesLen(Box::new(self.lower_expr(bytes)?)))
+            }
+            TypedContainerOp::BytesIsEmpty(bytes) => Ok(VirContainerOp::BytesIsEmpty(Box::new(
+                self.lower_expr(bytes)?,
+            ))),
+            TypedContainerOp::BytesGet { bytes, index } => Ok(VirContainerOp::BytesGet {
+                bytes: Box::new(self.lower_expr(bytes)?),
+                index: Box::new(self.lower_expr(index)?),
+            }),
+            TypedContainerOp::BytesSlice { bytes, start, end } => Ok(VirContainerOp::BytesSlice {
+                bytes: Box::new(self.lower_expr(bytes)?),
+                start: Box::new(self.lower_expr(start)?),
+                end: Box::new(self.lower_expr(end)?),
+            }),
+            TypedContainerOp::BytesToList(bytes) => Ok(VirContainerOp::BytesToList(Box::new(
+                self.lower_expr(bytes)?,
+            ))),
+            TypedContainerOp::BytesFromList(list) => Ok(VirContainerOp::BytesFromList(Box::new(
+                self.lower_expr(list)?,
+            ))),
             TypedContainerOp::ListLen(list) => {
                 Ok(VirContainerOp::ListLen(Box::new(self.lower_expr(list)?)))
             }
@@ -2210,6 +2318,16 @@ impl<'a, 'r> FnLowerer<'a, 'r> {
                 VirStmt::ForList {
                     elem_pat,
                     list: vir_coll,
+                    body: vec![check_stmt],
+                }
+            }
+            ValType::Bytes => {
+                let elem_pat = self.lower_pattern(pattern)?;
+                let vir_body = self.lower_expr(body)?;
+                let check_stmt = build_quantifier_check(kind, &acc_name, vir_body);
+                VirStmt::ForBytes {
+                    elem_pat,
+                    bytes: vir_coll,
                     body: vec![check_stmt],
                 }
             }
@@ -2396,6 +2514,7 @@ mod tests {
                 }
             }
             VirExpr::Unary { expr: inner, .. }
+            | VirExpr::IntCast { expr: inner, .. }
             | VirExpr::TupleProj { tuple: inner, .. }
             | VirExpr::OptionSome(inner)
             | VirExpr::FieldAccess { base: inner, .. }
@@ -2434,18 +2553,29 @@ mod tests {
                 }
             }
             VirExpr::ContainerOp(op) => match op {
-                VirContainerOp::ListConcat { lhs, rhs } => {
+                VirContainerOp::BytesEmpty => {}
+                VirContainerOp::ListConcat { lhs, rhs } | VirContainerOp::BytesEq { lhs, rhs } => {
                     walk_expr_stmts(lhs, f);
                     walk_expr_stmts(rhs, f);
+                }
+                VirContainerOp::BytesSlice { bytes, start, end } => {
+                    walk_expr_stmts(bytes, f);
+                    walk_expr_stmts(start, f);
+                    walk_expr_stmts(end, f);
                 }
                 VirContainerOp::ListLen(a)
                 | VirContainerOp::ListIsEmpty(a)
                 | VirContainerOp::ListSumInt(a)
+                | VirContainerOp::BytesLen(a)
+                | VirContainerOp::BytesIsEmpty(a)
+                | VirContainerOp::BytesToList(a)
+                | VirContainerOp::BytesFromList(a)
                 | VirContainerOp::MapLen(a)
                 | VirContainerOp::MapIsEmpty(a)
                 | VirContainerOp::MapKeys(a)
                 | VirContainerOp::MapValues(a) => walk_expr_stmts(a, f),
                 VirContainerOp::ListGet { list: a, index: b }
+                | VirContainerOp::BytesGet { bytes: a, index: b }
                 | VirContainerOp::ListContains { list: a, elem: b }
                 | VirContainerOp::ListPush { list: a, elem: b }
                 | VirContainerOp::MapContains { map: a, key: b }
@@ -2480,8 +2610,11 @@ mod tests {
             | VirExpr::BoolLit(_)
             | VirExpr::IntLit(_)
             | VirExpr::U64Lit(_)
+            | VirExpr::U32Lit(_)
+            | VirExpr::U8Lit(_)
             | VirExpr::I64Lit(_)
             | VirExpr::I128Lit(_)
+            | VirExpr::BytesLit(_)
             | VirExpr::Var(_)
             | VirExpr::OldBase(_)
             | VirExpr::OptionNone { .. } => {}
@@ -2504,6 +2637,12 @@ mod tests {
                     walk_stmt(s, f);
                 }
             }
+            VirStmt::ForBytes { bytes, body, .. } => {
+                walk_expr_stmts(bytes, f);
+                for s in body {
+                    walk_stmt(s, f);
+                }
+            }
             VirStmt::ForMap { map, body, .. } => {
                 walk_expr_stmts(map, f);
                 for s in body {
@@ -2522,18 +2661,30 @@ mod tests {
                     return true;
                 }
                 match op {
-                    VirContainerOp::ListConcat { lhs, rhs } => {
+                    VirContainerOp::BytesEmpty => false,
+                    VirContainerOp::ListConcat { lhs, rhs }
+                    | VirContainerOp::BytesEq { lhs, rhs } => {
                         expr_contains_container_op(lhs, pred)
                             || expr_contains_container_op(rhs, pred)
+                    }
+                    VirContainerOp::BytesSlice { bytes, start, end } => {
+                        expr_contains_container_op(bytes, pred)
+                            || expr_contains_container_op(start, pred)
+                            || expr_contains_container_op(end, pred)
                     }
                     VirContainerOp::ListLen(a)
                     | VirContainerOp::ListIsEmpty(a)
                     | VirContainerOp::ListSumInt(a)
+                    | VirContainerOp::BytesLen(a)
+                    | VirContainerOp::BytesIsEmpty(a)
+                    | VirContainerOp::BytesToList(a)
+                    | VirContainerOp::BytesFromList(a)
                     | VirContainerOp::MapLen(a)
                     | VirContainerOp::MapIsEmpty(a)
                     | VirContainerOp::MapKeys(a)
                     | VirContainerOp::MapValues(a) => expr_contains_container_op(a, pred),
                     VirContainerOp::ListGet { list: a, index: b }
+                    | VirContainerOp::BytesGet { bytes: a, index: b }
                     | VirContainerOp::ListContains { list: a, elem: b }
                     | VirContainerOp::ListPush { list: a, elem: b }
                     | VirContainerOp::MapContains { map: a, key: b }
@@ -2591,6 +2742,7 @@ mod tests {
                     })
             }
             VirExpr::Unary { expr: inner, .. }
+            | VirExpr::IntCast { expr: inner, .. }
             | VirExpr::TupleProj { tuple: inner, .. }
             | VirExpr::OptionSome(inner)
             | VirExpr::FieldAccess { base: inner, .. }
@@ -2620,8 +2772,11 @@ mod tests {
             | VirExpr::BoolLit(_)
             | VirExpr::IntLit(_)
             | VirExpr::U64Lit(_)
+            | VirExpr::U32Lit(_)
+            | VirExpr::U8Lit(_)
             | VirExpr::I64Lit(_)
             | VirExpr::I128Lit(_)
+            | VirExpr::BytesLit(_)
             | VirExpr::Var(_)
             | VirExpr::OldBase(_)
             | VirExpr::OptionNone { .. } => false,
@@ -2640,6 +2795,10 @@ mod tests {
             VirStmt::ListPush { elem, .. } => expr_contains_container_op(elem, pred),
             VirStmt::ForList { list, body, .. } => {
                 expr_contains_container_op(list, pred)
+                    || body.iter().any(|s| stmt_contains_container_op(s, pred))
+            }
+            VirStmt::ForBytes { bytes, body, .. } => {
+                expr_contains_container_op(bytes, pred)
                     || body.iter().any(|s| stmt_contains_container_op(s, pred))
             }
             VirStmt::ForMap { map, body, .. } => {
@@ -3848,7 +4007,7 @@ pub total fn scale_u64(x: NonZeroU64, n: NonNegInt) -> u64 {
 "#;
 
         let vir = compile_and_lower_single("checked_vir.vch", src);
-        assert_eq!(vir.vir_version, "vir-s2-v1");
+        assert_eq!(vir.vir_version, "vir-s3-v0");
 
         // Reachability: all predicate functions (including `spec` body `is_nonzero_u64__body`)
         // must be lowered into `vir.functions`!

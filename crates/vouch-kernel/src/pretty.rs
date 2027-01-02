@@ -343,6 +343,42 @@ pub fn format_term(term: &VclTerm, env: &VclEnv, var_names: &BTreeMap<VarId, Str
                         work.push(FmtWork::Str(")"));
                         work.push(FmtWork::Term(map));
                     }
+                    VclContainerOp::BytesLen { bytes } => {
+                        out.push_str("bytes_len(");
+                        work.push(FmtWork::Str(")"));
+                        work.push(FmtWork::Term(bytes));
+                    }
+                    VclContainerOp::BytesIsEmpty { bytes } => {
+                        out.push_str("bytes_is_empty(");
+                        work.push(FmtWork::Str(")"));
+                        work.push(FmtWork::Term(bytes));
+                    }
+                    VclContainerOp::BytesGet { bytes, index } => {
+                        out.push_str("bytes_get(");
+                        work.push(FmtWork::Str(")"));
+                        work.push(FmtWork::Term(index));
+                        work.push(FmtWork::Str(", "));
+                        work.push(FmtWork::Term(bytes));
+                    }
+                    VclContainerOp::BytesSlice { bytes, start, end } => {
+                        out.push_str("bytes_slice(");
+                        work.push(FmtWork::Str(")"));
+                        work.push(FmtWork::Term(end));
+                        work.push(FmtWork::Str(", "));
+                        work.push(FmtWork::Term(start));
+                        work.push(FmtWork::Str(", "));
+                        work.push(FmtWork::Term(bytes));
+                    }
+                    VclContainerOp::BytesToList { bytes } => {
+                        out.push_str("bytes_to_list(");
+                        work.push(FmtWork::Str(")"));
+                        work.push(FmtWork::Term(bytes));
+                    }
+                    VclContainerOp::BytesFromList { list } => {
+                        out.push_str("bytes_from_list(");
+                        work.push(FmtWork::Str(")"));
+                        work.push(FmtWork::Term(list));
+                    }
                 },
                 VclTerm::FoldUntil {
                     coll,
@@ -436,6 +472,22 @@ pub fn format_term(term: &VclTerm, env: &VclEnv, var_names: &BTreeMap<VarId, Str
                 }
                 VclTerm::CheckedValue { expr, .. } => {
                     out.push_str("checked_value(");
+                    work.push(FmtWork::Str(")"));
+                    work.push(FmtWork::Term(expr));
+                }
+                VclTerm::IntCast {
+                    expr,
+                    from_ty,
+                    to_ty,
+                    checked,
+                    ..
+                } => {
+                    let prefix = if *checked { "try_to" } else { "to" };
+                    let suffix = match to_ty {
+                        VclType::Int => "int",
+                        _ => &to_ty.to_string(),
+                    };
+                    out.push_str(&format!("{from_ty}::{prefix}_{suffix}("));
                     work.push(FmtWork::Str(")"));
                     work.push(FmtWork::Term(expr));
                 }

@@ -292,6 +292,13 @@ fn eval_term_mut(
                 };
                 break match (op, v) {
                     (VclUnaryOp::Neg, VclValue::Int(n)) => Ok(VclValue::Int(-n)),
+                    (VclUnaryOp::Neg, VclValue::I64(n)) => n
+                        .checked_neg()
+                        .map(VclValue::I64)
+                        .ok_or_else(|| KernelError::StuckDomainError {
+                            op: "i64_neg",
+                            origin: origin.clone(),
+                        }),
                     (VclUnaryOp::Not, VclValue::Bool(b)) => Ok(VclValue::Bool(!b)),
                     (_, other) => Err(KernelError::TypeMismatch {
                         context: "unary evaluation".to_string(),
@@ -339,41 +346,6 @@ fn eval_term_mut(
                             Ok(VclValue::Int(a % b))
                         }
                     }
-                    (VclBinOp::Add, VclValue::U64(a), VclValue::U64(b)) => a
-                        .checked_add(b)
-                        .map(VclValue::U64)
-                        .ok_or_else(|| KernelError::StuckDomainError {
-                            op: "u64_add",
-                            origin: origin.clone(),
-                        }),
-                    (VclBinOp::Sub, VclValue::U64(a), VclValue::U64(b)) => a
-                        .checked_sub(b)
-                        .map(VclValue::U64)
-                        .ok_or_else(|| KernelError::StuckDomainError {
-                            op: "u64_sub",
-                            origin: origin.clone(),
-                        }),
-                    (VclBinOp::Mul, VclValue::U64(a), VclValue::U64(b)) => a
-                        .checked_mul(b)
-                        .map(VclValue::U64)
-                        .ok_or_else(|| KernelError::StuckDomainError {
-                            op: "u64_mul",
-                            origin: origin.clone(),
-                        }),
-                    (VclBinOp::Div, VclValue::U64(a), VclValue::U64(b)) => a
-                        .checked_div(b)
-                        .map(VclValue::U64)
-                        .ok_or_else(|| KernelError::StuckDomainError {
-                            op: "u64_div",
-                            origin: rhs.origin().cloned().or_else(|| origin.clone()),
-                        }),
-                    (VclBinOp::Mod, VclValue::U64(a), VclValue::U64(b)) => a
-                        .checked_rem(b)
-                        .map(VclValue::U64)
-                        .ok_or_else(|| KernelError::StuckDomainError {
-                            op: "u64_rem",
-                            origin: rhs.origin().cloned().or_else(|| origin.clone()),
-                        }),
                     (VclBinOp::Eq, a, b) => Ok(VclValue::Bool(a == b)),
                     (VclBinOp::Ne, a, b) => Ok(VclValue::Bool(a != b)),
                     (VclBinOp::Lt, VclValue::Int(a), VclValue::Int(b)) => Ok(VclValue::Bool(a < b)),
@@ -384,20 +356,15 @@ fn eval_term_mut(
                     (VclBinOp::Ge, VclValue::Int(a), VclValue::Int(b)) => {
                         Ok(VclValue::Bool(a >= b))
                     }
-                    (VclBinOp::Lt, VclValue::U64(a), VclValue::U64(b)) => Ok(VclValue::Bool(a < b)),
-                    (VclBinOp::Le, VclValue::U64(a), VclValue::U64(b)) => {
-                        Ok(VclValue::Bool(a <= b))
-                    }
-                    (VclBinOp::Gt, VclValue::U64(a), VclValue::U64(b)) => Ok(VclValue::Bool(a > b)),
-                    (VclBinOp::Ge, VclValue::U64(a), VclValue::U64(b)) => {
-                        Ok(VclValue::Bool(a >= b))
-                    }
-                    (_, l, r) => Err(KernelError::TypeMismatch {
-                        context: "binary evaluation".to_string(),
-                        expected: "compatible operands".to_string(),
-                        actual: format!("({}, {})", l.ty(), r.ty()),
-                        origin: origin.clone(),
-                    }),
+                    (_, l, r) => eval_fixed_binop(*op, &l, &r, rhs.origin(), origin)
+                        .unwrap_or_else(|| {
+                            Err(KernelError::TypeMismatch {
+                                context: "binary evaluation".to_string(),
+                                expected: "compatible operands".to_string(),
+                                actual: format!("({}, {})", l.ty(), r.ty()),
+                                origin: origin.clone(),
+                            })
+                        }),
                 };
             }
             VclTerm::If {
@@ -1037,6 +1004,19 @@ fn eval_term_mut(
                     }),
                 };
             }
+            VclTerm::IntCast {
+                expr,
+                from_ty,
+                to_ty,
+                checked,
+                origin,
+            } => {
+                let v = match eval_term_mut(env, expr, locals, fuel, limit) {
+                    Ok(v) => v,
+                    Err(e) => break Err(e),
+                };
+                break eval_int_cast(&v, from_ty, to_ty, *checked, origin);
+            }
         }
     };
 
@@ -1064,7 +1044,185 @@ fn iter_collection_elements(coll: &VclValue) -> Vec<VclValue> {
             .iter()
             .map(|(k, v)| VclValue::Tuple(vec![k.clone(), v.clone()]))
             .collect(),
+        VclValue::Bytes(bs) => bs.iter().copied().map(VclValue::U8).collect(),
         _ => unreachable!("typechecked collection"),
+    }
+}
+
+macro_rules! impl_fixed_arith {
+    ($op:expr, $a:expr, $b:expr, $wrap:path, $add:expr, $sub:expr, $mul:expr, $div:expr, $rem:expr, $origin:expr, $rhs_origin:expr) => {
+        match $op {
+            VclBinOp::Add => {
+                Some(
+                    $a.checked_add($b)
+                        .map($wrap)
+                        .ok_or_else(|| KernelError::StuckDomainError {
+                            op: $add,
+                            origin: $origin.clone(),
+                        }),
+                )
+            }
+            VclBinOp::Sub => {
+                Some(
+                    $a.checked_sub($b)
+                        .map($wrap)
+                        .ok_or_else(|| KernelError::StuckDomainError {
+                            op: $sub,
+                            origin: $origin.clone(),
+                        }),
+                )
+            }
+            VclBinOp::Mul => {
+                Some(
+                    $a.checked_mul($b)
+                        .map($wrap)
+                        .ok_or_else(|| KernelError::StuckDomainError {
+                            op: $mul,
+                            origin: $origin.clone(),
+                        }),
+                )
+            }
+            VclBinOp::Div => {
+                Some(
+                    $a.checked_div($b)
+                        .map($wrap)
+                        .ok_or_else(|| KernelError::StuckDomainError {
+                            op: $div,
+                            origin: $rhs_origin.cloned().or_else(|| $origin.clone()),
+                        }),
+                )
+            }
+            VclBinOp::Mod => {
+                Some(
+                    $a.checked_rem($b)
+                        .map($wrap)
+                        .ok_or_else(|| KernelError::StuckDomainError {
+                            op: $rem,
+                            origin: $rhs_origin.cloned().or_else(|| $origin.clone()),
+                        }),
+                )
+            }
+            VclBinOp::Lt => Some(Ok(VclValue::Bool($a < $b))),
+            VclBinOp::Le => Some(Ok(VclValue::Bool($a <= $b))),
+            VclBinOp::Gt => Some(Ok(VclValue::Bool($a > $b))),
+            VclBinOp::Ge => Some(Ok(VclValue::Bool($a >= $b))),
+            _ => None,
+        }
+    };
+}
+
+fn eval_fixed_binop(
+    op: VclBinOp,
+    lhs: &VclValue,
+    rhs: &VclValue,
+    rhs_origin: Option<&SourceOrigin>,
+    origin: &Option<SourceOrigin>,
+) -> Option<Result<VclValue, KernelError>> {
+    match (lhs, rhs) {
+        (VclValue::U64(a), VclValue::U64(b)) => impl_fixed_arith!(
+            op,
+            *a,
+            *b,
+            VclValue::U64,
+            "u64_add",
+            "u64_sub",
+            "u64_mul",
+            "u64_div",
+            "u64_rem",
+            origin,
+            rhs_origin
+        ),
+        (VclValue::U32(a), VclValue::U32(b)) => impl_fixed_arith!(
+            op,
+            *a,
+            *b,
+            VclValue::U32,
+            "u32_add",
+            "u32_sub",
+            "u32_mul",
+            "u32_div",
+            "u32_rem",
+            origin,
+            rhs_origin
+        ),
+        (VclValue::U8(a), VclValue::U8(b)) => impl_fixed_arith!(
+            op,
+            *a,
+            *b,
+            VclValue::U8,
+            "u8_add",
+            "u8_sub",
+            "u8_mul",
+            "u8_div",
+            "u8_rem",
+            origin,
+            rhs_origin
+        ),
+        (VclValue::I64(a), VclValue::I64(b)) => impl_fixed_arith!(
+            op,
+            *a,
+            *b,
+            VclValue::I64,
+            "i64_add",
+            "i64_sub",
+            "i64_mul",
+            "i64_div",
+            "i64_rem",
+            origin,
+            rhs_origin
+        ),
+        _ => None,
+    }
+}
+
+fn eval_int_cast(
+    val: &VclValue,
+    from_ty: &VclType,
+    to_ty: &VclType,
+    checked: bool,
+    origin: &Option<SourceOrigin>,
+) -> Result<VclValue, KernelError> {
+    if !is_valid_int_cast(from_ty, to_ty, checked) || &val.ty() != from_ty {
+        return Err(KernelError::TypeMismatch {
+            context: "integer cast evaluation".to_string(),
+            expected: from_ty.to_string(),
+            actual: val.ty().to_string(),
+            origin: origin.clone(),
+        });
+    }
+    let converted = match (val, to_ty) {
+        (VclValue::U8(x), VclType::U32) => Some(VclValue::U32(u32::from(*x))),
+        (VclValue::U8(x), VclType::U64) => Some(VclValue::U64(u64::from(*x))),
+        (VclValue::U8(x), VclType::I64) => Some(VclValue::I64(i64::from(*x))),
+        (VclValue::U8(x), VclType::Int) => Some(VclValue::Int(BigInt::from(*x))),
+        (VclValue::U32(x), VclType::U64) => Some(VclValue::U64(u64::from(*x))),
+        (VclValue::U32(x), VclType::I64) => Some(VclValue::I64(i64::from(*x))),
+        (VclValue::U32(x), VclType::Int) => Some(VclValue::Int(BigInt::from(*x))),
+        (VclValue::U64(x), VclType::Int) => Some(VclValue::Int(BigInt::from(*x))),
+        (VclValue::I64(x), VclType::Int) => Some(VclValue::Int(BigInt::from(*x))),
+        (VclValue::Int(x), VclType::I64) => x.to_i64().map(VclValue::I64),
+        (VclValue::Int(x), VclType::U64) => x.to_u64().map(VclValue::U64),
+        (VclValue::Int(x), VclType::U32) => x.to_u32().map(VclValue::U32),
+        (VclValue::Int(x), VclType::U8) => x.to_u8().map(VclValue::U8),
+        (VclValue::I64(x), VclType::U64) => u64::try_from(*x).ok().map(VclValue::U64),
+        (VclValue::I64(x), VclType::U32) => u32::try_from(*x).ok().map(VclValue::U32),
+        (VclValue::I64(x), VclType::U8) => u8::try_from(*x).ok().map(VclValue::U8),
+        (VclValue::U64(x), VclType::I64) => i64::try_from(*x).ok().map(VclValue::I64),
+        (VclValue::U64(x), VclType::U32) => u32::try_from(*x).ok().map(VclValue::U32),
+        (VclValue::U64(x), VclType::U8) => u8::try_from(*x).ok().map(VclValue::U8),
+        (VclValue::U32(x), VclType::U8) => u8::try_from(*x).ok().map(VclValue::U8),
+        _ => None,
+    };
+    if checked {
+        Ok(VclValue::Option {
+            elem_ty: to_ty.clone(),
+            value: converted.map(Box::new),
+        })
+    } else {
+        converted.ok_or_else(|| KernelError::StuckDomainError {
+            op: "int_cast",
+            origin: origin.clone(),
+        })
     }
 }
 
@@ -1323,6 +1481,81 @@ fn eval_container_op(
                 elem_ty: val_ty,
                 items: entries.values().cloned().collect(),
             })
+        }
+        VclContainerOp::BytesLen { bytes } => {
+            let VclValue::Bytes(bs) = eval_term_mut(env, bytes, locals, fuel, limit)? else {
+                unreachable!()
+            };
+            Ok(VclValue::Int(BigInt::from(bs.len())))
+        }
+        VclContainerOp::BytesIsEmpty { bytes } => {
+            let VclValue::Bytes(bs) = eval_term_mut(env, bytes, locals, fuel, limit)? else {
+                unreachable!()
+            };
+            Ok(VclValue::Bool(bs.is_empty()))
+        }
+        VclContainerOp::BytesGet { bytes, index } => {
+            let VclValue::Bytes(bs) = eval_term_mut(env, bytes, locals, fuel, limit)? else {
+                unreachable!()
+            };
+            let VclValue::Int(idx) = eval_term_mut(env, index, locals, fuel, limit)? else {
+                unreachable!()
+            };
+            let found = if idx.is_negative() {
+                None
+            } else {
+                idx.to_usize().and_then(|i| bs.get(i).copied())
+            };
+            Ok(VclValue::Option {
+                elem_ty: VclType::U8,
+                value: found.map(|b| Box::new(VclValue::U8(b))),
+            })
+        }
+        VclContainerOp::BytesSlice { bytes, start, end } => {
+            let VclValue::Bytes(bs) = eval_term_mut(env, bytes, locals, fuel, limit)? else {
+                unreachable!()
+            };
+            let VclValue::Int(sv) = eval_term_mut(env, start, locals, fuel, limit)? else {
+                unreachable!()
+            };
+            let VclValue::Int(ev) = eval_term_mut(env, end, locals, fuel, limit)? else {
+                unreachable!()
+            };
+            let sliced = if sv.is_negative() || ev < sv {
+                None
+            } else {
+                match (sv.to_usize(), ev.to_usize()) {
+                    (Some(s), Some(e)) if s <= e && e <= bs.len() => Some(bs[s..e].to_vec()),
+                    _ => None,
+                }
+            };
+            Ok(VclValue::Option {
+                elem_ty: VclType::Bytes,
+                value: sliced.map(|v| Box::new(VclValue::Bytes(v))),
+            })
+        }
+        VclContainerOp::BytesToList { bytes } => {
+            let VclValue::Bytes(bs) = eval_term_mut(env, bytes, locals, fuel, limit)? else {
+                unreachable!()
+            };
+            Ok(VclValue::List {
+                elem_ty: VclType::U8,
+                items: bs.into_iter().map(VclValue::U8).collect(),
+            })
+        }
+        VclContainerOp::BytesFromList { list } => {
+            let VclValue::List { items, .. } = eval_term_mut(env, list, locals, fuel, limit)?
+            else {
+                unreachable!()
+            };
+            let mut bs = Vec::with_capacity(items.len());
+            for item in items {
+                let VclValue::U8(b) = item else {
+                    unreachable!()
+                };
+                bs.push(b);
+            }
+            Ok(VclValue::Bytes(bs))
         }
     }
 }

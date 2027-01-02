@@ -445,7 +445,11 @@ impl<'a> Parser<'a> {
                 self.bump();
                 match name.as_str() {
                     "Int" => Ok(TypeExpr::Int),
+                    "i64" => Ok(TypeExpr::I64),
                     "u64" => Ok(TypeExpr::U64),
+                    "u32" => Ok(TypeExpr::U32),
+                    "u8" => Ok(TypeExpr::U8),
+                    "Bytes" => Ok(TypeExpr::Bytes),
                     "Bool" | "bool" => Ok(TypeExpr::Bool),
                     "List" => {
                         self.expect_kind(&TokenKind::Lt)?;
@@ -797,11 +801,48 @@ impl<'a> Parser<'a> {
         Ok(lhs)
     }
 
+    fn fold_pos_i64(mag: u64, pos: SpanPos) -> Result<i64, VpfError> {
+        i64::try_from(mag).map_err(|_| {
+            VpfError::at(
+                format!("i64 literal '{mag}i64' exceeds i64::MAX ({})", i64::MAX),
+                pos.line,
+                pos.column,
+            )
+        })
+    }
+
+    fn fold_neg_i64(mag: u64, pos: SpanPos) -> Result<i64, VpfError> {
+        if mag == i64::MIN.unsigned_abs() {
+            Ok(i64::MIN)
+        } else if let Ok(v) = i64::try_from(mag) {
+            Ok(-v)
+        } else {
+            Err(VpfError::at(
+                format!(
+                    "i64 literal '-{mag}i64' out of range {}..={}",
+                    i64::MIN,
+                    i64::MAX
+                ),
+                pos.line,
+                pos.column,
+            ))
+        }
+    }
+
     fn parse_term_unary(&mut self) -> Result<TermExpr, VpfError> {
         let pos = self.cur_pos();
         match self.peek().kind {
             TokenKind::Minus => {
                 self.bump();
+                if let TokenKind::I64Lit(mag) = self.peek().kind
+                    && !matches!(self.peek_nth(1).kind, TokenKind::Dot)
+                {
+                    self.bump();
+                    return Ok(TermExpr {
+                        kind: TermKind::I64(Self::fold_neg_i64(mag, pos)?),
+                        pos,
+                    });
+                }
                 let expr = self.parse_term_unary()?;
                 Ok(TermExpr {
                     kind: TermKind::Unary {
@@ -905,11 +946,43 @@ impl<'a> Parser<'a> {
                     pos,
                 })
             }
+            TokenKind::I64Lit(mag) => {
+                let mag = *mag;
+                self.bump();
+                Ok(TermExpr {
+                    kind: TermKind::I64(Self::fold_pos_i64(mag, pos)?),
+                    pos,
+                })
+            }
             TokenKind::U64Lit(u) => {
                 let u = *u;
                 self.bump();
                 Ok(TermExpr {
                     kind: TermKind::U64(u),
+                    pos,
+                })
+            }
+            TokenKind::U32Lit(u) => {
+                let u = *u;
+                self.bump();
+                Ok(TermExpr {
+                    kind: TermKind::U32(u),
+                    pos,
+                })
+            }
+            TokenKind::U8Lit(u) => {
+                let u = *u;
+                self.bump();
+                Ok(TermExpr {
+                    kind: TermKind::U8(u),
+                    pos,
+                })
+            }
+            TokenKind::BytesLit(b) => {
+                let b = b.clone();
+                self.bump();
+                Ok(TermExpr {
+                    kind: TermKind::Bytes(b),
                     pos,
                 })
             }
@@ -1116,6 +1189,36 @@ impl<'a> Parser<'a> {
                         });
                     }
                     let variant_name = self.expect_ident()?;
+                    if matches!(
+                        name.as_str(),
+                        "Bytes" | "u8" | "u32" | "u64" | "i64" | "Int" | "int"
+                    ) && self.at(&TokenKind::LParen)
+                    {
+                        let args = self.parse_term_arg_list()?;
+                        return Ok(TermExpr {
+                            kind: TermKind::PathCall {
+                                ns: name,
+                                method: variant_name,
+                                args,
+                            },
+                            pos,
+                        });
+                    }
+                    if matches!(
+                        name.as_str(),
+                        "Bytes" | "u8" | "u32" | "u64" | "i64" | "Int" | "int"
+                    ) && self.at(&TokenKind::LParen)
+                    {
+                        let args = self.parse_term_arg_list()?;
+                        return Ok(TermExpr {
+                            kind: TermKind::PathCall {
+                                ns: name,
+                                method: variant_name,
+                                args,
+                            },
+                            pos,
+                        });
+                    }
                     let payload = if self.at(&TokenKind::LParen) {
                         self.bump();
                         let p = self.parse_term()?;
@@ -1360,10 +1463,48 @@ impl<'a> Parser<'a> {
                 self.bump();
                 Ok(PatternExpr::IntLit(n))
             }
+            TokenKind::I64Lit(mag) => {
+                let mag = *mag;
+                self.bump();
+                Ok(PatternExpr::I64Lit(Self::fold_pos_i64(mag, pos)?))
+            }
+            TokenKind::Minus => {
+                self.bump();
+                match &self.peek().kind {
+                    TokenKind::IntLit(n) => {
+                        let n = n.clone();
+                        self.bump();
+                        Ok(PatternExpr::IntLit(-n))
+                    }
+                    TokenKind::I64Lit(mag) => {
+                        let mag = *mag;
+                        self.bump();
+                        Ok(PatternExpr::I64Lit(Self::fold_neg_i64(mag, pos)?))
+                    }
+                    other => Err(self.err_here(format!(
+                        "expected integer literal after '-' in pattern, found {other:?}"
+                    ))),
+                }
+            }
             TokenKind::U64Lit(u) => {
                 let u = *u;
                 self.bump();
                 Ok(PatternExpr::U64Lit(u))
+            }
+            TokenKind::U32Lit(u) => {
+                let u = *u;
+                self.bump();
+                Ok(PatternExpr::U32Lit(u))
+            }
+            TokenKind::U8Lit(u) => {
+                let u = *u;
+                self.bump();
+                Ok(PatternExpr::U8Lit(u))
+            }
+            TokenKind::BytesLit(b) => {
+                let b = b.clone();
+                self.bump();
+                Ok(PatternExpr::BytesLit(b))
             }
             TokenKind::LParen => {
                 self.bump();

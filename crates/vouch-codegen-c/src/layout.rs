@@ -384,8 +384,12 @@ impl VirLayoutCatalog {
         match ty {
             VirType::Unit => Ok(ValType::Tuple(vec![])),
             VirType::Bool => Ok(ValType::Bool),
+            VirType::Bytes => Ok(ValType::Bytes),
             VirType::Int(VirIntRepr::CheckedU64) => Ok(ValType::U64),
-            VirType::Int(VirIntRepr::BigInt | VirIntRepr::CheckedI64) => Ok(ValType::Int),
+            VirType::Int(VirIntRepr::CheckedU32) => Ok(ValType::U32),
+            VirType::Int(VirIntRepr::CheckedU8) => Ok(ValType::U8),
+            VirType::Int(VirIntRepr::BigInt) => Ok(ValType::Int),
+            VirType::Int(VirIntRepr::CheckedI64) => Ok(ValType::I64),
             VirType::Int(VirIntRepr::CheckedI128) => Err(C11CodegenError::UnsupportedType {
                 context: context.to_string(),
                 ty: "i128 (CheckedI128)".to_string(),
@@ -470,6 +474,7 @@ pub struct C11LayoutRegistry {
     pub enums: BTreeMap<EnumId, EnumLayoutInfo>,
     pub uses_int_t: bool,
     pub uses_unit_t: bool,
+    pub uses_bytes_t: bool,
 }
 
 impl C11LayoutRegistry {
@@ -570,19 +575,27 @@ impl C11LayoutRegistry {
 
         let uses_int_t = reachable
             .iter()
-            .any(|n| matches!(n, LayoutNode::Type(ValType::Int)));
+            .any(|n| matches!(n, LayoutNode::Type(ValType::Int | ValType::I64)));
         let uses_unit_t = reachable
             .iter()
             .any(|n| matches!(n, LayoutNode::Type(ValType::Tuple(ts)) if ts.is_empty()));
+        let uses_bytes_t = reachable
+            .iter()
+            .any(|n| matches!(n, LayoutNode::Type(ValType::Bytes)));
 
         // Reserve built-in and caller-specified C11 identifiers.
         let mut used_idents: BTreeSet<String> = extra_reserved.iter().cloned().collect();
         for builtin in [
             format!("{}_int_t", prefix.lower),
             format!("{}_unit_t", prefix.lower),
+            format!("{}_bytes_s", prefix.lower),
+            format!("{}_bytes_t", prefix.lower),
             format!("{}_eq_unit", prefix.lower),
+            format!("{}_eq_bytes", prefix.lower),
             format!("{}_eq_int", prefix.lower),
             format!("{}_eq_u64", prefix.lower),
+            format!("{}_eq_u32", prefix.lower),
+            format!("{}_eq_u8", prefix.lower),
             format!("{}_eq_bool", prefix.lower),
             format!("{}_case_kind_t", prefix.lower),
             format!("{}_CASE_DECISION_EXACT", prefix.upper),
@@ -624,6 +637,30 @@ impl C11LayoutRegistry {
                         },
                     );
                 }
+                LayoutNode::Type(ValType::U32) => {
+                    types.insert(
+                        node.clone(),
+                        TypeCInfo {
+                            c_type: "uint32_t".to_string(),
+                            struct_tag: None,
+                            eq_fn: Some(format!("{}_eq_u32", prefix.lower)),
+                            slug: "u32".to_string(),
+                            needs_fwd_decl: false,
+                        },
+                    );
+                }
+                LayoutNode::Type(ValType::U8) => {
+                    types.insert(
+                        node.clone(),
+                        TypeCInfo {
+                            c_type: "uint8_t".to_string(),
+                            struct_tag: None,
+                            eq_fn: Some(format!("{}_eq_u8", prefix.lower)),
+                            slug: "u8".to_string(),
+                            needs_fwd_decl: false,
+                        },
+                    );
+                }
                 LayoutNode::Type(ValType::Int) => {
                     types.insert(
                         node.clone(),
@@ -632,6 +669,30 @@ impl C11LayoutRegistry {
                             struct_tag: None,
                             eq_fn: Some(format!("{}_eq_int", prefix.lower)),
                             slug: "int".to_string(),
+                            needs_fwd_decl: false,
+                        },
+                    );
+                }
+                LayoutNode::Type(ValType::I64) => {
+                    types.insert(
+                        node.clone(),
+                        TypeCInfo {
+                            c_type: format!("{}_int_t", prefix.lower),
+                            struct_tag: None,
+                            eq_fn: Some(format!("{}_eq_int", prefix.lower)),
+                            slug: "i64".to_string(),
+                            needs_fwd_decl: false,
+                        },
+                    );
+                }
+                LayoutNode::Type(ValType::Bytes) => {
+                    types.insert(
+                        node.clone(),
+                        TypeCInfo {
+                            c_type: format!("{}_bytes_t", prefix.lower),
+                            struct_tag: None,
+                            eq_fn: Some(format!("{}_eq_bytes", prefix.lower)),
+                            slug: "bytes".to_string(),
                             needs_fwd_decl: false,
                         },
                     );
@@ -787,6 +848,7 @@ impl C11LayoutRegistry {
             enums,
             uses_int_t,
             uses_unit_t,
+            uses_bytes_t,
         })
     }
 
@@ -796,9 +858,14 @@ impl C11LayoutRegistry {
         for builtin in [
             format!("{}_int_t", self.prefix.lower),
             format!("{}_unit_t", self.prefix.lower),
+            format!("{}_bytes_s", self.prefix.lower),
+            format!("{}_bytes_t", self.prefix.lower),
             format!("{}_eq_unit", self.prefix.lower),
+            format!("{}_eq_bytes", self.prefix.lower),
             format!("{}_eq_int", self.prefix.lower),
             format!("{}_eq_u64", self.prefix.lower),
+            format!("{}_eq_u32", self.prefix.lower),
+            format!("{}_eq_u8", self.prefix.lower),
             format!("{}_eq_bool", self.prefix.lower),
             format!("{}_case_kind_t", self.prefix.lower),
             format!("{}_CASE_DECISION_EXACT", self.prefix.upper),
@@ -861,7 +928,10 @@ impl C11LayoutRegistry {
         match ty {
             ValType::Bool => Ok("false".to_string()),
             ValType::U64 => Ok(u64_zero.to_string()),
-            ValType::Int => Ok(i64_zero.to_string()),
+            ValType::U32 => Ok("(uint32_t)0u".to_string()),
+            ValType::U8 => Ok("(uint8_t)0u".to_string()),
+            ValType::Int | ValType::I64 => Ok(i64_zero.to_string()),
+            ValType::Bytes => Ok("{ .data = NULL, .len = (size_t)0u }".to_string()),
             ValType::Tuple(ts) => {
                 if ts.is_empty() {
                     Ok("{ ._unit = (uint8_t)0u }".to_string())
@@ -977,6 +1047,48 @@ impl C11LayoutRegistry {
                 out,
                 "    if (_vouch_a == NULL || _vouch_b == NULL) {{ return false; }}"
             );
+            let _ = writeln!(out, "    return true;");
+            let _ = writeln!(out, "}}");
+            let _ = writeln!(out, "#endif\n");
+        }
+
+        if self.uses_bytes_t {
+            let _ = writeln!(out, "#ifndef {p_up}_BYTES_T_DEFINED");
+            let _ = writeln!(out, "#define {p_up}_BYTES_T_DEFINED");
+            let _ = writeln!(
+                out,
+                "typedef struct {p_lo}_bytes_s {{ const uint8_t *data; size_t len; }} {p_lo}_bytes_t;"
+            );
+            let _ = writeln!(
+                out,
+                "VOUCH_C11_UNUSED static inline bool {p_lo}_eq_bytes(const {p_lo}_bytes_t *_vouch_a, const {p_lo}_bytes_t *_vouch_b) {{"
+            );
+            let _ = writeln!(out, "    if (_vouch_a == _vouch_b) {{ return true; }}");
+            let _ = writeln!(
+                out,
+                "    if (_vouch_a == NULL || _vouch_b == NULL) {{ return false; }}"
+            );
+            let _ = writeln!(
+                out,
+                "    if (_vouch_a->len != _vouch_b->len) {{ return false; }}"
+            );
+            let _ = writeln!(
+                out,
+                "    if (_vouch_a->len == (size_t)0u) {{ return true; }}"
+            );
+            let _ = writeln!(
+                out,
+                "    if (_vouch_a->data == NULL || _vouch_b->data == NULL) {{ return false; }}"
+            );
+            let _ = writeln!(
+                out,
+                "    for (size_t _vouch_i = (size_t)0u; _vouch_i < _vouch_a->len; ++_vouch_i) {{"
+            );
+            let _ = writeln!(
+                out,
+                "        if (_vouch_a->data[_vouch_i] != _vouch_b->data[_vouch_i]) {{ return false; }}"
+            );
+            let _ = writeln!(out, "    }}");
             let _ = writeln!(out, "    return true;");
             let _ = writeln!(out, "}}");
             let _ = writeln!(out, "#endif\n");
@@ -1159,7 +1271,15 @@ impl C11LayoutRegistry {
                 }
                 let _ = writeln!(out, "{close}");
             }
-            LayoutNode::Type(ValType::Bool | ValType::Int | ValType::U64) => {}
+            LayoutNode::Type(
+                ValType::Bool
+                | ValType::Int
+                | ValType::I64
+                | ValType::U64
+                | ValType::U32
+                | ValType::U8
+                | ValType::Bytes,
+            ) => {}
         }
     }
 
@@ -1293,8 +1413,39 @@ impl C11LayoutRegistry {
                     let _ = writeln!(out, "    }}");
                 }
             }
-            LayoutNode::Type(ValType::Bool | ValType::Int | ValType::U64) => {
+            LayoutNode::Type(
+                ValType::Bool
+                | ValType::Int
+                | ValType::I64
+                | ValType::U64
+                | ValType::U32
+                | ValType::U8,
+            ) => {
                 let _ = writeln!(out, "    return (bool)(*_vouch_a == *_vouch_b);");
+            }
+            LayoutNode::Type(ValType::Bytes) => {
+                let _ = writeln!(
+                    out,
+                    "    if (_vouch_a->len != _vouch_b->len) {{ return false; }}"
+                );
+                let _ = writeln!(
+                    out,
+                    "    if (_vouch_a->len == (size_t)0u) {{ return true; }}"
+                );
+                let _ = writeln!(
+                    out,
+                    "    if (_vouch_a->data == NULL || _vouch_b->data == NULL) {{ return false; }}"
+                );
+                let _ = writeln!(
+                    out,
+                    "    for (size_t _vouch_i = (size_t)0u; _vouch_i < _vouch_a->len; ++_vouch_i) {{"
+                );
+                let _ = writeln!(
+                    out,
+                    "        if (_vouch_a->data[_vouch_i] != _vouch_b->data[_vouch_i]) {{ return false; }}"
+                );
+                let _ = writeln!(out, "    }}");
+                let _ = writeln!(out, "    return true;");
             }
         }
         let _ = writeln!(out, "}}");
@@ -1302,7 +1453,12 @@ impl C11LayoutRegistry {
 
     pub fn field_eq_expr(&self, ty: &ValType, lhs_lval: &str, rhs_lval: &str) -> String {
         match ty {
-            ValType::Bool | ValType::Int | ValType::U64 => {
+            ValType::Bool
+            | ValType::Int
+            | ValType::I64
+            | ValType::U64
+            | ValType::U32
+            | ValType::U8 => {
                 format!("(bool)(({lhs_lval}) == ({rhs_lval}))")
             }
             _ => {
@@ -1316,7 +1472,15 @@ impl C11LayoutRegistry {
 fn is_primitive_node(node: &LayoutNode) -> bool {
     matches!(
         node,
-        LayoutNode::Type(ValType::Bool | ValType::Int | ValType::U64)
+        LayoutNode::Type(
+            ValType::Bool
+                | ValType::Int
+                | ValType::I64
+                | ValType::U64
+                | ValType::U32
+                | ValType::U8
+                | ValType::Bytes
+        )
     ) || matches!(node, LayoutNode::Type(ValType::Tuple(ts)) if ts.is_empty())
 }
 
@@ -1326,7 +1490,13 @@ fn collect_node_deps(
 ) -> Result<(Vec<LayoutNode>, Vec<LayoutNode>), C11ExportError> {
     match node {
         LayoutNode::Type(ty) => match ty {
-            ValType::Bool | ValType::Int | ValType::U64 => Ok((vec![], vec![])),
+            ValType::Bool
+            | ValType::Int
+            | ValType::I64
+            | ValType::U64
+            | ValType::U32
+            | ValType::U8
+            | ValType::Bytes => Ok((vec![], vec![])),
             ValType::Tuple(ts) => Ok((ts.iter().cloned().map(LayoutNode::Type).collect(), vec![])),
             ValType::Option(inner) | ValType::Checked { inner, .. } => {
                 Ok((vec![LayoutNode::Type((**inner).clone())], vec![]))
@@ -1562,7 +1732,11 @@ fn val_type_depth(ty: &ValType) -> usize {
     match ty {
         ValType::Bool
         | ValType::Int
+        | ValType::I64
         | ValType::U64
+        | ValType::U32
+        | ValType::U8
+        | ValType::Bytes
         | ValType::Struct(_, _)
         | ValType::Enum(_, _) => 0,
         ValType::Tuple(ts) => 1 + ts.iter().map(val_type_depth).max().unwrap_or(0),
@@ -1588,7 +1762,11 @@ fn canonical_val_type(catalog: &dyn LayoutDeclCatalog, ty: &ValType) -> String {
     match ty {
         ValType::Bool => "Bool".to_string(),
         ValType::Int => "Int".to_string(),
+        ValType::I64 => "i64".to_string(),
         ValType::U64 => "u64".to_string(),
+        ValType::U32 => "u32".to_string(),
+        ValType::U8 => "u8".to_string(),
+        ValType::Bytes => "Bytes".to_string(),
         ValType::Tuple(ts) => {
             let parts: Vec<String> = ts.iter().map(|t| canonical_val_type(catalog, t)).collect();
             format!("Tuple({})", parts.join(","))

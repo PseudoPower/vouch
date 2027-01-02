@@ -377,7 +377,7 @@ allow_evidence = ["Proved"]
     let orig_lock = fs::read_to_string(&lock_path).unwrap();
 
     // Tamper lockfile -> exit 4 under BOTH default and `--no-cache`.
-    let tampered_lock = orig_lock.replace("vcl-k2-v2", "vcl-k2-tampered");
+    let tampered_lock = orig_lock.replace("vcl-k3-v0", "vcl-k3-tampered");
     fs::write(&lock_path, &tampered_lock).unwrap();
     let (c_t1, j_t1) = run_json(&["gate", "--config", &lock_cfg]);
     assert_eq!(c_t1, 4, "{j_t1}");

@@ -33,7 +33,11 @@ pub enum TokenKind {
     // Identifiers & Literals
     Ident(String),
     IntLit(BigInt),
+    I64Lit(u64),
     U64Lit(u64),
+    U32Lit(u32),
+    U8Lit(u8),
+    BytesLit(Vec<u8>),
 
     // Punctuation & Operators
     LParen,
@@ -154,6 +158,94 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, VpfError> {
         let tok_line = line;
         let tok_col = col;
 
+        // Byte string literal `b"..."`
+        if b == b'b' && i + 1 < len && bytes[i + 1] == b'"' {
+            i += 2;
+            col += 2;
+            let mut buf = Vec::new();
+            let mut closed = false;
+            while i < len {
+                let ch = bytes[i];
+                if ch == b'"' {
+                    i += 1;
+                    col += 1;
+                    closed = true;
+                    break;
+                } else if ch == b'\\' {
+                    i += 1;
+                    col += 1;
+                    if i >= len {
+                        break;
+                    }
+                    let esc = bytes[i];
+                    i += 1;
+                    col += 1;
+                    match esc {
+                        b'n' => buf.push(b'\n'),
+                        b'r' => buf.push(b'\r'),
+                        b't' => buf.push(b'\t'),
+                        b'0' => buf.push(0),
+                        b'\\' => buf.push(b'\\'),
+                        b'"' => buf.push(b'"'),
+                        b'\'' => buf.push(b'\''),
+                        b'x' => {
+                            if i + 2 > len
+                                || !bytes[i].is_ascii_hexdigit()
+                                || !bytes[i + 1].is_ascii_hexdigit()
+                            {
+                                return Err(VpfError::at(
+                                    "invalid `\\xHH` hex escape in byte string literal",
+                                    tok_line,
+                                    tok_col,
+                                ));
+                            }
+                            let hex = &src[i..i + 2];
+                            let byte = u8::from_str_radix(hex, 16).map_err(|_| {
+                                VpfError::at(
+                                    format!("invalid hex escape '\\x{hex}' in byte string literal"),
+                                    tok_line,
+                                    tok_col,
+                                )
+                            })?;
+                            buf.push(byte);
+                            i += 2;
+                            col += 2;
+                        }
+                        other => {
+                            return Err(VpfError::at(
+                                format!("unsupported byte string escape '\\{}'", other as char),
+                                tok_line,
+                                tok_col,
+                            ));
+                        }
+                    }
+                } else if (0x20..=0x7e).contains(&ch) {
+                    buf.push(ch);
+                    i += 1;
+                    col += 1;
+                } else {
+                    return Err(VpfError::at(
+                        "byte string literal only permits ASCII printable characters and escapes",
+                        tok_line,
+                        tok_col,
+                    ));
+                }
+            }
+            if !closed {
+                return Err(VpfError::at(
+                    "unterminated byte string literal",
+                    tok_line,
+                    tok_col,
+                ));
+            }
+            tokens.push(Token {
+                kind: TokenKind::BytesLit(buf),
+                line: tok_line,
+                column: tok_col,
+            });
+            continue;
+        }
+
         // Multi-character operators (longest match first)
         if b == b'=' && i + 2 < len && bytes[i + 1] == b'=' && bytes[i + 2] == b'>' {
             tokens.push(Token {
@@ -230,7 +322,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, VpfError> {
             continue;
         }
 
-        // Integer / u64 literal
+        // Integer / fixed-width numeric literal
         if b.is_ascii_digit() {
             let start = i;
             while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
@@ -252,6 +344,66 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, VpfError> {
                     })?;
                     tokens.push(Token {
                         kind: TokenKind::U64Lit(val),
+                        line: tok_line,
+                        column: tok_col,
+                    });
+                    continue;
+                }
+            }
+            if i + 3 <= len && &src[i..i + 3] == "i64" {
+                let next_is_ident = i + 3 < len && is_ident_continue(bytes[i + 3]);
+                if !next_is_ident {
+                    i += 3;
+                    col += 3;
+                    let val = num_str.parse::<u64>().map_err(|e| {
+                        VpfError::at(
+                            format!("invalid i64 literal '{num_str}i64': {e}"),
+                            tok_line,
+                            tok_col,
+                        )
+                    })?;
+                    tokens.push(Token {
+                        kind: TokenKind::I64Lit(val),
+                        line: tok_line,
+                        column: tok_col,
+                    });
+                    continue;
+                }
+            }
+            if i + 3 <= len && &src[i..i + 3] == "u32" {
+                let next_is_ident = i + 3 < len && is_ident_continue(bytes[i + 3]);
+                if !next_is_ident {
+                    i += 3;
+                    col += 3;
+                    let val = num_str.parse::<u32>().map_err(|e| {
+                        VpfError::at(
+                            format!("invalid u32 literal '{num_str}u32': {e}"),
+                            tok_line,
+                            tok_col,
+                        )
+                    })?;
+                    tokens.push(Token {
+                        kind: TokenKind::U32Lit(val),
+                        line: tok_line,
+                        column: tok_col,
+                    });
+                    continue;
+                }
+            }
+            if i + 2 <= len && &src[i..i + 2] == "u8" {
+                let next_is_ident = i + 2 < len && is_ident_continue(bytes[i + 2]);
+                if !next_is_ident {
+                    i += 2;
+                    col += 2;
+                    let val = num_str.parse::<u8>().map_err(|e| {
+                        VpfError::at(
+                            format!("invalid u8 literal '{num_str}u8': {e}"),
+                            tok_line,
+                            tok_col,
+                        )
+                    })?;
+                    tokens.push(Token {
+                        kind: TokenKind::U8Lit(val),
                         line: tok_line,
                         column: tok_col,
                     });

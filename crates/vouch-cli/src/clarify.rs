@@ -1526,7 +1526,18 @@ pub fn render_sir_value_vouch(
             }
         }
         SirValue::Int(n) => n.to_string(),
+        SirValue::I64(n) => format!("{n}i64"),
         SirValue::U64(u) => format!("{u}u64"),
+        SirValue::U32(u) => format!("{u}u32"),
+        SirValue::U8(u) => format!("{u}u8"),
+        SirValue::Bytes(bs) => {
+            if bs.is_empty() {
+                "Bytes::empty()".to_string()
+            } else {
+                let parts: Vec<String> = bs.iter().map(|b| format!("{b}u8")).collect();
+                format!("Bytes::from_list([{}])", parts.join(", "))
+            }
+        }
         SirValue::Tuple(vs) => {
             let inner_tys: Option<&[ValType]> = match expected_ty {
                 Some(ValType::Tuple(ts)) => Some(ts.as_slice()),
@@ -1659,7 +1670,11 @@ pub fn render_val_type_vouch(ty: &ValType) -> String {
     match ty {
         ValType::Bool => "bool".to_string(),
         ValType::Int => "Int".to_string(),
+        ValType::I64 => "i64".to_string(),
         ValType::U64 => "u64".to_string(),
+        ValType::U32 => "u32".to_string(),
+        ValType::U8 => "u8".to_string(),
+        ValType::Bytes => "Bytes".to_string(),
         ValType::Tuple(ts) => {
             let parts: Vec<String> = ts.iter().map(render_val_type_vouch).collect();
             format!("({})", parts.join(", "))
@@ -1682,7 +1697,11 @@ fn infer_val_type_vouch(val: &SirValue) -> String {
     match val {
         SirValue::Bool(_) => "bool".to_string(),
         SirValue::Int(_) => "Int".to_string(),
+        SirValue::I64(_) => "i64".to_string(),
         SirValue::U64(_) => "u64".to_string(),
+        SirValue::U32(_) => "u32".to_string(),
+        SirValue::U8(_) => "u8".to_string(),
+        SirValue::Bytes(_) => "Bytes".to_string(),
         SirValue::Tuple(vs) => {
             let parts: Vec<String> = vs.iter().map(infer_val_type_vouch).collect();
             format!("({})", parts.join(", "))
@@ -2038,7 +2057,11 @@ fn types_compatible(
     match (old_ty, new_ty) {
         (ValType::Bool, ValType::Bool)
         | (ValType::Int, ValType::Int)
-        | (ValType::U64, ValType::U64) => true,
+        | (ValType::I64, ValType::I64)
+        | (ValType::U64, ValType::U64)
+        | (ValType::U32, ValType::U32)
+        | (ValType::U8, ValType::U8)
+        | (ValType::Bytes, ValType::Bytes) => true,
         (ValType::Tuple(a), ValType::Tuple(b)) => {
             a.len() == b.len()
                 && a.iter()
@@ -2115,7 +2138,13 @@ fn types_compatible(
 
 fn remap_sir_value(val: &SirValue, target_mod: &SirModule) -> SirValue {
     match val {
-        SirValue::Bool(_) | SirValue::Int(_) | SirValue::U64(_) => val.clone(),
+        SirValue::Bool(_)
+        | SirValue::Int(_)
+        | SirValue::I64(_)
+        | SirValue::U64(_)
+        | SirValue::U32(_)
+        | SirValue::U8(_)
+        | SirValue::Bytes(_) => val.clone(),
         SirValue::Tuple(vs) => {
             SirValue::Tuple(vs.iter().map(|v| remap_sir_value(v, target_mod)).collect())
         }

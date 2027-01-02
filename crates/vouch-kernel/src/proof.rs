@@ -3363,7 +3363,11 @@ fn is_concrete_ctor_term(term: &VclTerm) -> bool {
                 value: VclValue::Bool(_)
                     | VclValue::Unit
                     | VclValue::Int(_)
+                    | VclValue::I64(_)
                     | VclValue::U64(_)
+                    | VclValue::U32(_)
+                    | VclValue::U8(_)
+                    | VclValue::Bytes(_)
                     | VclValue::Enum { .. }
                     | VclValue::Option { .. }
                     | VclValue::Step { .. }
@@ -4292,6 +4296,27 @@ fn terms_alpha_eq_inner(
         (VclTerm::CheckedValue { expr: ea, .. }, VclTerm::CheckedValue { expr: eb, .. }) => {
             terms_alpha_eq_inner(ea, eb, a_bound, b_bound, depth)
         }
+        (
+            VclTerm::IntCast {
+                expr: ea,
+                from_ty: fa,
+                to_ty: ta,
+                checked: ca,
+                ..
+            },
+            VclTerm::IntCast {
+                expr: eb,
+                from_ty: fb,
+                to_ty: tb,
+                checked: cb,
+                ..
+            },
+        ) => {
+            fa == fb
+                && ta == tb
+                && ca == cb
+                && terms_alpha_eq_inner(ea, eb, a_bound, b_bound, depth)
+        }
         _ => false,
     }
 }
@@ -4345,8 +4370,29 @@ fn container_ops_alpha_eq(
         | (VclContainerOp::ListSumInt { list: a1 }, VclContainerOp::ListSumInt { list: b1 })
         | (VclContainerOp::MapLen { map: a1 }, VclContainerOp::MapLen { map: b1 })
         | (VclContainerOp::MapKeys { map: a1 }, VclContainerOp::MapKeys { map: b1 })
-        | (VclContainerOp::MapValues { map: a1 }, VclContainerOp::MapValues { map: b1 }) => {
+        | (VclContainerOp::MapValues { map: a1 }, VclContainerOp::MapValues { map: b1 })
+        | (VclContainerOp::BytesLen { bytes: a1 }, VclContainerOp::BytesLen { bytes: b1 })
+        | (
+            VclContainerOp::BytesIsEmpty { bytes: a1 },
+            VclContainerOp::BytesIsEmpty { bytes: b1 },
+        )
+        | (VclContainerOp::BytesToList { bytes: a1 }, VclContainerOp::BytesToList { bytes: b1 })
+        | (
+            VclContainerOp::BytesFromList { list: a1 },
+            VclContainerOp::BytesFromList { list: b1 },
+        ) => terms_alpha_eq_inner(a1, b1, a_bound, b_bound, depth),
+        (
+            VclContainerOp::BytesGet {
+                bytes: a1,
+                index: a2,
+            },
+            VclContainerOp::BytesGet {
+                bytes: b1,
+                index: b2,
+            },
+        ) => {
             terms_alpha_eq_inner(a1, b1, a_bound, b_bound, depth)
+                && terms_alpha_eq_inner(a2, b2, a_bound, b_bound, depth)
         }
         (
             VclContainerOp::MapSet {
@@ -4358,6 +4404,18 @@ fn container_ops_alpha_eq(
                 map: b1,
                 key: b2,
                 val: b3,
+            },
+        )
+        | (
+            VclContainerOp::BytesSlice {
+                bytes: a1,
+                start: a2,
+                end: a3,
+            },
+            VclContainerOp::BytesSlice {
+                bytes: b1,
+                start: b2,
+                end: b3,
             },
         ) => {
             terms_alpha_eq_inner(a1, b1, a_bound, b_bound, depth)
@@ -4869,6 +4927,27 @@ fn can_rewrite_term(
         (VclTerm::CheckedValue { expr: ea, .. }, VclTerm::CheckedValue { expr: eb, .. }) => {
             can_rewrite_term(ea, eb, src, dst, a_bound, b_bound, depth)
         }
+        (
+            VclTerm::IntCast {
+                expr: ea,
+                from_ty: fa,
+                to_ty: ta,
+                checked: ca,
+                ..
+            },
+            VclTerm::IntCast {
+                expr: eb,
+                from_ty: fb,
+                to_ty: tb,
+                checked: cb,
+                ..
+            },
+        ) => {
+            fa == fb
+                && ta == tb
+                && ca == cb
+                && can_rewrite_term(ea, eb, src, dst, a_bound, b_bound, depth)
+        }
         _ => false,
     }
 }
@@ -4924,8 +5003,45 @@ fn can_rewrite_container_op(
         | (VclContainerOp::ListSumInt { list: a1 }, VclContainerOp::ListSumInt { list: b1 })
         | (VclContainerOp::MapLen { map: a1 }, VclContainerOp::MapLen { map: b1 })
         | (VclContainerOp::MapKeys { map: a1 }, VclContainerOp::MapKeys { map: b1 })
-        | (VclContainerOp::MapValues { map: a1 }, VclContainerOp::MapValues { map: b1 }) => {
+        | (VclContainerOp::MapValues { map: a1 }, VclContainerOp::MapValues { map: b1 })
+        | (VclContainerOp::BytesLen { bytes: a1 }, VclContainerOp::BytesLen { bytes: b1 })
+        | (
+            VclContainerOp::BytesIsEmpty { bytes: a1 },
+            VclContainerOp::BytesIsEmpty { bytes: b1 },
+        )
+        | (VclContainerOp::BytesToList { bytes: a1 }, VclContainerOp::BytesToList { bytes: b1 })
+        | (
+            VclContainerOp::BytesFromList { list: a1 },
+            VclContainerOp::BytesFromList { list: b1 },
+        ) => can_rewrite_term(a1, b1, src, dst, a_bound, b_bound, depth),
+        (
+            VclContainerOp::BytesGet {
+                bytes: a1,
+                index: a2,
+            },
+            VclContainerOp::BytesGet {
+                bytes: b1,
+                index: b2,
+            },
+        ) => {
             can_rewrite_term(a1, b1, src, dst, a_bound, b_bound, depth)
+                && can_rewrite_term(a2, b2, src, dst, a_bound, b_bound, depth)
+        }
+        (
+            VclContainerOp::BytesSlice {
+                bytes: a1,
+                start: a2,
+                end: a3,
+            },
+            VclContainerOp::BytesSlice {
+                bytes: b1,
+                start: b2,
+                end: b3,
+            },
+        ) => {
+            can_rewrite_term(a1, b1, src, dst, a_bound, b_bound, depth)
+                && can_rewrite_term(a2, b2, src, dst, a_bound, b_bound, depth)
+                && can_rewrite_term(a3, b3, src, dst, a_bound, b_bound, depth)
         }
         (
             VclContainerOp::MapSet {
@@ -5039,7 +5155,8 @@ fn collect_free_vars_term(
                 | VclTerm::StepReturn { value: expr, .. }
                 | VclTerm::CheckedCheck { expr, .. }
                 | VclTerm::CheckedFromProved { expr, .. }
-                | VclTerm::CheckedValue { expr, .. } => work.push(Work::Term(expr)),
+                | VclTerm::CheckedValue { expr, .. }
+                | VclTerm::IntCast { expr, .. } => work.push(Work::Term(expr)),
                 VclTerm::Binary { lhs, rhs, .. }
                 | VclTerm::ListCons {
                     head: lhs,
@@ -5114,8 +5231,21 @@ fn collect_free_vars_term(
                     | VclContainerOp::ListSumInt { list: a }
                     | VclContainerOp::MapLen { map: a }
                     | VclContainerOp::MapKeys { map: a }
-                    | VclContainerOp::MapValues { map: a } => work.push(Work::Term(a)),
-                    VclContainerOp::MapSet { map, key, val } => {
+                    | VclContainerOp::MapValues { map: a }
+                    | VclContainerOp::BytesLen { bytes: a }
+                    | VclContainerOp::BytesIsEmpty { bytes: a }
+                    | VclContainerOp::BytesToList { bytes: a }
+                    | VclContainerOp::BytesFromList { list: a } => work.push(Work::Term(a)),
+                    VclContainerOp::BytesGet { bytes: a, index: b } => {
+                        work.push(Work::Term(b));
+                        work.push(Work::Term(a));
+                    }
+                    VclContainerOp::MapSet { map, key, val }
+                    | VclContainerOp::BytesSlice {
+                        bytes: map,
+                        start: key,
+                        end: val,
+                    } => {
                         work.push(Work::Term(val));
                         work.push(Work::Term(key));
                         work.push(Work::Term(map));
@@ -5600,6 +5730,17 @@ pub(crate) fn try_subst_term_with_alloc(
             value: Box::new(try_subst_term_with_alloc(value, subst, alloc)?),
             origin: origin.clone(),
         }),
+        other => try_subst_term_compound(other, subst, alloc),
+    }
+}
+
+#[inline(never)]
+fn try_subst_term_compound(
+    term: &VclTerm,
+    subst: &BTreeMap<VarId, VclTerm>,
+    alloc: &mut FreshVarAllocator,
+) -> Result<VclTerm, KernelError> {
+    match term {
         VclTerm::Match {
             scrutinee,
             arms,
@@ -5755,9 +5896,24 @@ pub(crate) fn try_subst_term_with_alloc(
             expr: Box::new(try_subst_term_with_alloc(expr, subst, alloc)?),
             origin: origin.clone(),
         }),
+        VclTerm::IntCast {
+            expr,
+            from_ty,
+            to_ty,
+            checked,
+            origin,
+        } => Ok(VclTerm::IntCast {
+            expr: Box::new(try_subst_term_with_alloc(expr, subst, alloc)?),
+            from_ty: from_ty.clone(),
+            to_ty: to_ty.clone(),
+            checked: *checked,
+            origin: origin.clone(),
+        }),
+        _ => unreachable!("handled by try_subst_term_with_alloc"),
     }
 }
 
+#[inline(never)]
 fn try_subst_container_op(
     op: &VclContainerOp,
     subst: &BTreeMap<VarId, VclTerm>,
@@ -5815,6 +5971,27 @@ fn try_subst_container_op(
         VclContainerOp::MapValues { map } => VclContainerOp::MapValues {
             map: sub(map, alloc)?,
         },
+        VclContainerOp::BytesLen { bytes } => VclContainerOp::BytesLen {
+            bytes: sub(bytes, alloc)?,
+        },
+        VclContainerOp::BytesIsEmpty { bytes } => VclContainerOp::BytesIsEmpty {
+            bytes: sub(bytes, alloc)?,
+        },
+        VclContainerOp::BytesGet { bytes, index } => VclContainerOp::BytesGet {
+            bytes: sub(bytes, alloc)?,
+            index: sub(index, alloc)?,
+        },
+        VclContainerOp::BytesSlice { bytes, start, end } => VclContainerOp::BytesSlice {
+            bytes: sub(bytes, alloc)?,
+            start: sub(start, alloc)?,
+            end: sub(end, alloc)?,
+        },
+        VclContainerOp::BytesToList { bytes } => VclContainerOp::BytesToList {
+            bytes: sub(bytes, alloc)?,
+        },
+        VclContainerOp::BytesFromList { list } => VclContainerOp::BytesFromList {
+            list: sub(list, alloc)?,
+        },
     })
 }
 
@@ -5854,7 +6031,8 @@ fn collect_all_vars_term(root: &VclTerm, out: &mut BTreeSet<VarId>) {
             | VclTerm::StepReturn { value: expr, .. }
             | VclTerm::CheckedCheck { expr, .. }
             | VclTerm::CheckedFromProved { expr, .. }
-            | VclTerm::CheckedValue { expr, .. } => stack.push(expr),
+            | VclTerm::CheckedValue { expr, .. }
+            | VclTerm::IntCast { expr, .. } => stack.push(expr),
             VclTerm::Binary { lhs, rhs, .. }
             | VclTerm::ListCons {
                 head: lhs,
@@ -5920,8 +6098,21 @@ fn collect_all_vars_term(root: &VclTerm, out: &mut BTreeSet<VarId>) {
                 | VclContainerOp::ListSumInt { list: a }
                 | VclContainerOp::MapLen { map: a }
                 | VclContainerOp::MapKeys { map: a }
-                | VclContainerOp::MapValues { map: a } => stack.push(a),
-                VclContainerOp::MapSet { map, key, val } => {
+                | VclContainerOp::MapValues { map: a }
+                | VclContainerOp::BytesLen { bytes: a }
+                | VclContainerOp::BytesIsEmpty { bytes: a }
+                | VclContainerOp::BytesToList { bytes: a }
+                | VclContainerOp::BytesFromList { list: a } => stack.push(a),
+                VclContainerOp::BytesGet { bytes: a, index: b } => {
+                    stack.push(a);
+                    stack.push(b);
+                }
+                VclContainerOp::MapSet { map, key, val }
+                | VclContainerOp::BytesSlice {
+                    bytes: map,
+                    start: key,
+                    end: val,
+                } => {
                     stack.push(map);
                     stack.push(key);
                     stack.push(val);
@@ -6221,6 +6412,10 @@ fn encode_type_canon(ty: &VclType, out: &mut Vec<u8>) {
             encode_type_canon(inner, out);
             push_u32(out, pred.0);
         }
+        VclType::I64 => out.push(12),
+        VclType::U32 => out.push(13),
+        VclType::U8 => out.push(14),
+        VclType::Bytes => out.push(15),
     }
 }
 
@@ -6324,6 +6519,22 @@ fn encode_value_canon(val: &VclValue, out: &mut Vec<u8>) {
             encode_type_canon(inner_ty, out);
             push_u32(out, pred.0);
             encode_value_canon(value, out);
+        }
+        VclValue::I64(i) => {
+            out.push(12);
+            out.extend_from_slice(&i.to_le_bytes());
+        }
+        VclValue::U32(u) => {
+            out.push(13);
+            out.extend_from_slice(&u.to_le_bytes());
+        }
+        VclValue::U8(u) => {
+            out.push(14);
+            out.push(*u);
+        }
+        VclValue::Bytes(bs) => {
+            out.push(15);
+            push_bytes(out, bs);
         }
     }
 }
@@ -6649,6 +6860,33 @@ fn encode_term_canon(
                     out.push(12);
                     encode_term_canon(map, bound, next_idx, out);
                 }
+                VclContainerOp::BytesLen { bytes } => {
+                    out.push(13);
+                    encode_term_canon(bytes, bound, next_idx, out);
+                }
+                VclContainerOp::BytesIsEmpty { bytes } => {
+                    out.push(14);
+                    encode_term_canon(bytes, bound, next_idx, out);
+                }
+                VclContainerOp::BytesGet { bytes, index } => {
+                    out.push(15);
+                    encode_term_canon(bytes, bound, next_idx, out);
+                    encode_term_canon(index, bound, next_idx, out);
+                }
+                VclContainerOp::BytesSlice { bytes, start, end } => {
+                    out.push(16);
+                    encode_term_canon(bytes, bound, next_idx, out);
+                    encode_term_canon(start, bound, next_idx, out);
+                    encode_term_canon(end, bound, next_idx, out);
+                }
+                VclContainerOp::BytesToList { bytes } => {
+                    out.push(17);
+                    encode_term_canon(bytes, bound, next_idx, out);
+                }
+                VclContainerOp::BytesFromList { list } => {
+                    out.push(18);
+                    encode_term_canon(list, bound, next_idx, out);
+                }
             }
         }
         VclTerm::FoldUntil {
@@ -6751,6 +6989,19 @@ fn encode_term_canon(
         }
         VclTerm::CheckedValue { expr, .. } => {
             out.push(29);
+            encode_term_canon(expr, bound, next_idx, out);
+        }
+        VclTerm::IntCast {
+            expr,
+            from_ty,
+            to_ty,
+            checked,
+            ..
+        } => {
+            out.push(30);
+            encode_type_canon(from_ty, out);
+            encode_type_canon(to_ty, out);
+            out.push(u8::from(*checked));
             encode_term_canon(expr, bound, next_idx, out);
         }
     }
@@ -7157,6 +7408,10 @@ fn encode_type_alpha_canon_env(ty: &VclType, env: &AdmittedEnv, out: &mut Vec<u8
             encode_type_alpha_canon_env(inner, env, out);
             encode_def_ref_env(*pred, env, out);
         }
+        VclType::I64 => out.push(12),
+        VclType::U32 => out.push(13),
+        VclType::U8 => out.push(14),
+        VclType::Bytes => out.push(15),
     }
 }
 
@@ -7260,6 +7515,22 @@ fn encode_value_alpha_canon_env(val: &VclValue, env: &AdmittedEnv, out: &mut Vec
             encode_type_alpha_canon_env(inner_ty, env, out);
             encode_def_ref_env(*pred, env, out);
             encode_value_alpha_canon_env(value, env, out);
+        }
+        VclValue::I64(i) => {
+            out.push(12);
+            out.extend_from_slice(&i.to_le_bytes());
+        }
+        VclValue::U32(u) => {
+            out.push(13);
+            out.extend_from_slice(&u.to_le_bytes());
+        }
+        VclValue::U8(u) => {
+            out.push(14);
+            out.push(*u);
+        }
+        VclValue::Bytes(bs) => {
+            out.push(15);
+            push_bytes(out, bs);
         }
     }
 }
@@ -7587,6 +7858,33 @@ fn encode_term_alpha_canon_env(
                     out.push(12);
                     encode_term_alpha_canon_env(map, env, bound, next_idx, out);
                 }
+                VclContainerOp::BytesLen { bytes } => {
+                    out.push(13);
+                    encode_term_alpha_canon_env(bytes, env, bound, next_idx, out);
+                }
+                VclContainerOp::BytesIsEmpty { bytes } => {
+                    out.push(14);
+                    encode_term_alpha_canon_env(bytes, env, bound, next_idx, out);
+                }
+                VclContainerOp::BytesGet { bytes, index } => {
+                    out.push(15);
+                    encode_term_alpha_canon_env(bytes, env, bound, next_idx, out);
+                    encode_term_alpha_canon_env(index, env, bound, next_idx, out);
+                }
+                VclContainerOp::BytesSlice { bytes, start, end } => {
+                    out.push(16);
+                    encode_term_alpha_canon_env(bytes, env, bound, next_idx, out);
+                    encode_term_alpha_canon_env(start, env, bound, next_idx, out);
+                    encode_term_alpha_canon_env(end, env, bound, next_idx, out);
+                }
+                VclContainerOp::BytesToList { bytes } => {
+                    out.push(17);
+                    encode_term_alpha_canon_env(bytes, env, bound, next_idx, out);
+                }
+                VclContainerOp::BytesFromList { list } => {
+                    out.push(18);
+                    encode_term_alpha_canon_env(list, env, bound, next_idx, out);
+                }
             }
         }
         VclTerm::FoldUntil {
@@ -7687,6 +7985,19 @@ fn encode_term_alpha_canon_env(
         }
         VclTerm::CheckedValue { expr, .. } => {
             out.push(29);
+            encode_term_alpha_canon_env(expr, env, bound, next_idx, out);
+        }
+        VclTerm::IntCast {
+            expr,
+            from_ty,
+            to_ty,
+            checked,
+            ..
+        } => {
+            out.push(30);
+            encode_type_alpha_canon_env(from_ty, env, out);
+            encode_type_alpha_canon_env(to_ty, env, out);
+            out.push(u8::from(*checked));
             encode_term_alpha_canon_env(expr, env, bound, next_idx, out);
         }
     }
@@ -7810,7 +8121,8 @@ fn find_site_pred_in_term(root: &VclTerm, target_site_id: u32) -> Option<DefId> 
             | VclTerm::StepContinue { state: expr, .. }
             | VclTerm::StepReturn { value: expr, .. }
             | VclTerm::CheckedCheck { expr, .. }
-            | VclTerm::CheckedValue { expr, .. } => stack.push(expr),
+            | VclTerm::CheckedValue { expr, .. }
+            | VclTerm::IntCast { expr, .. } => stack.push(expr),
             VclTerm::Binary { lhs, rhs, .. }
             | VclTerm::ListCons {
                 head: lhs,
@@ -7874,8 +8186,21 @@ fn find_site_pred_in_term(root: &VclTerm, target_site_id: u32) -> Option<DefId> 
                 | VclContainerOp::ListSumInt { list: a }
                 | VclContainerOp::MapLen { map: a }
                 | VclContainerOp::MapKeys { map: a }
-                | VclContainerOp::MapValues { map: a } => stack.push(a),
-                VclContainerOp::MapSet { map, key, val } => {
+                | VclContainerOp::MapValues { map: a }
+                | VclContainerOp::BytesLen { bytes: a }
+                | VclContainerOp::BytesIsEmpty { bytes: a }
+                | VclContainerOp::BytesToList { bytes: a }
+                | VclContainerOp::BytesFromList { list: a } => stack.push(a),
+                VclContainerOp::BytesGet { bytes: a, index: b } => {
+                    stack.push(b);
+                    stack.push(a);
+                }
+                VclContainerOp::MapSet { map, key, val }
+                | VclContainerOp::BytesSlice {
+                    bytes: map,
+                    start: key,
+                    end: val,
+                } => {
                     stack.push(val);
                     stack.push(key);
                     stack.push(map);
@@ -7979,6 +8304,7 @@ fn build_site_vc_term(root: &VclTerm, target_site_id: u32) -> Option<VclTerm> {
                 VclTerm::CheckedFromProved { expr, .. }
                 | VclTerm::CheckedCheck { expr, .. }
                 | VclTerm::CheckedValue { expr, .. }
+                | VclTerm::IntCast { expr, .. }
                 | VclTerm::Unary { expr, .. }
                 | VclTerm::TupleProj { tuple: expr, .. }
                 | VclTerm::SomeLit { value: expr, .. }
@@ -8026,7 +8352,11 @@ fn build_site_vc_term(root: &VclTerm, target_site_id: u32) -> Option<VclTerm> {
                     | VclContainerOp::ListSumInt { list: a }
                     | VclContainerOp::MapLen { map: a }
                     | VclContainerOp::MapKeys { map: a }
-                    | VclContainerOp::MapValues { map: a } => {
+                    | VclContainerOp::MapValues { map: a }
+                    | VclContainerOp::BytesLen { bytes: a }
+                    | VclContainerOp::BytesIsEmpty { bytes: a }
+                    | VclContainerOp::BytesToList { bytes: a }
+                    | VclContainerOp::BytesFromList { list: a } => {
                         work.push(Task::Build(term, 1));
                         work.push(Task::Visit(a));
                     }
@@ -8036,12 +8366,18 @@ fn build_site_vc_term(root: &VclTerm, target_site_id: u32) -> Option<VclTerm> {
                     | VclContainerOp::ListPush { list: a, elem: b }
                     | VclContainerOp::MapContains { map: a, key: b }
                     | VclContainerOp::MapGet { map: a, key: b }
-                    | VclContainerOp::MapRemove { map: a, key: b } => {
+                    | VclContainerOp::MapRemove { map: a, key: b }
+                    | VclContainerOp::BytesGet { bytes: a, index: b } => {
                         work.push(Task::Build(term, 2));
                         work.push(Task::Visit(b));
                         work.push(Task::Visit(a));
                     }
-                    VclContainerOp::MapSet { map, key, val } => {
+                    VclContainerOp::MapSet { map, key, val }
+                    | VclContainerOp::BytesSlice {
+                        bytes: map,
+                        start: key,
+                        end: val,
+                    } => {
                         work.push(Task::Build(term, 3));
                         work.push(Task::Visit(val));
                         work.push(Task::Visit(key));

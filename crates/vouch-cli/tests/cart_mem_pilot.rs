@@ -6,7 +6,7 @@
 //! - Test 3: `check --kernel` verifies all 5 ledger operations, cross-generation laws, and DECs.
 //! - Test 4: `falsify` catches and shrinks `reserve_buggy_partial_write` (`AdapterOkViolated`) and
 //!   replays the saved `.vcases.json` corpus.
-//! - Test 5: `prove` + `audit --no-cache` issue and re-verify `vcl-k2-v2` `.vpf` and `.alethe` certs.
+//! - Test 5: `prove` + `audit --no-cache` issue and re-verify `vcl-k3-v0` `.vpf` and `.alethe` certs.
 //! - Test 6: `codegen --target rust` verifies fail-closed `Checked` gate and `@verify` runtime
 //!   fallback (`CowStage` + `AdapterOkFailed` -> `reserve_inplace`).
 //! - Test 7: Live C11 <-> Vouch differential harness compiling `cartos/core/src/cart_mem.c` when
@@ -372,7 +372,7 @@ fn t5_prove_and_audit_no_cache_verify_vpf_and_alethe_vcl_k2_v2_certs() {
     assert_eq!(jp1["vcl_version"], VCL_VERSION);
     let certs1 = jp1["certificates"].as_array().unwrap();
     assert_eq!(certs1.len(), 3);
-    assert_eq!(certs1[0]["vcl_version"], "vcl-k2-v2");
+    assert_eq!(certs1[0]["vcl_version"], "vcl-k3-v0");
     assert_eq!(certs1[0]["property_kind"], "CheckedConstruct");
     assert_eq!(certs1[1]["property_kind"], "ContractEnsures");
     assert_eq!(certs1[2]["property_kind"], "ContractEnsures");
@@ -413,7 +413,7 @@ fn t5_prove_and_audit_no_cache_verify_vpf_and_alethe_vcl_k2_v2_certs() {
         &pgb_cert,
     ]);
     assert_eq!(cp2, 0, "plan_grant_bounds.alethe prove failed: {jp2}");
-    assert_eq!(jp2["certificates"][0]["vcl_version"], "vcl-k2-v2");
+    assert_eq!(jp2["certificates"][0]["vcl_version"], "vcl-k3-v0");
     assert_eq!(
         jp2["certificates"][0]["proof_source"],
         "alethe-reconstructed"

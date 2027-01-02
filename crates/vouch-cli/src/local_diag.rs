@@ -805,6 +805,16 @@ fn collect_missing_defs_in_prop(
             | VclTerm::TupleProj { tuple: expr, .. }
             | VclTerm::FieldProj { base: expr, .. }
             | VclTerm::CheckedValue { expr, .. } => term_stack.push(expr),
+            VclTerm::IntCast {
+                expr,
+                from_ty,
+                to_ty,
+                ..
+            } => {
+                type_stack.push(from_ty);
+                type_stack.push(to_ty);
+                term_stack.push(expr);
+            }
             VclTerm::SomeLit { elem_ty, value, .. } => {
                 type_stack.push(elem_ty);
                 term_stack.push(value);
@@ -895,6 +905,10 @@ fn collect_missing_defs_in_prop(
             VclTerm::Container { op, .. } => match op {
                 VclContainerOp::ListLen { list }
                 | VclContainerOp::ListSumInt { list }
+                | VclContainerOp::BytesLen { bytes: list }
+                | VclContainerOp::BytesIsEmpty { bytes: list }
+                | VclContainerOp::BytesToList { bytes: list }
+                | VclContainerOp::BytesFromList { list }
                 | VclContainerOp::MapLen { map: list }
                 | VclContainerOp::MapKeys { map: list }
                 | VclContainerOp::MapValues { map: list } => term_stack.push(list),
@@ -911,13 +925,22 @@ fn collect_missing_defs_in_prop(
                     list: lhs,
                     elem: rhs,
                 }
+                | VclContainerOp::BytesGet {
+                    bytes: lhs,
+                    index: rhs,
+                }
                 | VclContainerOp::MapContains { map: lhs, key: rhs }
                 | VclContainerOp::MapGet { map: lhs, key: rhs }
                 | VclContainerOp::MapRemove { map: lhs, key: rhs } => {
                     term_stack.push(rhs);
                     term_stack.push(lhs);
                 }
-                VclContainerOp::MapSet { map, key, val } => {
+                VclContainerOp::BytesSlice {
+                    bytes: map,
+                    start: key,
+                    end: val,
+                }
+                | VclContainerOp::MapSet { map, key, val } => {
                     term_stack.push(val);
                     term_stack.push(key);
                     term_stack.push(map);
@@ -998,7 +1021,11 @@ fn collect_missing_defs_in_prop(
             VclType::Unit
             | VclType::Bool
             | VclType::Int
+            | VclType::I64
             | VclType::U64
+            | VclType::U32
+            | VclType::U8
+            | VclType::Bytes
             | VclType::Struct(_)
             | VclType::Enum(_) => {}
             VclType::Tuple(ts) => {
@@ -1026,7 +1053,14 @@ fn collect_missing_defs_in_prop(
 
     while let Some(v) = val_stack.pop() {
         match v {
-            VclValue::Unit | VclValue::Bool(_) | VclValue::Int(_) | VclValue::U64(_) => {}
+            VclValue::Unit
+            | VclValue::Bool(_)
+            | VclValue::Int(_)
+            | VclValue::I64(_)
+            | VclValue::U64(_)
+            | VclValue::U32(_)
+            | VclValue::U8(_)
+            | VclValue::Bytes(_) => {}
             VclValue::Tuple(vs) | VclValue::Struct { fields: vs, .. } => {
                 for x in vs {
                     val_stack.push(x);
@@ -1564,6 +1598,66 @@ fn generate_domain_from_scalar(
                 summary = format!("{summary} (truncated to {per_binder_cap})");
             }
         }
+        ScalarDomain::I64Range { min, max, .. } => {
+            let total = (*max as i128 - *min as i128) + 1;
+            exhaustive = total <= per_binder_cap as i128;
+            let mut cur = *min;
+            loop {
+                if values.len() >= per_binder_cap {
+                    truncated = true;
+                    exhaustive = false;
+                    break;
+                }
+                values.push(VclValue::I64(cur));
+                if cur == *max {
+                    break;
+                }
+                cur += 1;
+            }
+            if truncated {
+                summary = format!("{summary} (truncated to {per_binder_cap})");
+            }
+        }
+        ScalarDomain::U32Range { min, max, .. } => {
+            let total = (u64::from(*max) - u64::from(*min)) + 1;
+            exhaustive = total <= per_binder_cap as u64;
+            let mut cur = *min;
+            loop {
+                if values.len() >= per_binder_cap {
+                    truncated = true;
+                    exhaustive = false;
+                    break;
+                }
+                values.push(VclValue::U32(cur));
+                if cur == *max {
+                    break;
+                }
+                cur += 1;
+            }
+            if truncated {
+                summary = format!("{summary} (truncated to {per_binder_cap})");
+            }
+        }
+        ScalarDomain::U8Range { min, max, .. } => {
+            let total = (u16::from(*max) - u16::from(*min)) + 1;
+            exhaustive = total <= per_binder_cap as u16;
+            let mut cur = *min;
+            loop {
+                if values.len() >= per_binder_cap {
+                    truncated = true;
+                    exhaustive = false;
+                    break;
+                }
+                values.push(VclValue::U8(cur));
+                if cur == *max {
+                    break;
+                }
+                cur += 1;
+            }
+            if truncated {
+                summary = format!("{summary} (truncated to {per_binder_cap})");
+            }
+        }
     }
 
     if let VclType::Checked { inner, pred } = target_ty {
@@ -1669,6 +1763,50 @@ fn generate_domain_for_type(
             GeneratedDomain {
                 values: dedup[..take].iter().copied().map(VclValue::U64).collect(),
                 summary,
+                exhaustive: false,
+                truncated: false,
+                eval_errors: Vec::new(),
+            }
+        }
+        VclType::I64 => {
+            let raw = [0i64, 1, -1, 2, -2];
+            let take = raw.len().min(per_binder_cap);
+            GeneratedDomain {
+                values: raw[..take].iter().copied().map(VclValue::I64).collect(),
+                summary: format!("sampled i64 {:?}", &raw[..take]),
+                exhaustive: false,
+                truncated: false,
+                eval_errors: Vec::new(),
+            }
+        }
+        VclType::U32 => {
+            let raw = [0u32, 1, 2, 3];
+            let take = raw.len().min(per_binder_cap);
+            GeneratedDomain {
+                values: raw[..take].iter().copied().map(VclValue::U32).collect(),
+                summary: format!("sampled u32 {:?}", &raw[..take]),
+                exhaustive: false,
+                truncated: false,
+                eval_errors: Vec::new(),
+            }
+        }
+        VclType::U8 => {
+            let raw = [0u8, 1, 2, 255];
+            let take = raw.len().min(per_binder_cap);
+            GeneratedDomain {
+                values: raw[..take].iter().copied().map(VclValue::U8).collect(),
+                summary: format!("sampled u8 {:?}", &raw[..take]),
+                exhaustive: false,
+                truncated: false,
+                eval_errors: Vec::new(),
+            }
+        }
+        VclType::Bytes => {
+            let raw: Vec<Vec<u8>> = vec![vec![], vec![0], vec![1, 2]];
+            let take = raw.len().min(per_binder_cap);
+            GeneratedDomain {
+                values: raw.into_iter().take(take).map(VclValue::Bytes).collect(),
+                summary: "sampled Bytes".to_string(),
                 exhaustive: false,
                 truncated: false,
                 eval_errors: Vec::new(),
@@ -2758,7 +2896,11 @@ fn vcl_ty_to_val_type(
         VclType::Unit => Ok(ValType::Tuple(Vec::new())),
         VclType::Bool => Ok(ValType::Bool),
         VclType::Int => Ok(ValType::Int),
+        VclType::I64 => Ok(ValType::I64),
         VclType::U64 => Ok(ValType::U64),
+        VclType::U32 => Ok(ValType::U32),
+        VclType::U8 => Ok(ValType::U8),
+        VclType::Bytes => Ok(ValType::Bytes),
         VclType::Tuple(ts) => {
             let mut out = Vec::with_capacity(ts.len());
             for t in ts {
@@ -2830,7 +2972,11 @@ fn vcl_to_sir_val(
         (VclValue::Unit, ValType::Tuple(ts)) if ts.is_empty() => Ok(SirValue::Tuple(Vec::new())),
         (VclValue::Bool(b), ValType::Bool) => Ok(SirValue::Bool(*b)),
         (VclValue::Int(n), ValType::Int) => Ok(SirValue::Int(n.clone())),
+        (VclValue::I64(n), ValType::I64) => Ok(SirValue::I64(*n)),
         (VclValue::U64(u), ValType::U64) => Ok(SirValue::U64(*u)),
+        (VclValue::U32(u), ValType::U32) => Ok(SirValue::U32(*u)),
+        (VclValue::U8(u), ValType::U8) => Ok(SirValue::U8(*u)),
+        (VclValue::Bytes(bs), ValType::Bytes) => Ok(SirValue::Bytes(bs.clone())),
         (VclValue::Tuple(vs), ValType::Tuple(ts)) if vs.len() == ts.len() => {
             let mut out = Vec::with_capacity(vs.len());
             for (v, t) in vs.iter().zip(ts) {
@@ -2966,7 +3112,11 @@ fn format_vcl_type_pretty(ty: &VclType, vcl_env: &VclEnv) -> String {
         VclType::Unit => "()".to_string(),
         VclType::Bool => "Bool".to_string(),
         VclType::Int => "Int".to_string(),
+        VclType::I64 => "i64".to_string(),
         VclType::U64 => "u64".to_string(),
+        VclType::U32 => "u32".to_string(),
+        VclType::U8 => "u8".to_string(),
+        VclType::Bytes => "Bytes".to_string(),
         VclType::Tuple(ts) => {
             let parts: Vec<String> = ts
                 .iter()
@@ -3011,7 +3161,11 @@ fn format_vcl_value_pretty(val: &VclValue, vcl_env: &VclEnv) -> String {
         VclValue::Unit => "()".to_string(),
         VclValue::Bool(b) => b.to_string(),
         VclValue::Int(n) => n.to_string(),
+        VclValue::I64(n) => format!("{n}i64"),
         VclValue::U64(u) => format!("{u}u64"),
+        VclValue::U32(u) => format!("{u}u32"),
+        VclValue::U8(u) => format!("{u}u8"),
+        VclValue::Bytes(bs) => format!("Bytes({} bytes)", bs.len()),
         VclValue::Tuple(vs) => {
             let parts: Vec<String> = vs
                 .iter()

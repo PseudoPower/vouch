@@ -1111,6 +1111,34 @@ impl Parser {
         })
     }
 
+    fn fold_pos_i64(mag: u64, span: Span) -> Result<i64, Diagnostic> {
+        i64::try_from(mag).map_err(|_| {
+            Diagnostic::new(
+                DiagCode::E0102ParseError,
+                format!("i64 literal '{mag}i64' exceeds i64::MAX ({})", i64::MAX),
+                Some(span),
+            )
+        })
+    }
+
+    fn fold_neg_i64(mag: u64, span: Span) -> Result<i64, Diagnostic> {
+        if mag == i64::MIN.unsigned_abs() {
+            Ok(i64::MIN)
+        } else if let Ok(pos) = i64::try_from(mag) {
+            Ok(-pos)
+        } else {
+            Err(Diagnostic::new(
+                DiagCode::E0102ParseError,
+                format!(
+                    "i64 literal '-{mag}i64' out of range {}..={}",
+                    i64::MIN,
+                    i64::MAX
+                ),
+                Some(span),
+            ))
+        }
+    }
+
     fn parse_pattern(&mut self) -> Result<PatternAst, Diagnostic> {
         let tok = self.peek().clone();
         match tok.kind {
@@ -1126,12 +1154,24 @@ impl Parser {
                 self.bump();
                 Ok(PatternAst::IntLit(n, tok.span))
             }
+            TokenKind::I64Lit(mag) => {
+                self.bump();
+                Ok(PatternAst::I64Lit(
+                    Self::fold_pos_i64(mag, tok.span)?,
+                    tok.span,
+                ))
+            }
             TokenKind::Minus => {
                 let m = self.bump();
                 match self.peek().kind.clone() {
                     TokenKind::IntLit(n) => {
                         let it = self.bump();
                         Ok(PatternAst::IntLit(-n, m.span.merge(it.span)))
+                    }
+                    TokenKind::I64Lit(mag) => {
+                        let it = self.bump();
+                        let sp = m.span.merge(it.span);
+                        Ok(PatternAst::I64Lit(Self::fold_neg_i64(mag, sp)?, sp))
                     }
                     _ => Err(Diagnostic::new(
                         DiagCode::E0102ParseError,
@@ -1143,6 +1183,18 @@ impl Parser {
             TokenKind::U64Lit(u) => {
                 self.bump();
                 Ok(PatternAst::U64Lit(u, tok.span))
+            }
+            TokenKind::U32Lit(u) => {
+                self.bump();
+                Ok(PatternAst::U32Lit(u, tok.span))
+            }
+            TokenKind::U8Lit(u) => {
+                self.bump();
+                Ok(PatternAst::U8Lit(u, tok.span))
+            }
+            TokenKind::BytesLit(b) => {
+                self.bump();
+                Ok(PatternAst::BytesLit(b, tok.span))
             }
             TokenKind::LParen => {
                 let lp = self.bump();
@@ -1553,6 +1605,16 @@ impl Parser {
     fn parse_unary(&mut self) -> Result<ExprAst, Diagnostic> {
         if self.at(&TokenKind::Minus) {
             let tok = self.bump();
+            if let TokenKind::I64Lit(mag) = self.peek().kind
+                && !matches!(self.peek_nth(1).kind, TokenKind::Dot | TokenKind::Question)
+            {
+                let lit_tok = self.bump();
+                let span = tok.span.merge(lit_tok.span);
+                return Ok(ExprAst::I64Lit {
+                    value: Self::fold_neg_i64(mag, span)?,
+                    span,
+                });
+            }
             let inner = self.parse_unary()?;
             let span = tok.span.merge(inner.span());
             return Ok(ExprAst::Unary {
@@ -1664,10 +1726,38 @@ impl Parser {
                     span: tok.span,
                 })
             }
+            TokenKind::I64Lit(mag) => {
+                self.bump();
+                Ok(ExprAst::I64Lit {
+                    value: Self::fold_pos_i64(mag, tok.span)?,
+                    span: tok.span,
+                })
+            }
             TokenKind::U64Lit(u) => {
                 self.bump();
                 Ok(ExprAst::U64Lit {
                     value: u,
+                    span: tok.span,
+                })
+            }
+            TokenKind::U32Lit(u) => {
+                self.bump();
+                Ok(ExprAst::U32Lit {
+                    value: u,
+                    span: tok.span,
+                })
+            }
+            TokenKind::U8Lit(u) => {
+                self.bump();
+                Ok(ExprAst::U8Lit {
+                    value: u,
+                    span: tok.span,
+                })
+            }
+            TokenKind::BytesLit(b) => {
+                self.bump();
+                Ok(ExprAst::BytesLit {
+                    value: b,
                     span: tok.span,
                 })
             }

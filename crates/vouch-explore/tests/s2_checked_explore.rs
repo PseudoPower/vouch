@@ -129,7 +129,7 @@ pub total fn buggy_echo_even(e: EvenInt) -> Int
 
 #[test]
 fn test_checked_eval_display_json_and_equality() {
-    assert_eq!(SIR_VERSION, "sir-s2-v1");
+    assert_eq!(SIR_VERSION, "sir-s3-v0");
 
     let (_sm, res) = compile_single("checked_explore.vch", CHECKED_EXPLORE_VCH);
     let module = res.unwrap_or_else(|ds| panic!("compile failed: {ds:?}"));

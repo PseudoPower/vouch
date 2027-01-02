@@ -41,7 +41,11 @@ use vouch_sir::{
 pub enum SirValue {
     Bool(bool),
     Int(BigInt),
+    I64(i64),
     U64(u64),
+    U32(u32),
+    U8(u8),
+    Bytes(Vec<u8>),
     Tuple(Vec<SirValue>),
     Option(Option<Box<SirValue>>),
     List(Vec<SirValue>),
@@ -70,7 +74,26 @@ impl fmt::Display for SirValue {
         match self {
             SirValue::Bool(b) => write!(f, "{b}"),
             SirValue::Int(n) => write!(f, "{n}"),
+            SirValue::I64(i) => write!(f, "{i}"),
             SirValue::U64(u) => write!(f, "{u}"),
+            SirValue::U32(u) => write!(f, "{u}"),
+            SirValue::U8(u) => write!(f, "{u}"),
+            SirValue::Bytes(bs) => {
+                write!(f, "b\"")?;
+                for &b in bs {
+                    match b {
+                        b'\n' => write!(f, "\\n")?,
+                        b'\r' => write!(f, "\\r")?,
+                        b'\t' => write!(f, "\\t")?,
+                        0 => write!(f, "\\0")?,
+                        b'\\' => write!(f, "\\\\")?,
+                        b'"' => write!(f, "\\\"")?,
+                        0x20..=0x7e => write!(f, "{}", b as char)?,
+                        _ => write!(f, "\\x{b:02x}")?,
+                    }
+                }
+                write!(f, "\"")
+            }
             SirValue::Tuple(vs) => {
                 let s: Vec<String> = vs.iter().map(ToString::to_string).collect();
                 write!(f, "({})", s.join(", "))
@@ -120,7 +143,11 @@ impl Serialize for SirValue {
                     serializer.serialize_str(&n.to_string())
                 }
             }
+            SirValue::I64(i) => serializer.serialize_i64(*i),
             SirValue::U64(u) => serializer.serialize_u64(*u),
+            SirValue::U32(u) => serializer.serialize_u32(*u),
+            SirValue::U8(u) => serializer.serialize_u8(*u),
+            SirValue::Bytes(bs) => serializer.serialize_bytes(bs),
             SirValue::Tuple(vs) | SirValue::List(vs) => {
                 let mut seq = serializer.serialize_seq(Some(vs.len()))?;
                 for v in vs {
@@ -231,7 +258,33 @@ impl SamplingProfile {
         }
         match ty {
             ValType::Bool => vec![SirValue::Bool(false), SirValue::Bool(true)],
+            ValType::I64 => [0, 1, -1, 2, -2, i64::MAX, i64::MIN]
+                .into_iter()
+                .take(max_items)
+                .map(SirValue::I64)
+                .collect(),
             ValType::U64 => self.u64_keys.iter().copied().map(SirValue::U64).collect(),
+            ValType::U32 => [0, 1, 2, u32::MAX]
+                .into_iter()
+                .take(max_items)
+                .map(SirValue::U32)
+                .collect(),
+            ValType::U8 => [0, 1, 2, u8::MAX]
+                .into_iter()
+                .take(max_items)
+                .map(SirValue::U8)
+                .collect(),
+            ValType::Bytes => [
+                Vec::new(),
+                vec![0],
+                vec![1],
+                b"ab".to_vec(),
+                vec![0, u8::MAX],
+            ]
+            .into_iter()
+            .take(max_items)
+            .map(SirValue::Bytes)
+            .collect(),
             ValType::Int => (self.balance_min..=self.balance_max)
                 .map(|i| SirValue::Int(BigInt::from(i)))
                 .collect(),
@@ -622,6 +675,24 @@ pub enum ScalarDomain {
         exhausts_type: bool,
         display: String,
     },
+    I64Range {
+        min: i64,
+        max: i64,
+        exhausts_type: bool,
+        display: String,
+    },
+    U32Range {
+        min: u32,
+        max: u32,
+        exhausts_type: bool,
+        display: String,
+    },
+    U8Range {
+        min: u8,
+        max: u8,
+        exhausts_type: bool,
+        display: String,
+    },
 }
 
 impl ScalarDomain {
@@ -664,11 +735,50 @@ impl ScalarDomain {
         })
     }
 
+    pub fn i64_range(min: i64, max: i64, display: impl Into<String>) -> Result<Self, String> {
+        if min > max {
+            return Err(format!("empty i64 range: min ({min}) > max ({max})"));
+        }
+        Ok(ScalarDomain::I64Range {
+            min,
+            max,
+            exhausts_type: min == i64::MIN && max == i64::MAX,
+            display: display.into(),
+        })
+    }
+
+    pub fn u32_range(min: u32, max: u32, display: impl Into<String>) -> Result<Self, String> {
+        if min > max {
+            return Err(format!("empty u32 range: min ({min}) > max ({max})"));
+        }
+        Ok(ScalarDomain::U32Range {
+            min,
+            max,
+            exhausts_type: min == 0 && max == u32::MAX,
+            display: display.into(),
+        })
+    }
+
+    pub fn u8_range(min: u8, max: u8, display: impl Into<String>) -> Result<Self, String> {
+        if min > max {
+            return Err(format!("empty u8 range: min ({min}) > max ({max})"));
+        }
+        Ok(ScalarDomain::U8Range {
+            min,
+            max,
+            exhausts_type: min == 0 && max == u8::MAX,
+            display: display.into(),
+        })
+    }
+
     pub fn ty(&self) -> ValType {
         match self {
             ScalarDomain::Bool { .. } => ValType::Bool,
             ScalarDomain::IntRange { .. } => ValType::Int,
             ScalarDomain::U64Range { .. } => ValType::U64,
+            ScalarDomain::I64Range { .. } => ValType::I64,
+            ScalarDomain::U32Range { .. } => ValType::U32,
+            ScalarDomain::U8Range { .. } => ValType::U8,
         }
     }
 
@@ -676,7 +786,10 @@ impl ScalarDomain {
         match self {
             ScalarDomain::Bool { exhausts_type, .. } => *exhausts_type,
             ScalarDomain::IntRange { .. } => false,
-            ScalarDomain::U64Range { exhausts_type, .. } => *exhausts_type,
+            ScalarDomain::U64Range { exhausts_type, .. }
+            | ScalarDomain::I64Range { exhausts_type, .. }
+            | ScalarDomain::U32Range { exhausts_type, .. }
+            | ScalarDomain::U8Range { exhausts_type, .. } => *exhausts_type,
         }
     }
 
@@ -684,7 +797,10 @@ impl ScalarDomain {
         match self {
             ScalarDomain::Bool { display, .. }
             | ScalarDomain::IntRange { display, .. }
-            | ScalarDomain::U64Range { display, .. } => display,
+            | ScalarDomain::U64Range { display, .. }
+            | ScalarDomain::I64Range { display, .. }
+            | ScalarDomain::U32Range { display, .. }
+            | ScalarDomain::U8Range { display, .. } => display,
         }
     }
 
@@ -700,6 +816,21 @@ impl ScalarDomain {
                 done: false,
             },
             ScalarDomain::U64Range { min, max, .. } => ScalarDomainIter::U64 {
+                cur: *min,
+                max: *max,
+                done: false,
+            },
+            ScalarDomain::I64Range { min, max, .. } => ScalarDomainIter::I64 {
+                cur: *min,
+                max: *max,
+                done: false,
+            },
+            ScalarDomain::U32Range { min, max, .. } => ScalarDomainIter::U32 {
+                cur: *min,
+                max: *max,
+                done: false,
+            },
+            ScalarDomain::U8Range { min, max, .. } => ScalarDomainIter::U8 {
                 cur: *min,
                 max: *max,
                 done: false,
@@ -721,6 +852,21 @@ pub enum ScalarDomainIter {
     U64 {
         cur: u64,
         max: u64,
+        done: bool,
+    },
+    I64 {
+        cur: i64,
+        max: i64,
+        done: bool,
+    },
+    U32 {
+        cur: u32,
+        max: u32,
+        done: bool,
+    },
+    U8 {
+        cur: u8,
+        max: u8,
         done: bool,
     },
 }
@@ -765,6 +911,48 @@ impl Iterator for ScalarDomainIter {
                         *cur += 1;
                     }
                     Some(SirValue::U64(out))
+                }
+            }
+            ScalarDomainIter::I64 { cur, max, done } => {
+                if *done || *cur > *max {
+                    *done = true;
+                    None
+                } else {
+                    let out = *cur;
+                    if out == *max {
+                        *done = true;
+                    } else {
+                        *cur += 1;
+                    }
+                    Some(SirValue::I64(out))
+                }
+            }
+            ScalarDomainIter::U32 { cur, max, done } => {
+                if *done || *cur > *max {
+                    *done = true;
+                    None
+                } else {
+                    let out = *cur;
+                    if out == *max {
+                        *done = true;
+                    } else {
+                        *cur += 1;
+                    }
+                    Some(SirValue::U32(out))
+                }
+            }
+            ScalarDomainIter::U8 { cur, max, done } => {
+                if *done || *cur > *max {
+                    *done = true;
+                    None
+                } else {
+                    let out = *cur;
+                    if out == *max {
+                        *done = true;
+                    } else {
+                        *cur += 1;
+                    }
+                    Some(SirValue::U8(out))
                 }
             }
         }
@@ -1384,7 +1572,11 @@ fn match_sir_pattern(
         }
         (TypedPattern::BoolLit(a, _), SirValue::Bool(b)) => a == b,
         (TypedPattern::IntLit(a, _), SirValue::Int(b)) => a == b,
+        (TypedPattern::I64Lit(a, _), SirValue::I64(b)) => a == b,
         (TypedPattern::U64Lit(a, _), SirValue::U64(b)) => a == b,
+        (TypedPattern::U32Lit(a, _), SirValue::U32(b)) => a == b,
+        (TypedPattern::U8Lit(a, _), SirValue::U8(b)) => a == b,
+        (TypedPattern::BytesLit(a, _), SirValue::Bytes(b)) => a == b,
         (TypedPattern::Tuple(ps, _), SirValue::Tuple(vs)) => {
             ps.len() == vs.len()
                 && ps
@@ -1425,6 +1617,7 @@ fn iter_sir_collection(val: &SirValue) -> Vec<SirValue> {
             .iter()
             .map(|(k, v)| SirValue::Tuple(vec![k.clone(), v.clone()]))
             .collect(),
+        SirValue::Bytes(bs) => bs.iter().copied().map(SirValue::U8).collect(),
         _ => unreachable!("typechecked collection"),
     }
 }
@@ -1447,8 +1640,26 @@ fn eval_expr_imp(
 
     match &expr.kind {
         TypedExprKind::IntLit(n) => Ok(Control::Val(SirValue::Int(n.clone()))),
+        TypedExprKind::I64Lit(i) => Ok(Control::Val(SirValue::I64(*i))),
         TypedExprKind::U64Lit(u) => Ok(Control::Val(SirValue::U64(*u))),
+        TypedExprKind::U32Lit(u) => Ok(Control::Val(SirValue::U32(*u))),
+        TypedExprKind::U8Lit(u) => Ok(Control::Val(SirValue::U8(*u))),
+        TypedExprKind::BytesLit(bs) => Ok(Control::Val(SirValue::Bytes(bs.clone()))),
         TypedExprKind::BoolLit(b) => Ok(Control::Val(SirValue::Bool(*b))),
+        TypedExprKind::IntCast {
+            expr: inner,
+            to_ty,
+            checked,
+            ..
+        } => {
+            let ctrl = eval_expr_imp(module, inner, env, fuel, limit, contract_override)?;
+            let v = match ctrl {
+                Control::Val(v) => v,
+                ret @ Control::Return(_) => return Ok(ret),
+                Control::Void => unreachable!(),
+            };
+            Ok(Control::Val(eval_sir_int_cast(&v, to_ty, *checked)))
+        }
         TypedExprKind::Local { id, name } => {
             let v = env
                 .get(id)
@@ -1606,6 +1817,16 @@ fn eval_expr_imp(
             };
             match (op, v) {
                 (UnaryOp::Neg, SirValue::Int(n)) => Ok(Control::Val(SirValue::Int(-n))),
+                (UnaryOp::Neg, SirValue::I64(n)) => {
+                    let Some(res) = n.checked_neg() else {
+                        return Err(SirEvalError::DomainError {
+                            op: "i64_neg",
+                            message: "i64 negation overflow (i64::MIN)".to_string(),
+                            span: expr.span,
+                        });
+                    };
+                    Ok(Control::Val(SirValue::I64(res)))
+                }
                 (UnaryOp::Not, SirValue::Bool(b)) => Ok(Control::Val(SirValue::Bool(!b))),
                 _ => unreachable!(),
             }
@@ -1675,56 +1896,6 @@ fn eval_expr_imp(
                     }
                     SirValue::Int(a % b)
                 }
-                (BinOp::Add, SirValue::U64(a), SirValue::U64(b)) => {
-                    let Some(v) = a.checked_add(b) else {
-                        return Err(SirEvalError::DomainError {
-                            op: "u64_add",
-                            message: "u64 addition overflow".to_string(),
-                            span: expr.span,
-                        });
-                    };
-                    SirValue::U64(v)
-                }
-                (BinOp::Sub, SirValue::U64(a), SirValue::U64(b)) => {
-                    let Some(v) = a.checked_sub(b) else {
-                        return Err(SirEvalError::DomainError {
-                            op: "u64_sub",
-                            message: "u64 subtraction underflow".to_string(),
-                            span: expr.span,
-                        });
-                    };
-                    SirValue::U64(v)
-                }
-                (BinOp::Mul, SirValue::U64(a), SirValue::U64(b)) => {
-                    let Some(v) = a.checked_mul(b) else {
-                        return Err(SirEvalError::DomainError {
-                            op: "u64_mul",
-                            message: "u64 multiplication overflow".to_string(),
-                            span: expr.span,
-                        });
-                    };
-                    SirValue::U64(v)
-                }
-                (BinOp::Div, SirValue::U64(a), SirValue::U64(b)) => {
-                    let Some(v) = a.checked_div(b) else {
-                        return Err(SirEvalError::DomainError {
-                            op: "u64_div",
-                            message: "u64 division by zero".to_string(),
-                            span: rhs.span,
-                        });
-                    };
-                    SirValue::U64(v)
-                }
-                (BinOp::Mod, SirValue::U64(a), SirValue::U64(b)) => {
-                    let Some(v) = a.checked_rem(b) else {
-                        return Err(SirEvalError::DomainError {
-                            op: "u64_rem",
-                            message: "u64 modulo by zero".to_string(),
-                            span: rhs.span,
-                        });
-                    };
-                    SirValue::U64(v)
-                }
                 (BinOp::Concat, SirValue::List(mut a), SirValue::List(b)) => {
                     a.extend(b);
                     SirValue::List(a)
@@ -1735,11 +1906,7 @@ fn eval_expr_imp(
                 (BinOp::Le, SirValue::Int(a), SirValue::Int(b)) => SirValue::Bool(a <= b),
                 (BinOp::Gt, SirValue::Int(a), SirValue::Int(b)) => SirValue::Bool(a > b),
                 (BinOp::Ge, SirValue::Int(a), SirValue::Int(b)) => SirValue::Bool(a >= b),
-                (BinOp::Lt, SirValue::U64(a), SirValue::U64(b)) => SirValue::Bool(a < b),
-                (BinOp::Le, SirValue::U64(a), SirValue::U64(b)) => SirValue::Bool(a <= b),
-                (BinOp::Gt, SirValue::U64(a), SirValue::U64(b)) => SirValue::Bool(a > b),
-                (BinOp::Ge, SirValue::U64(a), SirValue::U64(b)) => SirValue::Bool(a >= b),
-                _ => unreachable!(),
+                (op, l, r) => eval_sir_fixed_binop(*op, &l, &r, expr.span, rhs.span)?,
             };
             Ok(Control::Val(out))
         }
@@ -2105,6 +2272,169 @@ fn eval_expr_imp(
                 }),
             }
         }
+    }
+}
+
+fn eval_sir_int_cast(val: &SirValue, to_ty: &ValType, checked: bool) -> SirValue {
+    let converted = match (val, to_ty) {
+        (SirValue::U8(x), ValType::U32) => Some(SirValue::U32(u32::from(*x))),
+        (SirValue::U8(x), ValType::U64) => Some(SirValue::U64(u64::from(*x))),
+        (SirValue::U8(x), ValType::I64) => Some(SirValue::I64(i64::from(*x))),
+        (SirValue::U8(x), ValType::Int) => Some(SirValue::Int(BigInt::from(*x))),
+        (SirValue::U32(x), ValType::U64) => Some(SirValue::U64(u64::from(*x))),
+        (SirValue::U32(x), ValType::I64) => Some(SirValue::I64(i64::from(*x))),
+        (SirValue::U32(x), ValType::Int) => Some(SirValue::Int(BigInt::from(*x))),
+        (SirValue::U64(x), ValType::Int) => Some(SirValue::Int(BigInt::from(*x))),
+        (SirValue::I64(x), ValType::Int) => Some(SirValue::Int(BigInt::from(*x))),
+        (SirValue::Int(x), ValType::I64) => x.to_i64().map(SirValue::I64),
+        (SirValue::Int(x), ValType::U64) => x.to_u64().map(SirValue::U64),
+        (SirValue::Int(x), ValType::U32) => x.to_u32().map(SirValue::U32),
+        (SirValue::Int(x), ValType::U8) => x.to_u8().map(SirValue::U8),
+        (SirValue::I64(x), ValType::U64) => u64::try_from(*x).ok().map(SirValue::U64),
+        (SirValue::I64(x), ValType::U32) => u32::try_from(*x).ok().map(SirValue::U32),
+        (SirValue::I64(x), ValType::U8) => u8::try_from(*x).ok().map(SirValue::U8),
+        (SirValue::U64(x), ValType::I64) => i64::try_from(*x).ok().map(SirValue::I64),
+        (SirValue::U64(x), ValType::U32) => u32::try_from(*x).ok().map(SirValue::U32),
+        (SirValue::U64(x), ValType::U8) => u8::try_from(*x).ok().map(SirValue::U8),
+        (SirValue::U32(x), ValType::U8) => u8::try_from(*x).ok().map(SirValue::U8),
+        _ => None,
+    };
+    if checked {
+        SirValue::Option(converted.map(Box::new))
+    } else {
+        converted.expect("typechecked lossless widening cast")
+    }
+}
+
+macro_rules! eval_sir_fixed_arm {
+    ($op:expr, $a:expr, $b:expr, $wrap:path, $ty_name:expr, $sub_noun:expr, $add:expr, $sub:expr, $mul:expr, $div:expr, $rem:expr, $expr_span:expr, $rhs_span:expr) => {
+        match $op {
+            BinOp::Add => $a
+                .checked_add($b)
+                .map($wrap)
+                .ok_or(SirEvalError::DomainError {
+                    op: $add,
+                    message: format!("{} addition overflow", $ty_name),
+                    span: $expr_span,
+                }),
+            BinOp::Sub => $a
+                .checked_sub($b)
+                .map($wrap)
+                .ok_or(SirEvalError::DomainError {
+                    op: $sub,
+                    message: format!("{} {}", $ty_name, $sub_noun),
+                    span: $expr_span,
+                }),
+            BinOp::Mul => $a
+                .checked_mul($b)
+                .map($wrap)
+                .ok_or(SirEvalError::DomainError {
+                    op: $mul,
+                    message: format!("{} multiplication overflow", $ty_name),
+                    span: $expr_span,
+                }),
+            BinOp::Div => $a
+                .checked_div($b)
+                .map($wrap)
+                .ok_or_else(|| SirEvalError::DomainError {
+                    op: $div,
+                    message: if $b == 0 {
+                        format!("{} division by zero", $ty_name)
+                    } else {
+                        format!("{} division overflow", $ty_name)
+                    },
+                    span: $rhs_span,
+                }),
+            BinOp::Mod => $a
+                .checked_rem($b)
+                .map($wrap)
+                .ok_or_else(|| SirEvalError::DomainError {
+                    op: $rem,
+                    message: if $b == 0 {
+                        format!("{} remainder by zero", $ty_name)
+                    } else {
+                        format!("{} remainder overflow", $ty_name)
+                    },
+                    span: $rhs_span,
+                }),
+            BinOp::Lt => Ok(SirValue::Bool($a < $b)),
+            BinOp::Le => Ok(SirValue::Bool($a <= $b)),
+            BinOp::Gt => Ok(SirValue::Bool($a > $b)),
+            BinOp::Ge => Ok(SirValue::Bool($a >= $b)),
+            _ => unreachable!(),
+        }
+    };
+}
+
+fn eval_sir_fixed_binop(
+    op: BinOp,
+    lhs: &SirValue,
+    rhs: &SirValue,
+    expr_span: Span,
+    rhs_span: Span,
+) -> Result<SirValue, SirEvalError> {
+    match (lhs, rhs) {
+        (SirValue::U64(a), SirValue::U64(b)) => eval_sir_fixed_arm!(
+            op,
+            *a,
+            *b,
+            SirValue::U64,
+            "u64",
+            "subtraction underflow",
+            "u64_add",
+            "u64_sub",
+            "u64_mul",
+            "u64_div",
+            "u64_rem",
+            expr_span,
+            rhs_span
+        ),
+        (SirValue::U32(a), SirValue::U32(b)) => eval_sir_fixed_arm!(
+            op,
+            *a,
+            *b,
+            SirValue::U32,
+            "u32",
+            "subtraction underflow",
+            "u32_add",
+            "u32_sub",
+            "u32_mul",
+            "u32_div",
+            "u32_rem",
+            expr_span,
+            rhs_span
+        ),
+        (SirValue::U8(a), SirValue::U8(b)) => eval_sir_fixed_arm!(
+            op,
+            *a,
+            *b,
+            SirValue::U8,
+            "u8",
+            "subtraction underflow",
+            "u8_add",
+            "u8_sub",
+            "u8_mul",
+            "u8_div",
+            "u8_rem",
+            expr_span,
+            rhs_span
+        ),
+        (SirValue::I64(a), SirValue::I64(b)) => eval_sir_fixed_arm!(
+            op,
+            *a,
+            *b,
+            SirValue::I64,
+            "i64",
+            "subtraction overflow",
+            "i64_add",
+            "i64_sub",
+            "i64_mul",
+            "i64_div",
+            "i64_rem",
+            expr_span,
+            rhs_span
+        ),
+        _ => unreachable!(),
     }
 }
 
@@ -2482,6 +2812,78 @@ fn eval_container_op_imp(
                 out.insert(k, nv);
             }
             Ok(Control::Val(SirValue::Map(out)))
+        }
+        TypedContainerOp::BytesLen(bytes) => {
+            let SirValue::Bytes(bs) = eval_val!(bytes, env, contract_override) else {
+                unreachable!()
+            };
+            Ok(Control::Val(SirValue::Int(BigInt::from(bs.len()))))
+        }
+        TypedContainerOp::BytesIsEmpty(bytes) => {
+            let SirValue::Bytes(bs) = eval_val!(bytes, env, contract_override) else {
+                unreachable!()
+            };
+            Ok(Control::Val(SirValue::Bool(bs.is_empty())))
+        }
+        TypedContainerOp::BytesGet { bytes, index } => {
+            let SirValue::Bytes(bs) = eval_val!(bytes, env, contract_override.as_deref_mut())
+            else {
+                unreachable!()
+            };
+            let SirValue::Int(idx) = eval_val!(index, env, contract_override) else {
+                unreachable!()
+            };
+            let found = if idx.is_negative() {
+                None
+            } else {
+                idx.to_usize()
+                    .and_then(|i| bs.get(i).copied().map(SirValue::U8))
+            };
+            Ok(Control::Val(SirValue::Option(found.map(Box::new))))
+        }
+        TypedContainerOp::BytesSlice { bytes, start, end } => {
+            let SirValue::Bytes(bs) = eval_val!(bytes, env, contract_override.as_deref_mut())
+            else {
+                unreachable!()
+            };
+            let SirValue::Int(sv) = eval_val!(start, env, contract_override.as_deref_mut()) else {
+                unreachable!()
+            };
+            let SirValue::Int(ev) = eval_val!(end, env, contract_override) else {
+                unreachable!()
+            };
+            let sliced = if sv.is_negative() || ev < sv {
+                None
+            } else {
+                match (sv.to_usize(), ev.to_usize()) {
+                    (Some(s), Some(e)) if s <= e && e <= bs.len() => {
+                        Some(SirValue::Bytes(bs[s..e].to_vec()))
+                    }
+                    _ => None,
+                }
+            };
+            Ok(Control::Val(SirValue::Option(sliced.map(Box::new))))
+        }
+        TypedContainerOp::BytesToList(bytes) => {
+            let SirValue::Bytes(bs) = eval_val!(bytes, env, contract_override) else {
+                unreachable!()
+            };
+            Ok(Control::Val(SirValue::List(
+                bs.into_iter().map(SirValue::U8).collect(),
+            )))
+        }
+        TypedContainerOp::BytesFromList(list) => {
+            let SirValue::List(items) = eval_val!(list, env, contract_override) else {
+                unreachable!()
+            };
+            let mut bs = Vec::with_capacity(items.len());
+            for item in items {
+                let SirValue::U8(b) = item else {
+                    unreachable!()
+                };
+                bs.push(b);
+            }
+            Ok(Control::Val(SirValue::Bytes(bs)))
         }
     }
 }
@@ -4327,7 +4729,11 @@ fn sir_values_structurally_equal(a: &SirValue, b: &SirValue) -> bool {
     match (a, b) {
         (SirValue::Bool(x), SirValue::Bool(y)) => x == y,
         (SirValue::Int(x), SirValue::Int(y)) => x == y,
+        (SirValue::I64(x), SirValue::I64(y)) => x == y,
         (SirValue::U64(x), SirValue::U64(y)) => x == y,
+        (SirValue::U32(x), SirValue::U32(y)) => x == y,
+        (SirValue::U8(x), SirValue::U8(y)) => x == y,
+        (SirValue::Bytes(x), SirValue::Bytes(y)) => x == y,
         (SirValue::Tuple(xs), SirValue::Tuple(ys)) | (SirValue::List(xs), SirValue::List(ys)) => {
             xs.len() == ys.len()
                 && xs
@@ -4410,7 +4816,13 @@ fn sir_values_structurally_equal(a: &SirValue, b: &SirValue) -> bool {
 
 pub(crate) fn remap_sir_value_for_module(val: &SirValue, target_mod: &SirModule) -> SirValue {
     match val {
-        SirValue::Bool(_) | SirValue::Int(_) | SirValue::U64(_) => val.clone(),
+        SirValue::Bool(_)
+        | SirValue::Int(_)
+        | SirValue::I64(_)
+        | SirValue::U64(_)
+        | SirValue::U32(_)
+        | SirValue::U8(_)
+        | SirValue::Bytes(_) => val.clone(),
         SirValue::Tuple(vs) => SirValue::Tuple(
             vs.iter()
                 .map(|v| remap_sir_value_for_module(v, target_mod))

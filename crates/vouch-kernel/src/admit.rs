@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use num_traits::Zero;
+use num_traits::{ToPrimitive, Zero};
 use sha2::{Digest, Sha256};
 
 use crate::types::*;
@@ -54,7 +54,14 @@ impl<'a> TypeRegistry<'a> {
         visiting_enums: &mut BTreeSet<EnumId>,
     ) -> Result<(), KernelError> {
         match ty {
-            VclType::Unit | VclType::Bool | VclType::Int | VclType::U64 => Ok(()),
+            VclType::Unit
+            | VclType::Bool
+            | VclType::Int
+            | VclType::I64
+            | VclType::U64
+            | VclType::U32
+            | VclType::U8
+            | VclType::Bytes => Ok(()),
             VclType::Tuple(ts) => {
                 for t in ts {
                     self.validate_type_inner(
@@ -257,7 +264,11 @@ impl<'a> TypeRegistry<'a> {
             VclValue::Unit => VclType::Unit,
             VclValue::Bool(_) => VclType::Bool,
             VclValue::Int(_) => VclType::Int,
+            VclValue::I64(_) => VclType::I64,
             VclValue::U64(_) => VclType::U64,
+            VclValue::U32(_) => VclType::U32,
+            VclValue::U8(_) => VclType::U8,
+            VclValue::Bytes(_) => VclType::Bytes,
             VclValue::Tuple(vs) => {
                 let exp_elems = match expected {
                     Some(VclType::Tuple(ts)) if ts.len() == vs.len() => Some(ts.as_slice()),
@@ -464,6 +475,12 @@ pub(crate) enum CanonTerm {
     CheckedCheck(DefId, Box<CanonTerm>),
     CheckedFromProved(u32, DefId, Box<CanonTerm>),
     CheckedValue(Box<CanonTerm>),
+    IntCast {
+        expr: Box<CanonTerm>,
+        from_ty: VclType,
+        to_ty: VclType,
+        checked: bool,
+    },
 }
 
 enum CanonEnv<'a> {
@@ -509,6 +526,10 @@ impl CanonTerm {
                     (VclUnaryOp::Neg, CanonTerm::Lit(VclValue::Int(n))) => {
                         Some(CanonTerm::Lit(VclValue::Int(-n)))
                     }
+                    (VclUnaryOp::Neg, CanonTerm::Lit(VclValue::I64(n))) => n
+                        .checked_neg()
+                        .map(|v| CanonTerm::Lit(VclValue::I64(v)))
+                        .or_else(|| Some(CanonTerm::Unary(*op, Box::new(ce)))),
                     (VclUnaryOp::Not, CanonTerm::Lit(VclValue::Bool(b))) => {
                         Some(CanonTerm::Lit(VclValue::Bool(!b)))
                     }
@@ -534,23 +555,10 @@ impl CanonTerm {
                         CanonTerm::Lit(VclValue::Int(a)),
                         CanonTerm::Lit(VclValue::Int(b)),
                     ) => Some(CanonTerm::Lit(VclValue::Int(a * b))),
-                    (
-                        VclBinOp::Add,
-                        CanonTerm::Lit(VclValue::U64(a)),
-                        CanonTerm::Lit(VclValue::U64(b)),
-                    ) if a.checked_add(*b).is_some() => Some(CanonTerm::Lit(VclValue::U64(a + b))),
-                    (
-                        VclBinOp::Sub,
-                        CanonTerm::Lit(VclValue::U64(a)),
-                        CanonTerm::Lit(VclValue::U64(b)),
-                    ) if a.checked_sub(*b).is_some() => Some(CanonTerm::Lit(VclValue::U64(a - b))),
-                    (
-                        VclBinOp::Mul,
-                        CanonTerm::Lit(VclValue::U64(a)),
-                        CanonTerm::Lit(VclValue::U64(b)),
-                    ) if a.checked_mul(*b).is_some() => Some(CanonTerm::Lit(VclValue::U64(a * b))),
                     (_, CanonTerm::Lit(lv), CanonTerm::Lit(rv)) => {
-                        if let Some(res) = eval_lit_binop(*op, lv, rv) {
+                        if let Some(res) = canon_fold_fixed_arith(*op, lv, rv) {
+                            Some(CanonTerm::Lit(res))
+                        } else if let Some(res) = eval_lit_binop(*op, lv, rv) {
                             Some(CanonTerm::Lit(VclValue::Bool(res)))
                         } else {
                             Some(CanonTerm::Binary(*op, Box::new(cl), Box::new(cr)))
@@ -737,6 +745,33 @@ impl CanonTerm {
                     VclContainerOp::MapValues { map } => {
                         (12u8, vec![Self::from_term_env(map, env)?])
                     }
+                    VclContainerOp::BytesLen { bytes } => {
+                        (13u8, vec![Self::from_term_env(bytes, env)?])
+                    }
+                    VclContainerOp::BytesIsEmpty { bytes } => {
+                        (14u8, vec![Self::from_term_env(bytes, env)?])
+                    }
+                    VclContainerOp::BytesGet { bytes, index } => (
+                        15u8,
+                        vec![
+                            Self::from_term_env(bytes, env)?,
+                            Self::from_term_env(index, env)?,
+                        ],
+                    ),
+                    VclContainerOp::BytesSlice { bytes, start, end } => (
+                        16u8,
+                        vec![
+                            Self::from_term_env(bytes, env)?,
+                            Self::from_term_env(start, env)?,
+                            Self::from_term_env(end, env)?,
+                        ],
+                    ),
+                    VclContainerOp::BytesToList { bytes } => {
+                        (17u8, vec![Self::from_term_env(bytes, env)?])
+                    }
+                    VclContainerOp::BytesFromList { list } => {
+                        (18u8, vec![Self::from_term_env(list, env)?])
+                    }
                 };
                 Some(CanonTerm::Container(tag, args))
             }
@@ -761,6 +796,27 @@ impl CanonTerm {
                 } else {
                     Some(CanonTerm::CheckedValue(Box::new(ce)))
                 }
+            }
+            VclTerm::IntCast {
+                expr,
+                from_ty,
+                to_ty,
+                checked,
+                ..
+            } => {
+                let ce = Self::from_term_env(expr, env)?;
+                if !checked
+                    && let CanonTerm::Lit(v) = &ce
+                    && let Some(folded) = fold_widen_lit(v, from_ty, to_ty)
+                {
+                    return Some(CanonTerm::Lit(folded));
+                }
+                Some(CanonTerm::IntCast {
+                    expr: Box::new(ce),
+                    from_ty: from_ty.clone(),
+                    to_ty: to_ty.clone(),
+                    checked: *checked,
+                })
             }
             // Match and higher-order combinators are conservatively non-canonical.
             VclTerm::Match { .. }
@@ -787,7 +843,8 @@ impl CanonTerm {
             | CanonTerm::StepReturn(_, _, e)
             | CanonTerm::CheckedCheck(_, e)
             | CanonTerm::CheckedFromProved(_, _, e)
-            | CanonTerm::CheckedValue(e) => e.mentions_any(vars),
+            | CanonTerm::CheckedValue(e)
+            | CanonTerm::IntCast { expr: e, .. } => e.mentions_any(vars),
             CanonTerm::Binary(_, l, r) | CanonTerm::ListCons(l, r) => {
                 l.mentions_any(vars) || r.mentions_any(vars)
             }
@@ -809,16 +866,158 @@ impl CanonTerm {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum FixedIntKind {
+    U8,
+    U32,
+    U64,
+    I64,
+}
+
+impl FixedIntKind {
+    fn from_vcl_type(ty: &VclType) -> Option<Self> {
+        match ty {
+            VclType::U8 => Some(Self::U8),
+            VclType::U32 => Some(Self::U32),
+            VclType::U64 => Some(Self::U64),
+            VclType::I64 => Some(Self::I64),
+            _ => None,
+        }
+    }
+
+    fn min_i128(self) -> i128 {
+        match self {
+            Self::U8 | Self::U32 | Self::U64 => 0,
+            Self::I64 => i128::from(i64::MIN),
+        }
+    }
+
+    fn max_i128(self) -> i128 {
+        match self {
+            Self::U8 => i128::from(u8::MAX),
+            Self::U32 => i128::from(u32::MAX),
+            Self::U64 => i128::from(u64::MAX),
+            Self::I64 => i128::from(i64::MAX),
+        }
+    }
+
+    fn is_unsigned(self) -> bool {
+        !matches!(self, Self::I64)
+    }
+
+    fn max_vcl_value(self) -> VclValue {
+        match self {
+            Self::U8 => VclValue::U8(u8::MAX),
+            Self::U32 => VclValue::U32(u32::MAX),
+            Self::U64 => VclValue::U64(u64::MAX),
+            Self::I64 => VclValue::I64(i64::MAX),
+        }
+    }
+
+    fn add_op(self) -> &'static str {
+        match self {
+            Self::U8 => "u8_add",
+            Self::U32 => "u32_add",
+            Self::U64 => "u64_add",
+            Self::I64 => "i64_add",
+        }
+    }
+
+    fn sub_op(self) -> &'static str {
+        match self {
+            Self::U8 => "u8_sub",
+            Self::U32 => "u32_sub",
+            Self::U64 => "u64_sub",
+            Self::I64 => "i64_sub",
+        }
+    }
+
+    fn mul_op(self) -> &'static str {
+        match self {
+            Self::U8 => "u8_mul",
+            Self::U32 => "u32_mul",
+            Self::U64 => "u64_mul",
+            Self::I64 => "i64_mul",
+        }
+    }
+
+    fn div_op(self) -> &'static str {
+        match self {
+            Self::U8 => "u8_div",
+            Self::U32 => "u32_div",
+            Self::U64 => "u64_div",
+            Self::I64 => "i64_div",
+        }
+    }
+
+    fn rem_op(self) -> &'static str {
+        match self {
+            Self::U8 => "u8_rem",
+            Self::U32 => "u32_rem",
+            Self::U64 => "u64_rem",
+            Self::I64 => "i64_rem",
+        }
+    }
+}
+
+fn fixed_val_as_i128_kind(val: &VclValue) -> Option<(i128, FixedIntKind)> {
+    match val {
+        VclValue::U8(u) => Some((i128::from(*u), FixedIntKind::U8)),
+        VclValue::U32(u) => Some((i128::from(*u), FixedIntKind::U32)),
+        VclValue::U64(u) => Some((i128::from(*u), FixedIntKind::U64)),
+        VclValue::I64(i) => Some((i128::from(*i), FixedIntKind::I64)),
+        _ => None,
+    }
+}
+
+fn canon_fold_fixed_arith(op: VclBinOp, lv: &VclValue, rv: &VclValue) -> Option<VclValue> {
+    match (op, lv, rv) {
+        (VclBinOp::Add, VclValue::I64(a), VclValue::I64(b)) => a.checked_add(*b).map(VclValue::I64),
+        (VclBinOp::Sub, VclValue::I64(a), VclValue::I64(b)) => a.checked_sub(*b).map(VclValue::I64),
+        (VclBinOp::Mul, VclValue::I64(a), VclValue::I64(b)) => a.checked_mul(*b).map(VclValue::I64),
+        (VclBinOp::Add, VclValue::U64(a), VclValue::U64(b)) => a.checked_add(*b).map(VclValue::U64),
+        (VclBinOp::Sub, VclValue::U64(a), VclValue::U64(b)) => a.checked_sub(*b).map(VclValue::U64),
+        (VclBinOp::Mul, VclValue::U64(a), VclValue::U64(b)) => a.checked_mul(*b).map(VclValue::U64),
+        (VclBinOp::Add, VclValue::U32(a), VclValue::U32(b)) => a.checked_add(*b).map(VclValue::U32),
+        (VclBinOp::Sub, VclValue::U32(a), VclValue::U32(b)) => a.checked_sub(*b).map(VclValue::U32),
+        (VclBinOp::Mul, VclValue::U32(a), VclValue::U32(b)) => a.checked_mul(*b).map(VclValue::U32),
+        (VclBinOp::Add, VclValue::U8(a), VclValue::U8(b)) => a.checked_add(*b).map(VclValue::U8),
+        (VclBinOp::Sub, VclValue::U8(a), VclValue::U8(b)) => a.checked_sub(*b).map(VclValue::U8),
+        (VclBinOp::Mul, VclValue::U8(a), VclValue::U8(b)) => a.checked_mul(*b).map(VclValue::U8),
+        _ => None,
+    }
+}
+
+fn fold_widen_lit(val: &VclValue, from_ty: &VclType, to_ty: &VclType) -> Option<VclValue> {
+    if !is_valid_int_cast(from_ty, to_ty, false) || &val.ty() != from_ty {
+        return None;
+    }
+    match (val, to_ty) {
+        (VclValue::U8(x), VclType::U32) => Some(VclValue::U32(u32::from(*x))),
+        (VclValue::U8(x), VclType::U64) => Some(VclValue::U64(u64::from(*x))),
+        (VclValue::U8(x), VclType::I64) => Some(VclValue::I64(i64::from(*x))),
+        (VclValue::U8(x), VclType::Int) => Some(VclValue::Int(num_bigint::BigInt::from(*x))),
+        (VclValue::U32(x), VclType::U64) => Some(VclValue::U64(u64::from(*x))),
+        (VclValue::U32(x), VclType::I64) => Some(VclValue::I64(i64::from(*x))),
+        (VclValue::U32(x), VclType::Int) => Some(VclValue::Int(num_bigint::BigInt::from(*x))),
+        (VclValue::U64(x), VclType::Int) => Some(VclValue::Int(num_bigint::BigInt::from(*x))),
+        (VclValue::I64(x), VclType::Int) => Some(VclValue::Int(num_bigint::BigInt::from(*x))),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PathFacts {
     pub(crate) nonzero: BTreeSet<CanonTerm>,
     pub(crate) known_true: BTreeSet<CanonTerm>,
     pub(crate) known_false: BTreeSet<CanonTerm>,
     pub(crate) alias_env: BTreeMap<VarId, CanonTerm>,
-    /// Sound mathematical lower bounds `t >= lo` for `u64`-typed canonical terms `t`.
-    pub(crate) u64_lower: BTreeMap<CanonTerm, u64>,
-    /// Sound mathematical upper bounds `t <= hi` for `u64`-typed canonical terms `t`.
-    pub(crate) u64_upper: BTreeMap<CanonTerm, u64>,
+    /// Sound mathematical lower bounds `t >= lo` for fixed-width terms `t`.
+    pub(crate) fixed_lower: BTreeMap<CanonTerm, i128>,
+    /// Sound mathematical upper bounds `t <= hi` for fixed-width terms `t`.
+    pub(crate) fixed_upper: BTreeMap<CanonTerm, i128>,
+    /// Inferred fixed-width scalar kind when established by comparisons.
+    pub(crate) fixed_kinds: BTreeMap<CanonTerm, FixedIntKind>,
     /// Sound relational facts `a >= b` over ordered canonical terms.
     pub(crate) ge_pairs: BTreeSet<(CanonTerm, CanonTerm)>,
 }
@@ -853,14 +1052,20 @@ impl PathFacts {
                 .filter(|(k, v)| !shadowed.contains(k) && !v.mentions_any(shadowed))
                 .map(|(k, v)| (*k, v.clone()))
                 .collect(),
-            u64_lower: self
-                .u64_lower
+            fixed_lower: self
+                .fixed_lower
                 .iter()
                 .filter(|(k, _)| !k.mentions_any(shadowed))
                 .map(|(k, v)| (k.clone(), *v))
                 .collect(),
-            u64_upper: self
-                .u64_upper
+            fixed_upper: self
+                .fixed_upper
+                .iter()
+                .filter(|(k, _)| !k.mentions_any(shadowed))
+                .map(|(k, v)| (k.clone(), *v))
+                .collect(),
+            fixed_kinds: self
+                .fixed_kinds
                 .iter()
                 .filter(|(k, _)| !k.mentions_any(shadowed))
                 .map(|(k, v)| (k.clone(), *v))
@@ -874,94 +1079,237 @@ impl PathFacts {
         }
     }
 
-    fn tighten_u64_lower(&mut self, term: CanonTerm, lo: u64) {
+    fn tighten_fixed_lower(&mut self, term: CanonTerm, lo: i128, kind: FixedIntKind) {
         if !matches!(term, CanonTerm::Lit(_)) {
-            self.u64_lower
+            self.fixed_kinds.entry(term.clone()).or_insert(kind);
+            self.fixed_lower
                 .entry(term)
                 .and_modify(|cur| *cur = (*cur).max(lo))
                 .or_insert(lo);
         }
     }
 
-    fn tighten_u64_upper(&mut self, term: CanonTerm, hi: u64) {
+    fn tighten_fixed_upper(&mut self, term: CanonTerm, hi: i128, kind: FixedIntKind) {
         if !matches!(term, CanonTerm::Lit(_)) {
-            self.u64_upper
+            self.fixed_kinds.entry(term.clone()).or_insert(kind);
+            self.fixed_upper
                 .entry(term)
                 .and_modify(|cur| *cur = (*cur).min(hi))
                 .or_insert(hi);
         }
     }
 
-    fn has_u64_bound(&self, term: &CanonTerm) -> bool {
-        matches!(term, CanonTerm::Lit(VclValue::U64(_)))
-            || self.u64_lower.contains_key(term)
-            || self.u64_upper.contains_key(term)
+    fn has_fixed_bound(&self, term: &CanonTerm) -> bool {
+        match term {
+            CanonTerm::Lit(v) => fixed_val_as_i128_kind(v).is_some(),
+            CanonTerm::IntCast { checked: false, .. } => true,
+            _ => {
+                self.fixed_lower.contains_key(term)
+                    || self.fixed_upper.contains_key(term)
+                    || self.fixed_kinds.contains_key(term)
+            }
+        }
     }
 
-    /// Derive a sound mathematical `[lo, hi]` interval for a `u64`-typed canonical term.
-    pub(crate) fn u64_bounds(&self, canon: &CanonTerm) -> (u64, u64) {
+    fn infer_fixed_kind(&self, canon: &CanonTerm) -> Option<FixedIntKind> {
+        if let Some(&k) = self.fixed_kinds.get(canon) {
+            return Some(k);
+        }
+        match canon {
+            CanonTerm::Lit(v) => fixed_val_as_i128_kind(v).map(|(_, k)| k),
+            CanonTerm::IntCast {
+                to_ty,
+                checked: false,
+                ..
+            } => FixedIntKind::from_vcl_type(to_ty),
+            CanonTerm::Unary(VclUnaryOp::Neg, inner) => self.infer_fixed_kind(inner),
+            CanonTerm::Binary(
+                VclBinOp::Add | VclBinOp::Sub | VclBinOp::Mul | VclBinOp::Div | VclBinOp::Mod,
+                a,
+                b,
+            ) => self
+                .infer_fixed_kind(a)
+                .or_else(|| self.infer_fixed_kind(b)),
+            _ => None,
+        }
+    }
+
+    /// Derive a sound mathematical `[lo, hi]` interval for a fixed-width canonical term.
+    pub(crate) fn fixed_bounds_with_kind(
+        &self,
+        canon: &CanonTerm,
+        default_kind: Option<FixedIntKind>,
+    ) -> (i128, i128) {
+        let eff_kind = default_kind.or_else(|| self.infer_fixed_kind(canon));
+        let (type_lo, type_hi) =
+            eff_kind.map_or((i128::MIN, i128::MAX), |k| (k.min_i128(), k.max_i128()));
         let (mut lo, mut hi) = match canon {
-            CanonTerm::Lit(VclValue::U64(k)) => (*k, *k),
-            CanonTerm::Binary(op, a, b) => {
-                let (a_lo, a_hi) = self.u64_bounds(a);
-                let (b_lo, b_hi) = self.u64_bounds(b);
-                match op {
-                    VclBinOp::Add => (
-                        a_lo.saturating_add(b_lo),
-                        (u128::from(a_hi) + u128::from(b_hi)).min(u128::from(u64::MAX)) as u64,
-                    ),
-                    VclBinOp::Sub => (a_lo.saturating_sub(b_hi), a_hi.saturating_sub(b_lo)),
-                    VclBinOp::Mul => (
-                        a_lo.saturating_mul(b_lo),
-                        (u128::from(a_hi) * u128::from(b_hi)).min(u128::from(u64::MAX)) as u64,
-                    ),
-                    VclBinOp::Div => {
-                        let d_lo = a_lo.checked_div(b_hi).unwrap_or(0);
-                        let d_hi = a_hi.checked_div(b_lo).unwrap_or(a_hi);
-                        (d_lo, d_hi)
-                    }
-                    VclBinOp::Mod => {
-                        let m_hi = b_hi.checked_sub(1).map_or(0, |b1| a_hi.min(b1));
-                        (0, m_hi)
-                    }
-                    _ => (0, u64::MAX),
+            CanonTerm::Lit(v) => {
+                if let Some((n, _)) = fixed_val_as_i128_kind(v) {
+                    (n, n)
+                } else if let VclValue::Int(n) = v
+                    && let Some(i) = n.to_i128()
+                {
+                    (i, i)
+                } else {
+                    (type_lo, type_hi)
                 }
             }
-            _ => (0, u64::MAX),
+            CanonTerm::IntCast {
+                expr,
+                from_ty,
+                checked: false,
+                ..
+            } => self.fixed_bounds_with_kind(expr, FixedIntKind::from_vcl_type(from_ty)),
+            CanonTerm::Unary(VclUnaryOp::Neg, inner) => {
+                let (a_lo, a_hi) = self.fixed_bounds_with_kind(inner, eff_kind);
+                let n_lo = a_hi.checked_neg().map_or(type_lo, |v| v.max(type_lo));
+                let n_hi = a_lo.checked_neg().map_or(type_hi, |v| v.min(type_hi));
+                (n_lo, n_hi)
+            }
+            CanonTerm::Binary(op, a, b) => {
+                let (a_lo, a_hi) = self.fixed_bounds_with_kind(a, eff_kind);
+                let (b_lo, b_hi) = self.fixed_bounds_with_kind(b, eff_kind);
+                match op {
+                    VclBinOp::Add => (
+                        a_lo.checked_add(b_lo).map_or(type_lo, |v| v.max(type_lo)),
+                        a_hi.checked_add(b_hi).map_or(type_hi, |v| v.min(type_hi)),
+                    ),
+                    VclBinOp::Sub => (
+                        a_lo.checked_sub(b_hi).map_or(type_lo, |v| v.max(type_lo)),
+                        a_hi.checked_sub(b_lo).map_or(type_hi, |v| v.min(type_hi)),
+                    ),
+                    VclBinOp::Mul => {
+                        let corners = [
+                            a_lo.checked_mul(b_lo),
+                            a_lo.checked_mul(b_hi),
+                            a_hi.checked_mul(b_lo),
+                            a_hi.checked_mul(b_hi),
+                        ];
+                        if corners.iter().all(Option::is_some) {
+                            let vals: Vec<i128> = corners.into_iter().flatten().collect();
+                            let p_lo = vals.iter().copied().min().unwrap();
+                            let p_hi = vals.iter().copied().max().unwrap();
+                            (p_lo.max(type_lo), p_hi.min(type_hi))
+                        } else {
+                            (type_lo, type_hi)
+                        }
+                    }
+                    VclBinOp::Div => {
+                        if b_lo >= 1 && a_lo >= 0 {
+                            (
+                                a_lo.checked_div(b_hi).unwrap_or(0).max(type_lo),
+                                a_hi.checked_div(b_lo).unwrap_or(a_hi).min(type_hi),
+                            )
+                        } else if b_lo >= 1 || b_hi <= -1 {
+                            let corners = [
+                                a_lo.checked_div(b_lo),
+                                a_lo.checked_div(b_hi),
+                                a_hi.checked_div(b_lo),
+                                a_hi.checked_div(b_hi),
+                            ];
+                            if corners.iter().all(Option::is_some) {
+                                let vals: Vec<i128> = corners.into_iter().flatten().collect();
+                                (
+                                    vals.iter().copied().min().unwrap().max(type_lo),
+                                    vals.iter().copied().max().unwrap().min(type_hi),
+                                )
+                            } else {
+                                (type_lo, type_hi)
+                            }
+                        } else {
+                            (type_lo, type_hi)
+                        }
+                    }
+                    VclBinOp::Mod => {
+                        let max_abs_b = b_lo.unsigned_abs().max(b_hi.unsigned_abs());
+                        let rem_bound = max_abs_b
+                            .checked_sub(1)
+                            .and_then(|m| i128::try_from(m).ok());
+                        if let Some(rb) = rem_bound {
+                            if a_lo >= 0 {
+                                (0i128.max(type_lo), rb.min(a_hi).min(type_hi))
+                            } else {
+                                let max_abs_a =
+                                    i128::try_from(a_lo.unsigned_abs().max(a_hi.unsigned_abs()))
+                                        .unwrap_or(type_hi);
+                                let bound = rb.min(max_abs_a);
+                                ((-bound).max(type_lo), bound.min(type_hi))
+                            }
+                        } else {
+                            (type_lo, type_hi)
+                        }
+                    }
+                    _ => (type_lo, type_hi),
+                }
+            }
+            _ => (type_lo, type_hi),
         };
-        if let Some(&fact_lo) = self.u64_lower.get(canon) {
+        if let Some(&fact_lo) = self.fixed_lower.get(canon) {
             lo = lo.max(fact_lo);
         }
-        if let Some(&fact_hi) = self.u64_upper.get(canon) {
+        if let Some(&fact_hi) = self.fixed_upper.get(canon) {
             hi = hi.min(fact_hi);
         }
         (lo, hi)
     }
 
-    /// Fail-closed domain obligation for `u64` addition: must prove `lhs + rhs <= u64::MAX`.
-    pub(crate) fn is_u64_add_safe(&self, lhs: &VclTerm, rhs: &VclTerm) -> bool {
-        let l_canon = CanonTerm::from_term(lhs, &self.alias_env);
-        let r_canon = CanonTerm::from_term(rhs, &self.alias_env);
-        let (_, lhs_hi) = l_canon
-            .as_ref()
-            .map_or((0, u64::MAX), |c| self.u64_bounds(c));
-        let (_, rhs_hi) = r_canon
-            .as_ref()
-            .map_or((0, u64::MAX), |c| self.u64_bounds(c));
-        if u128::from(lhs_hi) + u128::from(rhs_hi) <= u128::from(u64::MAX) {
+    fn term_fixed_bounds(&self, canon: Option<&CanonTerm>, kind: FixedIntKind) -> (i128, i128) {
+        canon.map_or((kind.min_i128(), kind.max_i128()), |c| {
+            self.fixed_bounds_with_kind(c, Some(kind))
+        })
+    }
+
+    pub(crate) fn is_fixed_neg_safe(&self, expr: &VclTerm) -> bool {
+        let canon = CanonTerm::from_term(expr, &self.alias_env);
+        let (lo, _) = self.term_fixed_bounds(canon.as_ref(), FixedIntKind::I64);
+        if lo > i128::from(i64::MIN) {
             return true;
         }
-        if let (Some(cl), Some(cr)) = (&l_canon, &r_canon) {
+        if let Some(c) = &canon
+            && is_provably_bool_canon(
+                &CanonTerm::Binary(
+                    VclBinOp::Ne,
+                    Box::new(c.clone()),
+                    Box::new(CanonTerm::Lit(VclValue::I64(i64::MIN))),
+                ),
+                true,
+                self,
+            )
+        {
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn is_fixed_add_safe(
+        &self,
+        kind: FixedIntKind,
+        lhs: &VclTerm,
+        rhs: &VclTerm,
+    ) -> bool {
+        let l_canon = CanonTerm::from_term(lhs, &self.alias_env);
+        let r_canon = CanonTerm::from_term(rhs, &self.alias_env);
+        let (lhs_lo, lhs_hi) = self.term_fixed_bounds(l_canon.as_ref(), kind);
+        let (rhs_lo, rhs_hi) = self.term_fixed_bounds(r_canon.as_ref(), kind);
+        if let (Some(sum_lo), Some(sum_hi)) =
+            (lhs_lo.checked_add(rhs_lo), lhs_hi.checked_add(rhs_hi))
+            && sum_lo >= kind.min_i128()
+            && sum_hi <= kind.max_i128()
+        {
+            return true;
+        }
+        if kind.is_unsigned()
+            && let (Some(cl), Some(cr)) = (&l_canon, &r_canon)
+        {
+            let max_lit = CanonTerm::Lit(kind.max_vcl_value());
             let max_minus_r = CanonTerm::Binary(
                 VclBinOp::Sub,
-                Box::new(CanonTerm::Lit(VclValue::U64(u64::MAX))),
+                Box::new(max_lit.clone()),
                 Box::new(cr.clone()),
             );
-            let max_minus_l = CanonTerm::Binary(
-                VclBinOp::Sub,
-                Box::new(CanonTerm::Lit(VclValue::U64(u64::MAX))),
-                Box::new(cl.clone()),
-            );
+            let max_minus_l =
+                CanonTerm::Binary(VclBinOp::Sub, Box::new(max_lit), Box::new(cl.clone()));
             if self.ge_pairs.contains(&(max_minus_r, cl.clone()))
                 || self.ge_pairs.contains(&(max_minus_l, cr.clone()))
             {
@@ -971,20 +1319,25 @@ impl PathFacts {
         false
     }
 
-    /// Fail-closed domain obligation for `u64` subtraction: must prove `lhs >= rhs`.
-    pub(crate) fn is_u64_sub_safe(&self, lhs: &VclTerm, rhs: &VclTerm) -> bool {
+    pub(crate) fn is_fixed_sub_safe(
+        &self,
+        kind: FixedIntKind,
+        lhs: &VclTerm,
+        rhs: &VclTerm,
+    ) -> bool {
         let l_canon = CanonTerm::from_term(lhs, &self.alias_env);
         let r_canon = CanonTerm::from_term(rhs, &self.alias_env);
-        let (lhs_lo, _) = l_canon
-            .as_ref()
-            .map_or((0, u64::MAX), |c| self.u64_bounds(c));
-        let (_, rhs_hi) = r_canon
-            .as_ref()
-            .map_or((0, u64::MAX), |c| self.u64_bounds(c));
-        if lhs_lo >= rhs_hi {
+        let (lhs_lo, lhs_hi) = self.term_fixed_bounds(l_canon.as_ref(), kind);
+        let (rhs_lo, rhs_hi) = self.term_fixed_bounds(r_canon.as_ref(), kind);
+        if let (Some(diff_lo), Some(diff_hi)) =
+            (lhs_lo.checked_sub(rhs_hi), lhs_hi.checked_sub(rhs_lo))
+            && diff_lo >= kind.min_i128()
+            && diff_hi <= kind.max_i128()
+        {
             return true;
         }
-        if let (Some(cl), Some(cr)) = (&l_canon, &r_canon)
+        if kind.is_unsigned()
+            && let (Some(cl), Some(cr)) = (&l_canon, &r_canon)
             && (cl == cr || self.ge_pairs.contains(&(cl.clone(), cr.clone())))
         {
             return true;
@@ -992,26 +1345,177 @@ impl PathFacts {
         false
     }
 
-    /// Fail-closed domain obligation for `u64` multiplication: must prove `lhs * rhs <= u64::MAX`.
-    pub(crate) fn is_u64_mul_safe(&self, lhs: &VclTerm, rhs: &VclTerm) -> bool {
+    pub(crate) fn is_fixed_mul_safe(
+        &self,
+        kind: FixedIntKind,
+        lhs: &VclTerm,
+        rhs: &VclTerm,
+    ) -> bool {
         let l_canon = CanonTerm::from_term(lhs, &self.alias_env);
         let r_canon = CanonTerm::from_term(rhs, &self.alias_env);
-        let (_, lhs_hi) = l_canon
-            .as_ref()
-            .map_or((0, u64::MAX), |c| self.u64_bounds(c));
-        let (_, rhs_hi) = r_canon
-            .as_ref()
-            .map_or((0, u64::MAX), |c| self.u64_bounds(c));
-        u128::from(lhs_hi) * u128::from(rhs_hi) <= u128::from(u64::MAX)
+        let (lhs_lo, lhs_hi) = self.term_fixed_bounds(l_canon.as_ref(), kind);
+        let (rhs_lo, rhs_hi) = self.term_fixed_bounds(r_canon.as_ref(), kind);
+        let corners = [
+            lhs_lo.checked_mul(rhs_lo),
+            lhs_lo.checked_mul(rhs_hi),
+            lhs_hi.checked_mul(rhs_lo),
+            lhs_hi.checked_mul(rhs_hi),
+        ];
+        if corners.iter().all(Option::is_some) {
+            let min_p = corners.iter().flatten().copied().min().unwrap();
+            let max_p = corners.iter().flatten().copied().max().unwrap();
+            min_p >= kind.min_i128() && max_p <= kind.max_i128()
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn is_fixed_div_mod_safe(
+        &self,
+        kind: FixedIntKind,
+        lhs: &VclTerm,
+        rhs: &VclTerm,
+    ) -> bool {
+        if !self.is_nonzero(rhs) {
+            return false;
+        }
+        if kind != FixedIntKind::I64 {
+            return true;
+        }
+        let l_canon = CanonTerm::from_term(lhs, &self.alias_env);
+        let r_canon = CanonTerm::from_term(rhs, &self.alias_env);
+        let (l_lo, _) = self.term_fixed_bounds(l_canon.as_ref(), FixedIntKind::I64);
+        let (r_lo, r_hi) = self.term_fixed_bounds(r_canon.as_ref(), FixedIntKind::I64);
+        if l_lo > i128::from(i64::MIN) || r_lo > -1 || r_hi < -1 {
+            return true;
+        }
+        if let Some(cl) = &l_canon
+            && is_provably_bool_canon(
+                &CanonTerm::Binary(
+                    VclBinOp::Ne,
+                    Box::new(cl.clone()),
+                    Box::new(CanonTerm::Lit(VclValue::I64(i64::MIN))),
+                ),
+                true,
+                self,
+            )
+        {
+            return true;
+        }
+        if let Some(cr) = &r_canon
+            && is_provably_bool_canon(
+                &CanonTerm::Binary(
+                    VclBinOp::Ne,
+                    Box::new(cr.clone()),
+                    Box::new(CanonTerm::Lit(VclValue::I64(-1))),
+                ),
+                true,
+                self,
+            )
+        {
+            return true;
+        }
+        if let (Some(cl), Some(cr)) = (&l_canon, &r_canon) {
+            let min_lit = CanonTerm::Lit(VclValue::I64(i64::MIN));
+            let neg1_lit = CanonTerm::Lit(VclValue::I64(-1));
+            let true_lit = CanonTerm::Lit(VclValue::Bool(true));
+            let false_lit = CanonTerm::Lit(VclValue::Bool(false));
+
+            let eq_min = [
+                CanonTerm::Binary(
+                    VclBinOp::Eq,
+                    Box::new(cl.clone()),
+                    Box::new(min_lit.clone()),
+                ),
+                CanonTerm::Binary(
+                    VclBinOp::Eq,
+                    Box::new(min_lit.clone()),
+                    Box::new(cl.clone()),
+                ),
+            ];
+            let eq_neg1 = [
+                CanonTerm::Binary(
+                    VclBinOp::Eq,
+                    Box::new(cr.clone()),
+                    Box::new(neg1_lit.clone()),
+                ),
+                CanonTerm::Binary(
+                    VclBinOp::Eq,
+                    Box::new(neg1_lit.clone()),
+                    Box::new(cr.clone()),
+                ),
+            ];
+            for a in &eq_min {
+                for b in &eq_neg1 {
+                    let and_ab = CanonTerm::If(
+                        Box::new(a.clone()),
+                        Box::new(b.clone()),
+                        Box::new(false_lit.clone()),
+                    );
+                    let and_ba = CanonTerm::If(
+                        Box::new(b.clone()),
+                        Box::new(a.clone()),
+                        Box::new(false_lit.clone()),
+                    );
+                    if is_provably_bool_canon(&and_ab, false, self)
+                        || is_provably_bool_canon(&and_ba, false, self)
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            let ne_min = [
+                CanonTerm::Binary(
+                    VclBinOp::Ne,
+                    Box::new(cl.clone()),
+                    Box::new(min_lit.clone()),
+                ),
+                CanonTerm::Binary(VclBinOp::Ne, Box::new(min_lit), Box::new(cl.clone())),
+            ];
+            let ne_neg1 = [
+                CanonTerm::Binary(
+                    VclBinOp::Ne,
+                    Box::new(cr.clone()),
+                    Box::new(neg1_lit.clone()),
+                ),
+                CanonTerm::Binary(VclBinOp::Ne, Box::new(neg1_lit), Box::new(cr.clone())),
+            ];
+            for a in &ne_min {
+                for b in &ne_neg1 {
+                    let or_ab = CanonTerm::If(
+                        Box::new(a.clone()),
+                        Box::new(true_lit.clone()),
+                        Box::new(b.clone()),
+                    );
+                    let or_ba = CanonTerm::If(
+                        Box::new(b.clone()),
+                        Box::new(true_lit.clone()),
+                        Box::new(a.clone()),
+                    );
+                    if is_provably_bool_canon(&or_ab, true, self)
+                        || is_provably_bool_canon(&or_ba, true, self)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     pub(crate) fn is_nonzero_canon(&self, canon: &CanonTerm) -> bool {
         match canon {
             CanonTerm::Lit(VclValue::Int(n)) => !n.is_zero(),
+            CanonTerm::Lit(VclValue::I64(i)) => *i != 0,
             CanonTerm::Lit(VclValue::U64(u)) => *u != 0,
+            CanonTerm::Lit(VclValue::U32(u)) => *u != 0,
+            CanonTerm::Lit(VclValue::U8(u)) => *u != 0,
             CanonTerm::Lit(_) => false,
             other => {
-                self.nonzero.contains(other) || self.u64_lower.get(other).is_some_and(|&lo| lo >= 1)
+                self.nonzero.contains(other)
+                    || self.fixed_lower.get(other).is_some_and(|&lo| lo >= 1)
+                    || self.fixed_upper.get(other).is_some_and(|&hi| hi <= -1)
             }
         }
     }
@@ -1044,7 +1548,12 @@ impl PathFacts {
 
 fn is_zero_num_term(term: &CanonTerm) -> bool {
     matches!(term, CanonTerm::Lit(VclValue::Int(n)) if n.is_zero())
-        || matches!(term, CanonTerm::Lit(VclValue::U64(0)))
+        || matches!(
+            term,
+            CanonTerm::Lit(
+                VclValue::I64(0) | VclValue::U64(0) | VclValue::U32(0) | VclValue::U8(0)
+            )
+        )
 }
 
 fn eval_lit_binop(op: VclBinOp, lv: &VclValue, rv: &VclValue) -> Option<bool> {
@@ -1055,10 +1564,20 @@ fn eval_lit_binop(op: VclBinOp, lv: &VclValue, rv: &VclValue) -> Option<bool> {
         (VclBinOp::Le, VclValue::Int(a), VclValue::Int(b)) => Some(a <= b),
         (VclBinOp::Gt, VclValue::Int(a), VclValue::Int(b)) => Some(a > b),
         (VclBinOp::Ge, VclValue::Int(a), VclValue::Int(b)) => Some(a >= b),
-        (VclBinOp::Lt, VclValue::U64(a), VclValue::U64(b)) => Some(a < b),
-        (VclBinOp::Le, VclValue::U64(a), VclValue::U64(b)) => Some(a <= b),
-        (VclBinOp::Gt, VclValue::U64(a), VclValue::U64(b)) => Some(a > b),
-        (VclBinOp::Ge, VclValue::U64(a), VclValue::U64(b)) => Some(a >= b),
+        (op @ (VclBinOp::Lt | VclBinOp::Le | VclBinOp::Gt | VclBinOp::Ge), l, r) => {
+            let (a, lk) = fixed_val_as_i128_kind(l)?;
+            let (b, rk) = fixed_val_as_i128_kind(r)?;
+            if lk != rk {
+                return None;
+            }
+            Some(match op {
+                VclBinOp::Lt => a < b,
+                VclBinOp::Le => a <= b,
+                VclBinOp::Gt => a > b,
+                VclBinOp::Ge => a >= b,
+                _ => unreachable!(),
+            })
+        }
         _ => None,
     }
 }
@@ -1107,17 +1626,23 @@ fn extract_canon_facts(canon: &CanonTerm, when_true: bool, facts: &mut PathFacts
                     } else if is_zero_num_term(cl) {
                         insert_nonzero(facts, (**cr).clone());
                     }
-                    if let CanonTerm::Lit(VclValue::U64(0)) = cr.as_ref() {
-                        facts.tighten_u64_lower((**cl).clone(), 1);
+                    if let CanonTerm::Lit(lv) = cr.as_ref()
+                        && let Some((k, kind)) = fixed_val_as_i128_kind(lv)
+                    {
+                        if k == kind.min_i128() {
+                            facts.tighten_fixed_lower((**cl).clone(), k + 1, kind);
+                        } else if k == kind.max_i128() {
+                            facts.tighten_fixed_upper((**cl).clone(), k - 1, kind);
+                        }
                     }
-                    if let CanonTerm::Lit(VclValue::U64(0)) = cl.as_ref() {
-                        facts.tighten_u64_lower((**cr).clone(), 1);
-                    }
-                    if let CanonTerm::Lit(VclValue::U64(u64::MAX)) = cr.as_ref() {
-                        facts.tighten_u64_upper((**cl).clone(), u64::MAX - 1);
-                    }
-                    if let CanonTerm::Lit(VclValue::U64(u64::MAX)) = cl.as_ref() {
-                        facts.tighten_u64_upper((**cr).clone(), u64::MAX - 1);
+                    if let CanonTerm::Lit(lv) = cl.as_ref()
+                        && let Some((k, kind)) = fixed_val_as_i128_kind(lv)
+                    {
+                        if k == kind.min_i128() {
+                            facts.tighten_fixed_lower((**cr).clone(), k + 1, kind);
+                        } else if k == kind.max_i128() {
+                            facts.tighten_fixed_upper((**cr).clone(), k - 1, kind);
+                        }
                     }
                 }
                 Some(VclBinOp::Eq) => {
@@ -1134,13 +1659,17 @@ fn extract_canon_facts(canon: &CanonTerm, when_true: bool, facts: &mut PathFacts
                     if facts.is_nonzero_canon(cl) {
                         insert_nonzero(facts, (**cr).clone());
                     }
-                    if let CanonTerm::Lit(VclValue::U64(k)) = cr.as_ref() {
-                        facts.tighten_u64_lower((**cl).clone(), *k);
-                        facts.tighten_u64_upper((**cl).clone(), *k);
+                    if let CanonTerm::Lit(lv) = cr.as_ref()
+                        && let Some((k, kind)) = fixed_val_as_i128_kind(lv)
+                    {
+                        facts.tighten_fixed_lower((**cl).clone(), k, kind);
+                        facts.tighten_fixed_upper((**cl).clone(), k, kind);
                     }
-                    if let CanonTerm::Lit(VclValue::U64(k)) = cl.as_ref() {
-                        facts.tighten_u64_lower((**cr).clone(), *k);
-                        facts.tighten_u64_upper((**cr).clone(), *k);
+                    if let CanonTerm::Lit(lv) = cl.as_ref()
+                        && let Some((k, kind)) = fixed_val_as_i128_kind(lv)
+                    {
+                        facts.tighten_fixed_lower((**cr).clone(), k, kind);
+                        facts.tighten_fixed_upper((**cr).clone(), k, kind);
                     }
                     if let (CanonTerm::Var(v), CanonTerm::Lit(_)) = (cl.as_ref(), cr.as_ref()) {
                         facts.alias_env.entry(*v).or_insert_with(|| (**cr).clone());
@@ -1152,14 +1681,21 @@ fn extract_canon_facts(canon: &CanonTerm, when_true: bool, facts: &mut PathFacts
                 }
                 Some(VclBinOp::Ge) => {
                     facts.ge_pairs.insert(((**cl).clone(), (**cr).clone()));
-                    if let CanonTerm::Lit(VclValue::U64(k)) = cr.as_ref() {
-                        facts.tighten_u64_lower((**cl).clone(), *k);
-                        if *k >= 1 {
+                    if let CanonTerm::Lit(lv) = cr.as_ref()
+                        && let Some((k, kind)) = fixed_val_as_i128_kind(lv)
+                    {
+                        facts.tighten_fixed_lower((**cl).clone(), k, kind);
+                        if k >= 1 {
                             insert_nonzero(facts, (**cl).clone());
                         }
                     }
-                    if let CanonTerm::Lit(VclValue::U64(k)) = cl.as_ref() {
-                        facts.tighten_u64_upper((**cr).clone(), *k);
+                    if let CanonTerm::Lit(lv) = cl.as_ref()
+                        && let Some((k, kind)) = fixed_val_as_i128_kind(lv)
+                    {
+                        facts.tighten_fixed_upper((**cr).clone(), k, kind);
+                        if k <= -1 {
+                            insert_nonzero(facts, (**cr).clone());
+                        }
                     }
                 }
                 Some(VclBinOp::Gt) => {
@@ -1169,26 +1705,40 @@ fn extract_canon_facts(canon: &CanonTerm, when_true: bool, facts: &mut PathFacts
                     } else if is_zero_num_term(cl) {
                         insert_nonzero(facts, (**cr).clone());
                     }
-                    if let CanonTerm::Lit(VclValue::U64(k)) = cr.as_ref()
+                    if let CanonTerm::Lit(lv) = cr.as_ref()
+                        && let Some((k, kind)) = fixed_val_as_i128_kind(lv)
                         && let Some(lo) = k.checked_add(1)
                     {
-                        facts.tighten_u64_lower((**cl).clone(), lo);
-                        insert_nonzero(facts, (**cl).clone());
+                        facts.tighten_fixed_lower((**cl).clone(), lo, kind);
+                        if lo >= 1 {
+                            insert_nonzero(facts, (**cl).clone());
+                        }
                     }
-                    if let CanonTerm::Lit(VclValue::U64(k)) = cl.as_ref()
+                    if let CanonTerm::Lit(lv) = cl.as_ref()
+                        && let Some((k, kind)) = fixed_val_as_i128_kind(lv)
                         && let Some(hi) = k.checked_sub(1)
                     {
-                        facts.tighten_u64_upper((**cr).clone(), hi);
+                        facts.tighten_fixed_upper((**cr).clone(), hi, kind);
+                        if hi <= -1 {
+                            insert_nonzero(facts, (**cr).clone());
+                        }
                     }
                 }
                 Some(VclBinOp::Le) => {
                     facts.ge_pairs.insert(((**cr).clone(), (**cl).clone()));
-                    if let CanonTerm::Lit(VclValue::U64(k)) = cr.as_ref() {
-                        facts.tighten_u64_upper((**cl).clone(), *k);
+                    if let CanonTerm::Lit(lv) = cr.as_ref()
+                        && let Some((k, kind)) = fixed_val_as_i128_kind(lv)
+                    {
+                        facts.tighten_fixed_upper((**cl).clone(), k, kind);
+                        if k <= -1 {
+                            insert_nonzero(facts, (**cl).clone());
+                        }
                     }
-                    if let CanonTerm::Lit(VclValue::U64(k)) = cl.as_ref() {
-                        facts.tighten_u64_lower((**cr).clone(), *k);
-                        if *k >= 1 {
+                    if let CanonTerm::Lit(lv) = cl.as_ref()
+                        && let Some((k, kind)) = fixed_val_as_i128_kind(lv)
+                    {
+                        facts.tighten_fixed_lower((**cr).clone(), k, kind);
+                        if k >= 1 {
                             insert_nonzero(facts, (**cr).clone());
                         }
                     }
@@ -1200,16 +1750,23 @@ fn extract_canon_facts(canon: &CanonTerm, when_true: bool, facts: &mut PathFacts
                     } else if is_zero_num_term(cl) {
                         insert_nonzero(facts, (**cr).clone());
                     }
-                    if let CanonTerm::Lit(VclValue::U64(k)) = cr.as_ref()
+                    if let CanonTerm::Lit(lv) = cr.as_ref()
+                        && let Some((k, kind)) = fixed_val_as_i128_kind(lv)
                         && let Some(hi) = k.checked_sub(1)
                     {
-                        facts.tighten_u64_upper((**cl).clone(), hi);
+                        facts.tighten_fixed_upper((**cl).clone(), hi, kind);
+                        if hi <= -1 {
+                            insert_nonzero(facts, (**cl).clone());
+                        }
                     }
-                    if let CanonTerm::Lit(VclValue::U64(k)) = cl.as_ref()
+                    if let CanonTerm::Lit(lv) = cl.as_ref()
+                        && let Some((k, kind)) = fixed_val_as_i128_kind(lv)
                         && let Some(lo) = k.checked_add(1)
                     {
-                        facts.tighten_u64_lower((**cr).clone(), lo);
-                        insert_nonzero(facts, (**cr).clone());
+                        facts.tighten_fixed_lower((**cr).clone(), lo, kind);
+                        if lo >= 1 {
+                            insert_nonzero(facts, (**cr).clone());
+                        }
                     }
                 }
                 _ => {}
@@ -1735,7 +2292,14 @@ pub(crate) fn value_preds_all_admitted_in_def(def: &VclDef, admitted: &AdmittedE
 
 fn collect_value_preds_in_value(val: &VclValue, out: &mut Vec<DefId>) {
     match val {
-        VclValue::Unit | VclValue::Bool(_) | VclValue::Int(_) | VclValue::U64(_) => {}
+        VclValue::Unit
+        | VclValue::Bool(_)
+        | VclValue::Int(_)
+        | VclValue::I64(_)
+        | VclValue::U64(_)
+        | VclValue::U32(_)
+        | VclValue::U8(_)
+        | VclValue::Bytes(_) => {}
         VclValue::Tuple(vs)
         | VclValue::List { items: vs, .. }
         | VclValue::Struct { fields: vs, .. } => {
@@ -1799,7 +2363,8 @@ fn collect_value_preds_in_term(root: &VclTerm, out: &mut Vec<DefId>) {
             | VclTerm::StepReturn { value: expr, .. }
             | VclTerm::CheckedCheck { expr, .. }
             | VclTerm::CheckedFromProved { expr, .. }
-            | VclTerm::CheckedValue { expr, .. } => stack.push(expr),
+            | VclTerm::CheckedValue { expr, .. }
+            | VclTerm::IntCast { expr, .. } => stack.push(expr),
             VclTerm::Binary { lhs, rhs, .. }
             | VclTerm::ListCons {
                 head: lhs,
@@ -1864,8 +2429,21 @@ fn collect_value_preds_in_term(root: &VclTerm, out: &mut Vec<DefId>) {
                 | VclContainerOp::ListSumInt { list: a }
                 | VclContainerOp::MapLen { map: a }
                 | VclContainerOp::MapKeys { map: a }
-                | VclContainerOp::MapValues { map: a } => stack.push(a),
-                VclContainerOp::MapSet { map, key, val } => {
+                | VclContainerOp::MapValues { map: a }
+                | VclContainerOp::BytesLen { bytes: a }
+                | VclContainerOp::BytesIsEmpty { bytes: a }
+                | VclContainerOp::BytesToList { bytes: a }
+                | VclContainerOp::BytesFromList { list: a } => stack.push(a),
+                VclContainerOp::BytesGet { bytes: a, index: b } => {
+                    stack.push(b);
+                    stack.push(a);
+                }
+                VclContainerOp::MapSet { map, key, val }
+                | VclContainerOp::BytesSlice {
+                    bytes: map,
+                    start: key,
+                    end: val,
+                } => {
                     stack.push(val);
                     stack.push(key);
                     stack.push(map);
@@ -1913,7 +2491,14 @@ fn collect_type_deps(
     out: &mut Vec<DefId>,
 ) {
     match ty {
-        VclType::Unit | VclType::Bool | VclType::Int | VclType::U64 => {}
+        VclType::Unit
+        | VclType::Bool
+        | VclType::Int
+        | VclType::I64
+        | VclType::U64
+        | VclType::U32
+        | VclType::U8
+        | VclType::Bytes => {}
         VclType::Tuple(ts) => {
             for t in ts {
                 collect_type_deps(t, reg, visited_structs, visited_enums, out);
@@ -1967,7 +2552,14 @@ fn collect_value_deps(
     out: &mut Vec<DefId>,
 ) {
     match val {
-        VclValue::Unit | VclValue::Bool(_) | VclValue::Int(_) | VclValue::U64(_) => {}
+        VclValue::Unit
+        | VclValue::Bool(_)
+        | VclValue::Int(_)
+        | VclValue::I64(_)
+        | VclValue::U64(_)
+        | VclValue::U32(_)
+        | VclValue::U8(_)
+        | VclValue::Bytes(_) => {}
         VclValue::Tuple(vs) => {
             for v in vs {
                 collect_value_deps(v, reg, visited_structs, visited_enums, out);
@@ -2176,7 +2768,8 @@ fn collect_term_deps(
             VclTerm::Unary { expr, .. }
             | VclTerm::TupleProj { tuple: expr, .. }
             | VclTerm::FieldProj { base: expr, .. }
-            | VclTerm::CheckedValue { expr, .. } => stack.push(expr),
+            | VclTerm::CheckedValue { expr, .. }
+            | VclTerm::IntCast { expr, .. } => stack.push(expr),
             VclTerm::Binary { lhs, rhs, .. }
             | VclTerm::ListCons {
                 head: lhs,
@@ -2281,14 +2874,27 @@ fn collect_term_deps(
                 }
                 VclContainerOp::MapLen { map }
                 | VclContainerOp::MapKeys { map }
-                | VclContainerOp::MapValues { map } => stack.push(map),
+                | VclContainerOp::MapValues { map }
+                | VclContainerOp::BytesLen { bytes: map }
+                | VclContainerOp::BytesIsEmpty { bytes: map }
+                | VclContainerOp::BytesToList { bytes: map }
+                | VclContainerOp::BytesFromList { list: map } => stack.push(map),
                 VclContainerOp::MapContains { map, key }
                 | VclContainerOp::MapGet { map, key }
-                | VclContainerOp::MapRemove { map, key } => {
+                | VclContainerOp::MapRemove { map, key }
+                | VclContainerOp::BytesGet {
+                    bytes: map,
+                    index: key,
+                } => {
                     stack.push(key);
                     stack.push(map);
                 }
-                VclContainerOp::MapSet { map, key, val } => {
+                VclContainerOp::MapSet { map, key, val }
+                | VclContainerOp::BytesSlice {
+                    bytes: map,
+                    start: key,
+                    end: val,
+                } => {
                     stack.push(val);
                     stack.push(key);
                     stack.push(map);
@@ -2488,6 +3094,13 @@ pub(crate) fn typecheck_term(
             origin: &'a Option<SourceOrigin>,
         },
         FinishCheckedValue {
+            expr_origin: Option<SourceOrigin>,
+            origin: &'a Option<SourceOrigin>,
+        },
+        FinishIntCast {
+            from_ty: &'a VclType,
+            to_ty: &'a VclType,
+            checked: bool,
             expr_origin: Option<SourceOrigin>,
             origin: &'a Option<SourceOrigin>,
         },
@@ -2799,16 +3412,29 @@ pub(crate) fn typecheck_term(
                         }
                         VclContainerOp::MapLen { map }
                         | VclContainerOp::MapKeys { map }
-                        | VclContainerOp::MapValues { map } => {
+                        | VclContainerOp::MapValues { map }
+                        | VclContainerOp::BytesLen { bytes: map }
+                        | VclContainerOp::BytesIsEmpty { bytes: map }
+                        | VclContainerOp::BytesToList { bytes: map }
+                        | VclContainerOp::BytesFromList { list: map } => {
                             work.push(TcWork::Eval(map));
                         }
                         VclContainerOp::MapContains { map, key }
                         | VclContainerOp::MapGet { map, key }
-                        | VclContainerOp::MapRemove { map, key } => {
+                        | VclContainerOp::MapRemove { map, key }
+                        | VclContainerOp::BytesGet {
+                            bytes: map,
+                            index: key,
+                        } => {
                             work.push(TcWork::Eval(key));
                             work.push(TcWork::Eval(map));
                         }
-                        VclContainerOp::MapSet { map, key, val } => {
+                        VclContainerOp::MapSet { map, key, val }
+                        | VclContainerOp::BytesSlice {
+                            bytes: map,
+                            start: key,
+                            end: val,
+                        } => {
                             work.push(TcWork::Eval(val));
                             work.push(TcWork::Eval(key));
                             work.push(TcWork::Eval(map));
@@ -2945,6 +3571,32 @@ pub(crate) fn typecheck_term(
                     });
                     work.push(TcWork::Eval(expr));
                 }
+                VclTerm::IntCast {
+                    expr,
+                    from_ty,
+                    to_ty,
+                    checked,
+                    origin,
+                } => {
+                    reg.validate_type(from_ty)?;
+                    reg.validate_type(to_ty)?;
+                    if !is_valid_int_cast(from_ty, to_ty, *checked) {
+                        return Err(KernelError::TypeMismatch {
+                            context: format!("integer cast in {context}"),
+                            expected: "supported fixed-width integer cast".to_string(),
+                            actual: format!("{from_ty} -> {to_ty} (checked={checked})"),
+                            origin: origin.clone(),
+                        });
+                    }
+                    work.push(TcWork::FinishIntCast {
+                        from_ty,
+                        to_ty,
+                        checked: *checked,
+                        expr_origin: expr.origin().cloned(),
+                        origin,
+                    });
+                    work.push(TcWork::Eval(expr));
+                }
             },
             TcWork::LetEnterBody {
                 var,
@@ -2969,15 +3621,15 @@ pub(crate) fn typecheck_term(
                 let inner = vals.pop().unwrap();
                 match op {
                     VclUnaryOp::Neg => {
-                        if inner != VclType::Int {
+                        if !matches!(inner, VclType::Int | VclType::I64) {
                             return Err(KernelError::TypeMismatch {
                                 context: format!("unary '-' in {context}"),
-                                expected: "Int".to_string(),
+                                expected: "Int or i64".to_string(),
                                 actual: inner.to_string(),
                                 origin: origin.clone(),
                             });
                         }
-                        vals.push(VclType::Int);
+                        vals.push(inner);
                     }
                     VclUnaryOp::Not => {
                         if inner != VclType::Bool {
@@ -3001,14 +3653,14 @@ pub(crate) fn typecheck_term(
                     | VclBinOp::Mul
                     | VclBinOp::Div
                     | VclBinOp::Mod => {
-                        if (lt == VclType::Int && rt == VclType::Int)
-                            || (lt == VclType::U64 && rt == VclType::U64)
+                        if (lt == rt)
+                            && (lt == VclType::Int || FixedIntKind::from_vcl_type(&lt).is_some())
                         {
                             lt
                         } else {
                             return Err(KernelError::TypeMismatch {
                                 context: format!("arithmetic op in {context}"),
-                                expected: "(Int, Int) or (u64, u64)".to_string(),
+                                expected: "matching numeric operands".to_string(),
                                 actual: format!("({lt}, {rt})"),
                                 origin: origin.clone(),
                             });
@@ -3026,12 +3678,12 @@ pub(crate) fn typecheck_term(
                         VclType::Bool
                     }
                     VclBinOp::Lt | VclBinOp::Le | VclBinOp::Gt | VclBinOp::Ge => {
-                        let valid = (lt == VclType::Int && rt == VclType::Int)
-                            || (lt == VclType::U64 && rt == VclType::U64);
+                        let valid = (lt == rt)
+                            && (lt == VclType::Int || FixedIntKind::from_vcl_type(&lt).is_some());
                         if !valid {
                             return Err(KernelError::TypeMismatch {
                                 context: format!("ordering comparison in {context}"),
-                                expected: "(Int, Int) or (u64, u64)".to_string(),
+                                expected: "matching numeric operands".to_string(),
                                 actual: format!("({lt}, {rt})"),
                                 origin: origin.clone(),
                             });
@@ -3608,6 +4260,97 @@ pub(crate) fn typecheck_term(
                         };
                         VclType::List(mv)
                     }
+                    VclContainerOp::BytesLen { .. } => {
+                        let bt = vals.pop().unwrap();
+                        if bt != VclType::Bytes {
+                            return Err(KernelError::TypeMismatch {
+                                context: format!("Bytes::len in {context}"),
+                                expected: "Bytes".to_string(),
+                                actual: bt.to_string(),
+                                origin: origin.clone(),
+                            });
+                        }
+                        VclType::Int
+                    }
+                    VclContainerOp::BytesIsEmpty { .. } => {
+                        let bt = vals.pop().unwrap();
+                        if bt != VclType::Bytes {
+                            return Err(KernelError::TypeMismatch {
+                                context: format!("Bytes::is_empty in {context}"),
+                                expected: "Bytes".to_string(),
+                                actual: bt.to_string(),
+                                origin: origin.clone(),
+                            });
+                        }
+                        VclType::Bool
+                    }
+                    VclContainerOp::BytesGet { .. } => {
+                        let it = vals.pop().unwrap();
+                        let bt = vals.pop().unwrap();
+                        if bt != VclType::Bytes {
+                            return Err(KernelError::TypeMismatch {
+                                context: format!("Bytes::get in {context}"),
+                                expected: "Bytes".to_string(),
+                                actual: bt.to_string(),
+                                origin: origin.clone(),
+                            });
+                        }
+                        if it != VclType::Int {
+                            return Err(KernelError::TypeMismatch {
+                                context: format!("Bytes::get index in {context}"),
+                                expected: "Int".to_string(),
+                                actual: it.to_string(),
+                                origin: origin.clone(),
+                            });
+                        }
+                        VclType::Option(Box::new(VclType::U8))
+                    }
+                    VclContainerOp::BytesSlice { .. } => {
+                        let et = vals.pop().unwrap();
+                        let st = vals.pop().unwrap();
+                        let bt = vals.pop().unwrap();
+                        if bt != VclType::Bytes {
+                            return Err(KernelError::TypeMismatch {
+                                context: format!("Bytes::slice in {context}"),
+                                expected: "Bytes".to_string(),
+                                actual: bt.to_string(),
+                                origin: origin.clone(),
+                            });
+                        }
+                        if st != VclType::Int || et != VclType::Int {
+                            return Err(KernelError::TypeMismatch {
+                                context: format!("Bytes::slice bounds in {context}"),
+                                expected: "(Int, Int)".to_string(),
+                                actual: format!("({st}, {et})"),
+                                origin: origin.clone(),
+                            });
+                        }
+                        VclType::Option(Box::new(VclType::Bytes))
+                    }
+                    VclContainerOp::BytesToList { .. } => {
+                        let bt = vals.pop().unwrap();
+                        if bt != VclType::Bytes {
+                            return Err(KernelError::TypeMismatch {
+                                context: format!("Bytes::to_list in {context}"),
+                                expected: "Bytes".to_string(),
+                                actual: bt.to_string(),
+                                origin: origin.clone(),
+                            });
+                        }
+                        VclType::List(Box::new(VclType::U8))
+                    }
+                    VclContainerOp::BytesFromList { .. } => {
+                        let lt = vals.pop().unwrap();
+                        if lt != VclType::List(Box::new(VclType::U8)) {
+                            return Err(KernelError::TypeMismatch {
+                                context: format!("Bytes::from_list in {context}"),
+                                expected: "List<u8>".to_string(),
+                                actual: lt.to_string(),
+                                origin: origin.clone(),
+                            });
+                        }
+                        VclType::Bytes
+                    }
                 };
                 vals.push(out);
             }
@@ -3810,6 +4553,28 @@ pub(crate) fn typecheck_term(
                     }
                 }
             }
+            TcWork::FinishIntCast {
+                from_ty,
+                to_ty,
+                checked,
+                expr_origin,
+                origin,
+            } => {
+                let ety = vals.pop().unwrap();
+                if &ety != from_ty {
+                    return Err(KernelError::TypeMismatch {
+                        context: format!("integer cast argument in {context}"),
+                        expected: from_ty.to_string(),
+                        actual: ety.to_string(),
+                        origin: expr_origin.or_else(|| origin.clone()),
+                    });
+                }
+                if checked {
+                    vals.push(VclType::Option(Box::new(to_ty.clone())));
+                } else {
+                    vals.push(to_ty.clone());
+                }
+            }
         }
     }
     Ok(vals
@@ -3825,9 +4590,10 @@ fn collection_elem_type(
     match cty {
         VclType::List(t) => Ok((**t).clone()),
         VclType::Map(k, v) => Ok(VclType::Tuple(vec![(**k).clone(), (**v).clone()])),
+        VclType::Bytes => Ok(VclType::U8),
         other => Err(KernelError::TypeMismatch {
             context: format!("foldable collection in {context}"),
-            expected: "List<E> or Map<K, V>".to_string(),
+            expected: "List<E>, Map<K, V>, or Bytes".to_string(),
             actual: other.to_string(),
             origin: origin.clone(),
         }),
@@ -4383,16 +5149,29 @@ pub(crate) fn check_domain_with_sites(
                     }
                     VclContainerOp::MapLen { map }
                     | VclContainerOp::MapKeys { map }
-                    | VclContainerOp::MapValues { map } => {
+                    | VclContainerOp::MapValues { map }
+                    | VclContainerOp::BytesLen { bytes: map }
+                    | VclContainerOp::BytesIsEmpty { bytes: map }
+                    | VclContainerOp::BytesToList { bytes: map }
+                    | VclContainerOp::BytesFromList { list: map } => {
                         work.push(DomainWork::Check(map));
                     }
                     VclContainerOp::MapContains { map, key }
                     | VclContainerOp::MapGet { map, key }
-                    | VclContainerOp::MapRemove { map, key } => {
+                    | VclContainerOp::MapRemove { map, key }
+                    | VclContainerOp::BytesGet {
+                        bytes: map,
+                        index: key,
+                    } => {
                         work.push(DomainWork::Check(key));
                         work.push(DomainWork::Check(map));
                     }
-                    VclContainerOp::MapSet { map, key, val } => {
+                    VclContainerOp::MapSet { map, key, val }
+                    | VclContainerOp::BytesSlice {
+                        bytes: map,
+                        start: key,
+                        end: val,
+                    } => {
                         work.push(DomainWork::Check(val));
                         work.push(DomainWork::Check(key));
                         work.push(DomainWork::Check(map));
@@ -4493,6 +5272,9 @@ pub(crate) fn check_domain_with_sites(
                 }
                 VclTerm::CheckedValue { expr, origin } => {
                     work.push(DomainWork::CheckCheckedValue { expr, origin });
+                    work.push(DomainWork::Check(expr));
+                }
+                VclTerm::IntCast { expr, .. } => {
                     work.push(DomainWork::Check(expr));
                 }
             },
@@ -4745,6 +5527,15 @@ pub(crate) fn check_domain_with_sites(
                 let expr_ty = typecheck_term(expr, &scope, reg, def_name)?;
                 match (op, &expr_ty) {
                     (VclUnaryOp::Neg, VclType::Int) | (VclUnaryOp::Not, VclType::Bool) => {}
+                    (VclUnaryOp::Neg, VclType::I64) => {
+                        if !facts.is_fixed_neg_safe(expr) {
+                            return Err(KernelError::UnresolvedDomainCheck {
+                                def: def_name.to_string(),
+                                op: "i64_neg",
+                                origin: origin.clone(),
+                            });
+                        }
+                    }
                     _ => {
                         return Err(KernelError::UnresolvedDomainCheck {
                             def: def_name.to_string(),
@@ -4783,62 +5574,64 @@ pub(crate) fn check_domain_with_sites(
                             });
                         }
                     }
-                    (VclBinOp::Add, VclType::U64, VclType::U64) => {
-                        if !facts.is_u64_add_safe(lhs, rhs) {
-                            return Err(KernelError::UnresolvedDomainCheck {
-                                def: def_name.to_string(),
-                                op: "u64_add",
-                                origin: origin.clone(),
-                            });
-                        }
-                    }
-                    (VclBinOp::Sub, VclType::U64, VclType::U64) => {
-                        if !facts.is_u64_sub_safe(lhs, rhs) {
-                            return Err(KernelError::UnresolvedDomainCheck {
-                                def: def_name.to_string(),
-                                op: "u64_sub",
-                                origin: origin.clone(),
-                            });
-                        }
-                    }
-                    (VclBinOp::Mul, VclType::U64, VclType::U64) => {
-                        if !facts.is_u64_mul_safe(lhs, rhs) {
-                            return Err(KernelError::UnresolvedDomainCheck {
-                                def: def_name.to_string(),
-                                op: "u64_mul",
-                                origin: origin.clone(),
-                            });
-                        }
-                    }
-                    (VclBinOp::Div, VclType::U64, VclType::U64) => {
-                        if !facts.is_nonzero(rhs) {
-                            return Err(KernelError::UnresolvedDomainCheck {
-                                def: def_name.to_string(),
-                                op: "u64_div",
-                                origin: rhs.origin().cloned().or_else(|| origin.clone()),
-                            });
-                        }
-                    }
-                    (VclBinOp::Mod, VclType::U64, VclType::U64) => {
-                        if !facts.is_nonzero(rhs) {
-                            return Err(KernelError::UnresolvedDomainCheck {
-                                def: def_name.to_string(),
-                                op: "u64_rem",
-                                origin: rhs.origin().cloned().or_else(|| origin.clone()),
-                            });
-                        }
-                    }
                     (VclBinOp::Eq | VclBinOp::Ne, a, b) if a == b => {}
                     (
                         VclBinOp::Lt | VclBinOp::Le | VclBinOp::Gt | VclBinOp::Ge,
                         VclType::Int,
                         VclType::Int,
-                    )
-                    | (
-                        VclBinOp::Lt | VclBinOp::Le | VclBinOp::Gt | VclBinOp::Ge,
-                        VclType::U64,
-                        VclType::U64,
                     ) => {}
+                    (op, a, b) if a == b && FixedIntKind::from_vcl_type(a).is_some() => {
+                        let kind = FixedIntKind::from_vcl_type(a).unwrap();
+                        match op {
+                            VclBinOp::Add => {
+                                if !facts.is_fixed_add_safe(kind, lhs, rhs) {
+                                    return Err(KernelError::UnresolvedDomainCheck {
+                                        def: def_name.to_string(),
+                                        op: kind.add_op(),
+                                        origin: origin.clone(),
+                                    });
+                                }
+                            }
+                            VclBinOp::Sub => {
+                                if !facts.is_fixed_sub_safe(kind, lhs, rhs) {
+                                    return Err(KernelError::UnresolvedDomainCheck {
+                                        def: def_name.to_string(),
+                                        op: kind.sub_op(),
+                                        origin: origin.clone(),
+                                    });
+                                }
+                            }
+                            VclBinOp::Mul => {
+                                if !facts.is_fixed_mul_safe(kind, lhs, rhs) {
+                                    return Err(KernelError::UnresolvedDomainCheck {
+                                        def: def_name.to_string(),
+                                        op: kind.mul_op(),
+                                        origin: origin.clone(),
+                                    });
+                                }
+                            }
+                            VclBinOp::Div => {
+                                if !facts.is_fixed_div_mod_safe(kind, lhs, rhs) {
+                                    return Err(KernelError::UnresolvedDomainCheck {
+                                        def: def_name.to_string(),
+                                        op: kind.div_op(),
+                                        origin: rhs.origin().cloned().or_else(|| origin.clone()),
+                                    });
+                                }
+                            }
+                            VclBinOp::Mod => {
+                                if !facts.is_fixed_div_mod_safe(kind, lhs, rhs) {
+                                    return Err(KernelError::UnresolvedDomainCheck {
+                                        def: def_name.to_string(),
+                                        op: kind.rem_op(),
+                                        origin: rhs.origin().cloned().or_else(|| origin.clone()),
+                                    });
+                                }
+                            }
+                            VclBinOp::Lt | VclBinOp::Le | VclBinOp::Gt | VclBinOp::Ge => {}
+                            VclBinOp::Eq | VclBinOp::Ne => unreachable!(),
+                        }
+                    }
                     _ => {
                         return Err(KernelError::UnresolvedDomainCheck {
                             def: def_name.to_string(),
@@ -5080,6 +5873,7 @@ fn extract_verified_schemas_from_def(
             | VclTerm::StepReturn { value: expr, .. }
             | VclTerm::CheckedCheck { expr, .. }
             | VclTerm::CheckedValue { expr, .. }
+            | VclTerm::IntCast { expr, .. }
             | VclTerm::EnumLit {
                 payload: Some(expr),
                 ..
@@ -5124,8 +5918,21 @@ fn extract_verified_schemas_from_def(
                 | VclContainerOp::ListSumInt { list: a }
                 | VclContainerOp::MapLen { map: a }
                 | VclContainerOp::MapKeys { map: a }
-                | VclContainerOp::MapValues { map: a } => work.push((a, guards, let_subst)),
-                VclContainerOp::MapSet { map, key, val } => {
+                | VclContainerOp::MapValues { map: a }
+                | VclContainerOp::BytesLen { bytes: a }
+                | VclContainerOp::BytesIsEmpty { bytes: a }
+                | VclContainerOp::BytesToList { bytes: a }
+                | VclContainerOp::BytesFromList { list: a } => work.push((a, guards, let_subst)),
+                VclContainerOp::BytesGet { bytes: a, index: b } => {
+                    work.push((b, guards.clone(), let_subst.clone()));
+                    work.push((a, guards, let_subst));
+                }
+                VclContainerOp::MapSet { map, key, val }
+                | VclContainerOp::BytesSlice {
+                    bytes: map,
+                    start: key,
+                    end: val,
+                } => {
                     work.push((val, guards.clone(), let_subst.clone()));
                     work.push((key, guards.clone(), let_subst.clone()));
                     work.push((map, guards, let_subst));
@@ -5348,6 +6155,22 @@ fn match_schema_pattern(
         (VclTerm::CheckedValue { expr: ea, .. }, VclTerm::CheckedValue { expr: eb, .. }) => {
             match_schema_pattern(ea, eb, schema_vars, subst)
         }
+        (
+            VclTerm::IntCast {
+                expr: ea,
+                from_ty: fa,
+                to_ty: ta,
+                checked: ca,
+                ..
+            },
+            VclTerm::IntCast {
+                expr: eb,
+                from_ty: fb,
+                to_ty: tb,
+                checked: cb,
+                ..
+            },
+        ) => fa == fb && ta == tb && ca == cb && match_schema_pattern(ea, eb, schema_vars, subst),
         (VclTerm::Container { op: oa, .. }, VclTerm::Container { op: ob, .. }) => match (oa, ob) {
             (
                 VclContainerOp::ListConcat { lhs: a1, rhs: a2 },
@@ -5390,8 +6213,32 @@ fn match_schema_pattern(
             | (VclContainerOp::ListSumInt { list: a1 }, VclContainerOp::ListSumInt { list: b1 })
             | (VclContainerOp::MapLen { map: a1 }, VclContainerOp::MapLen { map: b1 })
             | (VclContainerOp::MapKeys { map: a1 }, VclContainerOp::MapKeys { map: b1 })
-            | (VclContainerOp::MapValues { map: a1 }, VclContainerOp::MapValues { map: b1 }) => {
+            | (VclContainerOp::MapValues { map: a1 }, VclContainerOp::MapValues { map: b1 })
+            | (VclContainerOp::BytesLen { bytes: a1 }, VclContainerOp::BytesLen { bytes: b1 })
+            | (
+                VclContainerOp::BytesIsEmpty { bytes: a1 },
+                VclContainerOp::BytesIsEmpty { bytes: b1 },
+            )
+            | (
+                VclContainerOp::BytesToList { bytes: a1 },
+                VclContainerOp::BytesToList { bytes: b1 },
+            )
+            | (
+                VclContainerOp::BytesFromList { list: a1 },
+                VclContainerOp::BytesFromList { list: b1 },
+            ) => match_schema_pattern(a1, b1, schema_vars, subst),
+            (
+                VclContainerOp::BytesGet {
+                    bytes: a1,
+                    index: a2,
+                },
+                VclContainerOp::BytesGet {
+                    bytes: b1,
+                    index: b2,
+                },
+            ) => {
                 match_schema_pattern(a1, b1, schema_vars, subst)
+                    && match_schema_pattern(a2, b2, schema_vars, subst)
             }
             (
                 VclContainerOp::MapSet {
@@ -5403,6 +6250,18 @@ fn match_schema_pattern(
                     map: b1,
                     key: b2,
                     val: b3,
+                },
+            )
+            | (
+                VclContainerOp::BytesSlice {
+                    bytes: a1,
+                    start: a2,
+                    end: a3,
+                },
+                VclContainerOp::BytesSlice {
+                    bytes: b1,
+                    start: b2,
+                    end: b3,
                 },
             ) => {
                 match_schema_pattern(a1, b1, schema_vars, subst)
@@ -5421,7 +6280,11 @@ fn is_trivially_inhabited_type(ty: &VclType) -> bool {
         VclType::Unit
             | VclType::Bool
             | VclType::Int
+            | VclType::I64
             | VclType::U64
+            | VclType::U32
+            | VclType::U8
+            | VclType::Bytes
             | VclType::Option(_)
             | VclType::List(_)
             | VclType::Map(_, _)
@@ -5657,17 +6520,23 @@ fn is_provably_bool_canon(canon: &CanonTerm, expected: bool, facts: &PathFacts) 
                     if cl == cr || facts.ge_pairs.contains(&((**cl).clone(), (**cr).clone())) {
                         return true;
                     }
-                    if facts.has_u64_bound(cl) || facts.has_u64_bound(cr) {
-                        let (l_lo, _) = facts.u64_bounds(cl);
-                        let (_, r_hi) = facts.u64_bounds(cr);
+                    if facts.has_fixed_bound(cl) || facts.has_fixed_bound(cr) {
+                        let kind = facts
+                            .infer_fixed_kind(cl)
+                            .or_else(|| facts.infer_fixed_kind(cr));
+                        let (l_lo, _) = facts.fixed_bounds_with_kind(cl, kind);
+                        let (_, r_hi) = facts.fixed_bounds_with_kind(cr, kind);
                         return l_lo >= r_hi;
                     }
                     false
                 }
                 (VclBinOp::Gt, true) | (VclBinOp::Le, false) => {
-                    if facts.has_u64_bound(cl) || facts.has_u64_bound(cr) {
-                        let (l_lo, _) = facts.u64_bounds(cl);
-                        let (_, r_hi) = facts.u64_bounds(cr);
+                    if facts.has_fixed_bound(cl) || facts.has_fixed_bound(cr) {
+                        let kind = facts
+                            .infer_fixed_kind(cl)
+                            .or_else(|| facts.infer_fixed_kind(cr));
+                        let (l_lo, _) = facts.fixed_bounds_with_kind(cl, kind);
+                        let (_, r_hi) = facts.fixed_bounds_with_kind(cr, kind);
                         return l_lo > r_hi;
                     }
                     false
@@ -5676,17 +6545,23 @@ fn is_provably_bool_canon(canon: &CanonTerm, expected: bool, facts: &PathFacts) 
                     if cl == cr || facts.ge_pairs.contains(&((**cr).clone(), (**cl).clone())) {
                         return true;
                     }
-                    if facts.has_u64_bound(cl) || facts.has_u64_bound(cr) {
-                        let (_, l_hi) = facts.u64_bounds(cl);
-                        let (r_lo, _) = facts.u64_bounds(cr);
+                    if facts.has_fixed_bound(cl) || facts.has_fixed_bound(cr) {
+                        let kind = facts
+                            .infer_fixed_kind(cl)
+                            .or_else(|| facts.infer_fixed_kind(cr));
+                        let (_, l_hi) = facts.fixed_bounds_with_kind(cl, kind);
+                        let (r_lo, _) = facts.fixed_bounds_with_kind(cr, kind);
                         return l_hi <= r_lo;
                     }
                     false
                 }
                 (VclBinOp::Lt, true) | (VclBinOp::Ge, false) => {
-                    if facts.has_u64_bound(cl) || facts.has_u64_bound(cr) {
-                        let (_, l_hi) = facts.u64_bounds(cl);
-                        let (r_lo, _) = facts.u64_bounds(cr);
+                    if facts.has_fixed_bound(cl) || facts.has_fixed_bound(cr) {
+                        let kind = facts
+                            .infer_fixed_kind(cl)
+                            .or_else(|| facts.infer_fixed_kind(cr));
+                        let (_, l_hi) = facts.fixed_bounds_with_kind(cl, kind);
+                        let (r_lo, _) = facts.fixed_bounds_with_kind(cr, kind);
                         return l_hi < r_lo;
                     }
                     false
@@ -5902,7 +6777,11 @@ fn hash_type_inner(
         VclType::Unit => hasher.update(b"()"),
         VclType::Bool => hasher.update(b"Bool"),
         VclType::Int => hasher.update(b"Int"),
+        VclType::I64 => hasher.update(b"i64"),
         VclType::U64 => hasher.update(b"u64"),
+        VclType::U32 => hasher.update(b"u32"),
+        VclType::U8 => hasher.update(b"u8"),
+        VclType::Bytes => hasher.update(b"Bytes"),
         VclType::Tuple(ts) => {
             hasher.update(b"Tup(");
             for t in ts {
@@ -6035,6 +6914,23 @@ fn hash_value(
         VclValue::U64(u) => {
             hasher.update(b"U:");
             hasher.update(u.to_le_bytes());
+        }
+        VclValue::I64(i) => {
+            hasher.update(b"I64:");
+            hasher.update(i.to_le_bytes());
+        }
+        VclValue::U32(u) => {
+            hasher.update(b"U32:");
+            hasher.update(u.to_le_bytes());
+        }
+        VclValue::U8(u) => {
+            hasher.update(b"U8:");
+            hasher.update([*u]);
+        }
+        VclValue::Bytes(bs) => {
+            hasher.update(b"Bytes:");
+            hasher.update((bs.len() as u64).to_le_bytes());
+            hasher.update(bs);
         }
         VclValue::Tuple(vs) => {
             hasher.update(b"T(");
@@ -6545,6 +7441,42 @@ pub(crate) fn hash_term(
                         work.push(HashWork::Bytes(b")"));
                         work.push(HashWork::Term(map));
                     }
+                    VclContainerOp::BytesLen { bytes } => {
+                        hasher.update(b"BLen(");
+                        work.push(HashWork::Bytes(b")"));
+                        work.push(HashWork::Term(bytes));
+                    }
+                    VclContainerOp::BytesIsEmpty { bytes } => {
+                        hasher.update(b"BEmpty(");
+                        work.push(HashWork::Bytes(b")"));
+                        work.push(HashWork::Term(bytes));
+                    }
+                    VclContainerOp::BytesGet { bytes, index } => {
+                        hasher.update(b"BGet(");
+                        work.push(HashWork::Bytes(b")"));
+                        work.push(HashWork::Term(index));
+                        work.push(HashWork::Bytes(b","));
+                        work.push(HashWork::Term(bytes));
+                    }
+                    VclContainerOp::BytesSlice { bytes, start, end } => {
+                        hasher.update(b"BSlice(");
+                        work.push(HashWork::Bytes(b")"));
+                        work.push(HashWork::Term(end));
+                        work.push(HashWork::Bytes(b","));
+                        work.push(HashWork::Term(start));
+                        work.push(HashWork::Bytes(b","));
+                        work.push(HashWork::Term(bytes));
+                    }
+                    VclContainerOp::BytesToList { bytes } => {
+                        hasher.update(b"BToList(");
+                        work.push(HashWork::Bytes(b")"));
+                        work.push(HashWork::Term(bytes));
+                    }
+                    VclContainerOp::BytesFromList { list } => {
+                        hasher.update(b"BFromList(");
+                        work.push(HashWork::Bytes(b")"));
+                        work.push(HashWork::Term(list));
+                    }
                 },
                 VclTerm::FoldUntil {
                     coll,
@@ -6665,6 +7597,21 @@ pub(crate) fn hash_term(
                 }
                 VclTerm::CheckedValue { expr, .. } => {
                     hasher.update(b"CVal(");
+                    work.push(HashWork::Bytes(b")"));
+                    work.push(HashWork::Term(expr));
+                }
+                VclTerm::IntCast {
+                    expr,
+                    from_ty,
+                    to_ty,
+                    checked,
+                    ..
+                } => {
+                    hasher.update(b"ICast(");
+                    hash_type(from_ty, def_digests, reg, hasher);
+                    hasher.update(b"->");
+                    hash_type(to_ty, def_digests, reg, hasher);
+                    hasher.update([u8::from(*checked), b',']);
                     work.push(HashWork::Bytes(b")"));
                     work.push(HashWork::Term(expr));
                 }

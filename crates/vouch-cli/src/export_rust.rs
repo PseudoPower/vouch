@@ -923,7 +923,13 @@ struct CollectedDecls {
 
 fn collect_type_deps(module: &SirModule, ty: &ValType, out: &mut CollectedDecls) {
     match ty {
-        ValType::Bool | ValType::Int | ValType::U64 => {}
+        ValType::Bool
+        | ValType::Int
+        | ValType::I64
+        | ValType::U64
+        | ValType::U32
+        | ValType::U8
+        | ValType::Bytes => {}
         ValType::Tuple(ts) => {
             for t in ts {
                 collect_type_deps(module, t, out);
@@ -976,7 +982,11 @@ fn format_rust_type(ty: &ValType) -> String {
     match ty {
         ValType::Bool => "bool".to_string(),
         ValType::Int => "vouch_rt::Int".to_string(),
+        ValType::I64 => "i64".to_string(),
         ValType::U64 => "u64".to_string(),
+        ValType::U32 => "u32".to_string(),
+        ValType::U8 => "u8".to_string(),
+        ValType::Bytes => "vouch_rt::Bytes".to_string(),
         ValType::Tuple(ts) => {
             if ts.is_empty() {
                 "()".to_string()
@@ -1015,6 +1025,26 @@ fn emit_rust_value(
             }
         }
         (SirValue::U64(u), ValType::U64) => Ok(format!("{u}u64")),
+        (SirValue::U32(u), ValType::U32) => Ok(format!("{u}u32")),
+        (SirValue::U8(u), ValType::U8) => Ok(format!("{u}u8")),
+        (SirValue::I64(n), ValType::I64) => {
+            if *n == i64::MIN {
+                Ok("i64::MIN".to_string())
+            } else {
+                Ok(format!("{n}i64"))
+            }
+        }
+        (SirValue::Bytes(bs), ValType::Bytes) => {
+            if bs.is_empty() {
+                Ok("vouch_rt::bytes_empty()".to_string())
+            } else {
+                let elems: Vec<String> = bs.iter().map(|b| format!("{b}u8")).collect();
+                Ok(format!(
+                    "vouch_rt::bytes_from_slice(&[{}])",
+                    elems.join(", ")
+                ))
+            }
+        }
         (SirValue::Tuple(vs), ValType::Tuple(ts)) if vs.len() == ts.len() => {
             if vs.is_empty() {
                 Ok("()".to_string())

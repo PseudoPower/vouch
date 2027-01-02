@@ -530,6 +530,18 @@ impl<'a> Smt2Emitter<'a> {
             VclContainerOp::MapGet { map, key } => ("map_get", vec![map, key]),
             VclContainerOp::MapRemove { map, key } => ("map_remove", vec![map, key]),
             VclContainerOp::MapSet { map, key, val } => ("map_set", vec![map, key, val]),
+            VclContainerOp::BytesLen { .. }
+            | VclContainerOp::BytesIsEmpty { .. }
+            | VclContainerOp::BytesGet { .. }
+            | VclContainerOp::BytesSlice { .. }
+            | VclContainerOp::BytesToList { .. }
+            | VclContainerOp::BytesFromList { .. } => {
+                return Err(AletheError::UnsupportedObligation {
+                    reason:
+                        "Bytes operations are outside the QF_UF/QF_LIA SMT-LIB2 export fragment"
+                            .to_string(),
+                });
+            }
         };
 
         let container_term = VclTerm::Container {
@@ -611,6 +623,7 @@ fn term_variant_name(term: &VclTerm) -> &'static str {
         VclTerm::CheckedCheck { .. } => "CheckedCheck",
         VclTerm::CheckedFromProved { .. } => "CheckedFromProved",
         VclTerm::CheckedValue { .. } => "CheckedValue",
+        VclTerm::IntCast { .. } => "IntCast",
         _ => "Other",
     }
 }

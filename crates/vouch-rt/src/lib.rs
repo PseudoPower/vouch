@@ -6,9 +6,9 @@
 //! All arithmetic and container helpers preserve VCL semantics:
 //! - `Int` is arbitrary-precision `num_bigint::BigInt` with division and
 //!   remainder truncating toward zero (`a = q * b + r`, panicking on zero divisor).
-//! - Fixed-width integer helpers (`u64`, `i64`, `i128`) use checked arithmetic
-//!   and panic explicitly on overflow, underflow, or division/remainder by zero.
-//! - Maps use `BTreeMap` exclusively for deterministic canonical key ordering.
+//!   and `i128` via `num_bigint::BigInt` and checked arithmetic (`u64`, `u32`,
+//!   `u8`, `i64`, `i128`), read-only `Bytes` slices, and `BTreeMap` exclusively for
+//!   deterministic canonical key ordering.
 
 extern crate alloc;
 #[cfg(test)]
@@ -98,6 +98,172 @@ pub fn u64_checked_div(a: u64, b: u64) -> u64 {
 #[inline]
 pub fn u64_checked_rem(a: u64, b: u64) -> u64 {
     a.checked_rem(b).expect("vouch_rt: u64 remainder by zero")
+}
+
+// ---------------------------------------------------------------------------
+// Checked `u32` arithmetic (never wraps silently)
+// ---------------------------------------------------------------------------
+
+#[inline]
+pub fn u32_checked_add(a: u32, b: u32) -> u32 {
+    a.checked_add(b).expect("vouch_rt: u32 addition overflow")
+}
+
+#[inline]
+pub fn u32_checked_sub(a: u32, b: u32) -> u32 {
+    a.checked_sub(b)
+        .expect("vouch_rt: u32 subtraction underflow")
+}
+
+#[inline]
+pub fn u32_checked_mul(a: u32, b: u32) -> u32 {
+    a.checked_mul(b)
+        .expect("vouch_rt: u32 multiplication overflow")
+}
+
+#[inline]
+pub fn u32_checked_div(a: u32, b: u32) -> u32 {
+    a.checked_div(b).expect("vouch_rt: u32 division by zero")
+}
+
+#[inline]
+pub fn u32_checked_rem(a: u32, b: u32) -> u32 {
+    a.checked_rem(b).expect("vouch_rt: u32 remainder by zero")
+}
+
+// ---------------------------------------------------------------------------
+// Checked `u8` arithmetic (never wraps silently)
+// ---------------------------------------------------------------------------
+
+#[inline]
+pub fn u8_checked_add(a: u8, b: u8) -> u8 {
+    a.checked_add(b).expect("vouch_rt: u8 addition overflow")
+}
+
+#[inline]
+pub fn u8_checked_sub(a: u8, b: u8) -> u8 {
+    a.checked_sub(b)
+        .expect("vouch_rt: u8 subtraction underflow")
+}
+
+#[inline]
+pub fn u8_checked_mul(a: u8, b: u8) -> u8 {
+    a.checked_mul(b)
+        .expect("vouch_rt: u8 multiplication overflow")
+}
+
+#[inline]
+pub fn u8_checked_div(a: u8, b: u8) -> u8 {
+    a.checked_div(b).expect("vouch_rt: u8 division by zero")
+}
+
+#[inline]
+pub fn u8_checked_rem(a: u8, b: u8) -> u8 {
+    a.checked_rem(b).expect("vouch_rt: u8 remainder by zero")
+}
+
+// ---------------------------------------------------------------------------
+// Explicit widening and checked-narrowing integer casts
+// ---------------------------------------------------------------------------
+
+#[inline]
+pub fn u8_to_u32(x: u8) -> u32 {
+    u32::from(x)
+}
+
+#[inline]
+pub fn u8_to_u64(x: u8) -> u64 {
+    u64::from(x)
+}
+
+#[inline]
+pub fn u8_to_i64(x: u8) -> i64 {
+    i64::from(x)
+}
+
+#[inline]
+pub fn u8_to_int(x: u8) -> Int {
+    Int::from(x)
+}
+
+#[inline]
+pub fn u32_to_u64(x: u32) -> u64 {
+    u64::from(x)
+}
+
+#[inline]
+pub fn u32_to_i64(x: u32) -> i64 {
+    i64::from(x)
+}
+
+#[inline]
+pub fn u32_to_int(x: u32) -> Int {
+    Int::from(x)
+}
+
+#[inline]
+pub fn u64_to_int(x: u64) -> Int {
+    Int::from(x)
+}
+
+#[inline]
+pub fn i64_to_int(x: i64) -> Int {
+    Int::from(x)
+}
+
+#[inline]
+pub fn int_try_to_i64(x: &Int) -> Option<i64> {
+    x.to_i64()
+}
+
+#[inline]
+pub fn int_try_to_u64(x: &Int) -> Option<u64> {
+    x.to_u64()
+}
+
+#[inline]
+pub fn int_try_to_u32(x: &Int) -> Option<u32> {
+    x.to_u32()
+}
+
+#[inline]
+pub fn int_try_to_u8(x: &Int) -> Option<u8> {
+    x.to_u8()
+}
+
+#[inline]
+pub fn i64_try_to_u64(x: i64) -> Option<u64> {
+    u64::try_from(x).ok()
+}
+
+#[inline]
+pub fn i64_try_to_u32(x: i64) -> Option<u32> {
+    u32::try_from(x).ok()
+}
+
+#[inline]
+pub fn i64_try_to_u8(x: i64) -> Option<u8> {
+    u8::try_from(x).ok()
+}
+
+#[inline]
+pub fn u64_try_to_i64(x: u64) -> Option<i64> {
+    i64::try_from(x).ok()
+}
+
+#[inline]
+pub fn u64_try_to_u32(x: u64) -> Option<u32> {
+    u32::try_from(x).ok()
+}
+
+#[inline]
+pub fn u64_try_to_u8(x: u64) -> Option<u8> {
+    u8::try_from(x).ok()
+}
+
+#[inline]
+pub fn u32_try_to_u8(x: u32) -> Option<u8> {
+    u8::try_from(x).ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -240,6 +406,73 @@ pub fn list_filter<T: Clone, F: FnMut(&T) -> bool>(xs: &[T], mut f: F) -> Vec<T>
 
 pub fn list_fold<T, A, F: FnMut(A, &T) -> A>(xs: &[T], init: A, f: F) -> A {
     xs.iter().fold(init, f)
+}
+
+// ---------------------------------------------------------------------------
+// Read-only immutable byte slice (`Bytes`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct Bytes(pub Vec<u8>);
+
+impl Bytes {
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+#[inline]
+pub fn bytes_empty() -> Bytes {
+    Bytes(Vec::new())
+}
+
+#[inline]
+pub fn bytes_from_slice(xs: &[u8]) -> Bytes {
+    Bytes(xs.to_vec())
+}
+
+#[inline]
+pub fn bytes_from_list(xs: &[u8]) -> Bytes {
+    Bytes(xs.to_vec())
+}
+
+#[inline]
+pub fn bytes_len(b: &Bytes) -> Int {
+    Int::from(b.0.len())
+}
+
+#[inline]
+pub fn bytes_is_empty(b: &Bytes) -> bool {
+    b.0.is_empty()
+}
+
+/// Safe byte indexing with `Int` index; returns `None` if `idx < 0` or `idx >= b.len()`.
+pub fn bytes_get(b: &Bytes, idx: &Int) -> Option<u8> {
+    if idx.is_negative() {
+        return None;
+    }
+    idx.to_usize().and_then(|i| b.0.get(i).copied())
+}
+
+/// Safe half-open byte slice `[start, end)`; returns `None` if bounds are invalid.
+pub fn bytes_slice(b: &Bytes, start: &Int, end: &Int) -> Option<Bytes> {
+    if start.is_negative() || end < start {
+        return None;
+    }
+    let s = start.to_usize()?;
+    let e = end.to_usize()?;
+    b.0.get(s..e).map(|slice| Bytes(slice.to_vec()))
+}
+
+#[inline]
+pub fn bytes_to_list(b: &Bytes) -> Vec<u8> {
+    b.0.clone()
+}
+
+#[inline]
+pub fn bytes_eq(a: &Bytes, b: &Bytes) -> bool {
+    a.0 == b.0
 }
 
 // ---------------------------------------------------------------------------
@@ -449,5 +682,82 @@ mod tests {
 
         let m4 = map_map_values(&m, |k, v| v + int(*k as i64));
         assert_eq!(map_values(&m4), vec![int(11), int(22), int(33)]);
+    }
+
+    #[test]
+    fn checked_u32_u8_casts_and_bytes_helpers() {
+        assert_eq!(u32_checked_add(10, 20), 30);
+        assert_eq!(u32_checked_sub(20, 10), 10);
+        assert_eq!(u32_checked_mul(6, 7), 42);
+        assert_eq!(u32_checked_div(20, 3), 6);
+        assert_eq!(u32_checked_rem(20, 3), 2);
+        assert!(std::panic::catch_unwind(|| u32_checked_add(u32::MAX, 1)).is_err());
+        assert!(std::panic::catch_unwind(|| u32_checked_sub(0, 1)).is_err());
+        assert!(std::panic::catch_unwind(|| u32_checked_mul(u32::MAX, 2)).is_err());
+        assert!(std::panic::catch_unwind(|| u32_checked_div(1, 0)).is_err());
+        assert!(std::panic::catch_unwind(|| u32_checked_rem(1, 0)).is_err());
+
+        assert_eq!(u8_checked_add(200, 55), 255);
+        assert_eq!(u8_checked_sub(10, 10), 0);
+        assert_eq!(u8_checked_mul(15, 17), 255);
+        assert_eq!(u8_checked_div(20, 3), 6);
+        assert_eq!(u8_checked_rem(20, 3), 2);
+        assert!(std::panic::catch_unwind(|| u8_checked_add(255, 1)).is_err());
+        assert!(std::panic::catch_unwind(|| u8_checked_sub(0, 1)).is_err());
+        assert!(std::panic::catch_unwind(|| u8_checked_mul(16, 16)).is_err());
+        assert!(std::panic::catch_unwind(|| u8_checked_div(1, 0)).is_err());
+        assert!(std::panic::catch_unwind(|| u8_checked_rem(1, 0)).is_err());
+
+        assert_eq!(u8_to_u32(255), 255u32);
+        assert_eq!(u8_to_u64(255), 255u64);
+        assert_eq!(u8_to_i64(255), 255i64);
+        assert_eq!(u8_to_int(255), int(255));
+        assert_eq!(u32_to_u64(u32::MAX), u64::from(u32::MAX));
+        assert_eq!(u32_to_i64(u32::MAX), i64::from(u32::MAX));
+        assert_eq!(u32_to_int(u32::MAX), int(i64::from(u32::MAX)));
+        assert_eq!(u64_to_int(u64::MAX), int_from_str("18446744073709551615"));
+        assert_eq!(i64_to_int(i64::MIN), int(i64::MIN));
+
+        assert_eq!(int_try_to_i64(&int(i64::MIN)), Some(i64::MIN));
+        assert_eq!(int_try_to_i64(&int_from_str("9223372036854775808")), None);
+        assert_eq!(int_try_to_u64(&int(0)), Some(0));
+        assert_eq!(int_try_to_u64(&int(-1)), None);
+        assert_eq!(int_try_to_u32(&int(4_294_967_295)), Some(u32::MAX));
+        assert_eq!(int_try_to_u32(&int(4_294_967_296)), None);
+        assert_eq!(int_try_to_u8(&int(255)), Some(255));
+        assert_eq!(int_try_to_u8(&int(256)), None);
+        assert_eq!(i64_try_to_u64(-1), None);
+        assert_eq!(i64_try_to_u64(42), Some(42));
+        assert_eq!(i64_try_to_u32(i64::from(u32::MAX) + 1), None);
+        assert_eq!(i64_try_to_u8(255), Some(255));
+        assert_eq!(i64_try_to_u8(-1), None);
+        assert_eq!(u64_try_to_i64(u64::MAX), None);
+        assert_eq!(u64_try_to_i64(i64::MAX as u64), Some(i64::MAX));
+        assert_eq!(u64_try_to_u32(u64::from(u32::MAX) + 1), None);
+        assert_eq!(u64_try_to_u8(256), None);
+        assert_eq!(u32_try_to_u8(255), Some(255));
+        assert_eq!(u32_try_to_u8(256), None);
+
+        let empty = bytes_empty();
+        assert_eq!(bytes_len(&empty), int(0));
+        assert!(bytes_is_empty(&empty));
+        assert_eq!(bytes_slice(&empty, &int(0), &int(0)), Some(bytes_empty()));
+        assert_eq!(bytes_get(&empty, &int(0)), None);
+
+        let bs = bytes_from_slice(&[10, 20, 30]);
+        assert_eq!(bytes_len(&bs), int(3));
+        assert!(!bytes_is_empty(&bs));
+        assert_eq!(bytes_get(&bs, &int(-1)), None);
+        assert_eq!(bytes_get(&bs, &int(1)), Some(20));
+        assert_eq!(bytes_get(&bs, &int(3)), None);
+        assert_eq!(
+            bytes_slice(&bs, &int(1), &int(3)),
+            Some(bytes_from_list(&[20, 30]))
+        );
+        assert_eq!(bytes_slice(&bs, &int(2), &int(1)), None);
+        assert_eq!(bytes_slice(&bs, &int(0), &int(4)), None);
+        assert_eq!(bytes_to_list(&bs), vec![10, 20, 30]);
+        assert!(bytes_eq(&bs, &bytes_from_list(&[10, 20, 30])));
+        assert!(!bytes_eq(&bs, &empty));
     }
 }

@@ -108,7 +108,11 @@ pub enum TypedPattern {
     },
     BoolLit(bool, Span),
     IntLit(BigInt, Span),
+    I64Lit(i64, Span),
     U64Lit(u64, Span),
+    U32Lit(u32, Span),
+    U8Lit(u8, Span),
+    BytesLit(Vec<u8>, Span),
     Tuple(Vec<TypedPattern>, Span),
     OptionSome(Box<TypedPattern>, Span),
     OptionNone(Span),
@@ -188,6 +192,19 @@ pub enum TypedContainerOp {
         val_param: TypedParam,
         body: Box<TypedExpr>,
     },
+    BytesLen(Box<TypedExpr>),
+    BytesIsEmpty(Box<TypedExpr>),
+    BytesGet {
+        bytes: Box<TypedExpr>,
+        index: Box<TypedExpr>,
+    },
+    BytesSlice {
+        bytes: Box<TypedExpr>,
+        start: Box<TypedExpr>,
+        end: Box<TypedExpr>,
+    },
+    BytesToList(Box<TypedExpr>),
+    BytesFromList(Box<TypedExpr>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -230,8 +247,18 @@ pub struct TypedExpr {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TypedExprKind {
     IntLit(BigInt),
+    I64Lit(i64),
     U64Lit(u64),
+    U32Lit(u32),
+    U8Lit(u8),
+    BytesLit(Vec<u8>),
     BoolLit(bool),
+    IntCast {
+        expr: Box<TypedExpr>,
+        from_ty: ValType,
+        to_ty: ValType,
+        checked: bool,
+    },
     Local {
         id: LocalId,
         name: String,
@@ -669,8 +696,60 @@ impl Checker {
     fn is_builtin_type_name(name: &str) -> bool {
         matches!(
             name,
-            "Int" | "Bool" | "bool" | "u64" | "List" | "Map" | "Option" | "Checked" | "Result"
+            "Int"
+                | "Bool"
+                | "bool"
+                | "i64"
+                | "u64"
+                | "u32"
+                | "u8"
+                | "Bytes"
+                | "List"
+                | "Map"
+                | "Option"
+                | "Checked"
+                | "Result"
         )
+    }
+
+    fn is_numeric_ty(ty: &ValType) -> bool {
+        matches!(
+            ty,
+            ValType::Int | ValType::I64 | ValType::U64 | ValType::U32 | ValType::U8
+        )
+    }
+
+    fn is_valid_map_key_ty(ty: &ValType) -> bool {
+        matches!(
+            ty,
+            ValType::U64 | ValType::I64 | ValType::U32 | ValType::U8 | ValType::Int | ValType::Bool
+        )
+    }
+
+    fn lookup_int_cast_spec(ns: &str, method: &str) -> Option<(ValType, ValType, bool)> {
+        match (ns, method) {
+            ("u8", "to_u32") => Some((ValType::U8, ValType::U32, false)),
+            ("u8", "to_u64") => Some((ValType::U8, ValType::U64, false)),
+            ("u8", "to_i64") => Some((ValType::U8, ValType::I64, false)),
+            ("u8", "to_int") => Some((ValType::U8, ValType::Int, false)),
+            ("u32", "to_u64") => Some((ValType::U32, ValType::U64, false)),
+            ("u32", "to_i64") => Some((ValType::U32, ValType::I64, false)),
+            ("u32", "to_int") => Some((ValType::U32, ValType::Int, false)),
+            ("u64", "to_int") => Some((ValType::U64, ValType::Int, false)),
+            ("i64", "to_int") => Some((ValType::I64, ValType::Int, false)),
+            ("Int" | "int", "try_to_i64") => Some((ValType::Int, ValType::I64, true)),
+            ("Int" | "int", "try_to_u64") => Some((ValType::Int, ValType::U64, true)),
+            ("Int" | "int", "try_to_u32") => Some((ValType::Int, ValType::U32, true)),
+            ("Int" | "int", "try_to_u8") => Some((ValType::Int, ValType::U8, true)),
+            ("i64", "try_to_u64") => Some((ValType::I64, ValType::U64, true)),
+            ("i64", "try_to_u32") => Some((ValType::I64, ValType::U32, true)),
+            ("i64", "try_to_u8") => Some((ValType::I64, ValType::U8, true)),
+            ("u64", "try_to_i64") => Some((ValType::U64, ValType::I64, true)),
+            ("u64", "try_to_u32") => Some((ValType::U64, ValType::U32, true)),
+            ("u64", "try_to_u8") => Some((ValType::U64, ValType::U8, true)),
+            ("u32", "try_to_u8") => Some((ValType::U32, ValType::U8, true)),
+            _ => None,
+        }
     }
 
     fn is_reserved_decl_name(name: &str) -> bool {
@@ -1168,7 +1247,11 @@ impl Checker {
         match ty {
             ValType::Int => "Int".to_string(),
             ValType::Bool => "Bool".to_string(),
+            ValType::I64 => "i64".to_string(),
             ValType::U64 => "u64".to_string(),
+            ValType::U32 => "u32".to_string(),
+            ValType::U8 => "u8".to_string(),
+            ValType::Bytes => "Bytes".to_string(),
             ValType::Tuple(ts) => {
                 if ts.is_empty() {
                     "Unit".to_string()
@@ -1931,9 +2014,25 @@ impl Checker {
                             self.check_no_type_args(name, args, *span)?;
                             return Some(ValType::Bool);
                         }
+                        "i64" => {
+                            self.check_no_type_args(name, args, *span)?;
+                            return Some(ValType::I64);
+                        }
                         "u64" => {
                             self.check_no_type_args(name, args, *span)?;
                             return Some(ValType::U64);
+                        }
+                        "u32" => {
+                            self.check_no_type_args(name, args, *span)?;
+                            return Some(ValType::U32);
+                        }
+                        "u8" => {
+                            self.check_no_type_args(name, args, *span)?;
+                            return Some(ValType::U8);
+                        }
+                        "Bytes" => {
+                            self.check_no_type_args(name, args, *span)?;
+                            return Some(ValType::Bytes);
                         }
                         "List" => {
                             if args.len() != 1 {
@@ -1993,11 +2092,11 @@ impl Checker {
                                 visiting,
                                 visiting_preds,
                             )?;
-                            if !matches!(k, ValType::U64 | ValType::Int | ValType::Bool) {
+                            if !Self::is_valid_map_key_ty(&k) {
                                 self.diags.push(Diagnostic::new(
                                     DiagCode::E0203TypeMismatch,
                                     format!(
-                                        "invalid Map key type '{k}'; S0/K0 requires ordered scalar keys (`u64`, `Int`, `Bool`)"
+                                        "invalid Map key type '{k}'; requires ordered scalar key (`u64`, `i64`, `u32`, `u8`, `Int`, `Bool`)"
                                     ),
                                     Some(args[0].span()),
                                 ));
@@ -3916,7 +4015,11 @@ impl Checker {
         match (earlier, later) {
             (TypedPattern::BoolLit(a, _), TypedPattern::BoolLit(b, _)) => a == b,
             (TypedPattern::IntLit(a, _), TypedPattern::IntLit(b, _)) => a == b,
+            (TypedPattern::I64Lit(a, _), TypedPattern::I64Lit(b, _)) => a == b,
             (TypedPattern::U64Lit(a, _), TypedPattern::U64Lit(b, _)) => a == b,
+            (TypedPattern::U32Lit(a, _), TypedPattern::U32Lit(b, _)) => a == b,
+            (TypedPattern::U8Lit(a, _), TypedPattern::U8Lit(b, _)) => a == b,
+            (TypedPattern::BytesLit(a, _), TypedPattern::BytesLit(b, _)) => a == b,
             (TypedPattern::OptionNone(_), TypedPattern::OptionNone(_)) => true,
             (TypedPattern::OptionSome(a, _), TypedPattern::OptionSome(b, _)) => {
                 self.pattern_subsumed(a, b)
@@ -4458,6 +4561,17 @@ impl Checker {
             }
             PatternAst::IntLit(n, span) => match expected_ty {
                 ValType::Int => Some(TypedPattern::IntLit(n.clone(), *span)),
+                ValType::I64 => {
+                    let Some(i) = n.to_i64() else {
+                        self.diags.push(Diagnostic::new(
+                            DiagCode::E0203TypeMismatch,
+                            format!("integer pattern '{n}' out of `i64` range"),
+                            Some(*span),
+                        ));
+                        return None;
+                    };
+                    Some(TypedPattern::I64Lit(i, *span))
+                }
                 ValType::U64 => {
                     if n.is_negative() {
                         self.diags.push(Diagnostic::new(
@@ -4467,8 +4581,53 @@ impl Checker {
                         ));
                         return None;
                     }
-                    let u = n.to_u64()?;
+                    let Some(u) = n.to_u64() else {
+                        self.diags.push(Diagnostic::new(
+                            DiagCode::E0203TypeMismatch,
+                            format!("integer pattern '{n}' exceeds `u64::MAX`"),
+                            Some(*span),
+                        ));
+                        return None;
+                    };
                     Some(TypedPattern::U64Lit(u, *span))
+                }
+                ValType::U32 => {
+                    if n.is_negative() {
+                        self.diags.push(Diagnostic::new(
+                            DiagCode::E0203TypeMismatch,
+                            "negative integer pattern cannot match `u32`",
+                            Some(*span),
+                        ));
+                        return None;
+                    }
+                    let Some(u) = n.to_u32() else {
+                        self.diags.push(Diagnostic::new(
+                            DiagCode::E0203TypeMismatch,
+                            format!("integer pattern '{n}' exceeds `u32::MAX`"),
+                            Some(*span),
+                        ));
+                        return None;
+                    };
+                    Some(TypedPattern::U32Lit(u, *span))
+                }
+                ValType::U8 => {
+                    if n.is_negative() {
+                        self.diags.push(Diagnostic::new(
+                            DiagCode::E0203TypeMismatch,
+                            "negative integer pattern cannot match `u8`",
+                            Some(*span),
+                        ));
+                        return None;
+                    }
+                    let Some(u) = n.to_u8() else {
+                        self.diags.push(Diagnostic::new(
+                            DiagCode::E0203TypeMismatch,
+                            format!("integer pattern '{n}' exceeds `u8::MAX`"),
+                            Some(*span),
+                        ));
+                        return None;
+                    };
+                    Some(TypedPattern::U8Lit(u, *span))
                 }
                 _ => {
                     self.diags.push(Diagnostic::new(
@@ -4479,6 +4638,17 @@ impl Checker {
                     None
                 }
             },
+            PatternAst::I64Lit(i, span) => {
+                if *expected_ty != ValType::I64 {
+                    self.diags.push(Diagnostic::new(
+                        DiagCode::E0203TypeMismatch,
+                        format!("`i64` pattern cannot match type {expected_ty}"),
+                        Some(*span),
+                    ));
+                    return None;
+                }
+                Some(TypedPattern::I64Lit(*i, *span))
+            }
             PatternAst::U64Lit(u, span) => {
                 if *expected_ty != ValType::U64 {
                     self.diags.push(Diagnostic::new(
@@ -4489,6 +4659,39 @@ impl Checker {
                     return None;
                 }
                 Some(TypedPattern::U64Lit(*u, *span))
+            }
+            PatternAst::U32Lit(u, span) => {
+                if *expected_ty != ValType::U32 {
+                    self.diags.push(Diagnostic::new(
+                        DiagCode::E0203TypeMismatch,
+                        format!("`u32` pattern cannot match type {expected_ty}"),
+                        Some(*span),
+                    ));
+                    return None;
+                }
+                Some(TypedPattern::U32Lit(*u, *span))
+            }
+            PatternAst::U8Lit(u, span) => {
+                if *expected_ty != ValType::U8 {
+                    self.diags.push(Diagnostic::new(
+                        DiagCode::E0203TypeMismatch,
+                        format!("`u8` pattern cannot match type {expected_ty}"),
+                        Some(*span),
+                    ));
+                    return None;
+                }
+                Some(TypedPattern::U8Lit(*u, *span))
+            }
+            PatternAst::BytesLit(b, span) => {
+                if *expected_ty != ValType::Bytes {
+                    self.diags.push(Diagnostic::new(
+                        DiagCode::E0203TypeMismatch,
+                        format!("`Bytes` pattern cannot match type {expected_ty}"),
+                        Some(*span),
+                    ));
+                    return None;
+                }
+                Some(TypedPattern::BytesLit(b.clone(), *span))
             }
             PatternAst::Tuple(subpats, span) => {
                 let ValType::Tuple(elem_tys) = expected_ty else {
@@ -4794,12 +4997,13 @@ impl Checker {
     fn collection_iter_elem_ty(&mut self, cty: &ValType, span: Span) -> Option<ValType> {
         match cty {
             ValType::List(t) => Some((**t).clone()),
+            ValType::Bytes => Some(ValType::U8),
             ValType::Map(k, v) => Some(ValType::Tuple(vec![(**k).clone(), (**v).clone()])),
             other => {
                 self.diags.push(Diagnostic::new(
                     DiagCode::E0203TypeMismatch,
                     format!(
-                        "cannot iterate over type '{other}'; expected `List<T>` or `Map<K, V>`"
+                        "cannot iterate over type '{other}'; expected `List<T>`, `Bytes`, or `Map<K, V>`"
                     ),
                     Some(span),
                 ));
@@ -4850,8 +5054,24 @@ impl Checker {
         expected: Option<&ValType>,
     ) -> Option<TypedExpr> {
         match expr {
-            ExprAst::IntLit { value, span } => {
-                if expected == Some(&ValType::U64) {
+            ExprAst::IntLit { value, span } => match expected {
+                Some(ValType::I64) => {
+                    let Some(i) = value.to_i64() else {
+                        self.diags.push(Diagnostic::new(
+                            DiagCode::E0203TypeMismatch,
+                            format!("integer '{value}' out of `i64` range"),
+                            Some(*span),
+                        ));
+                        return None;
+                    };
+                    Some(TypedExpr {
+                        kind: TypedExprKind::I64Lit(i),
+                        ty: Some(ValType::I64),
+                        diverges: false,
+                        span: *span,
+                    })
+                }
+                Some(ValType::U64) => {
                     if value.is_negative() {
                         self.diags.push(Diagnostic::new(
                             DiagCode::E0203TypeMismatch,
@@ -4874,18 +5094,89 @@ impl Checker {
                         diverges: false,
                         span: *span,
                     })
-                } else {
+                }
+                Some(ValType::U32) => {
+                    if value.is_negative() {
+                        self.diags.push(Diagnostic::new(
+                            DiagCode::E0203TypeMismatch,
+                            format!("negative integer '{value}' out of `u32` range"),
+                            Some(*span),
+                        ));
+                        return None;
+                    }
+                    let Some(u) = value.to_u32() else {
+                        self.diags.push(Diagnostic::new(
+                            DiagCode::E0203TypeMismatch,
+                            format!("integer '{value}' exceeds `u32::MAX`"),
+                            Some(*span),
+                        ));
+                        return None;
+                    };
                     Some(TypedExpr {
-                        kind: TypedExprKind::IntLit(value.clone()),
-                        ty: Some(ValType::Int),
+                        kind: TypedExprKind::U32Lit(u),
+                        ty: Some(ValType::U32),
                         diverges: false,
                         span: *span,
                     })
                 }
-            }
+                Some(ValType::U8) => {
+                    if value.is_negative() {
+                        self.diags.push(Diagnostic::new(
+                            DiagCode::E0203TypeMismatch,
+                            format!("negative integer '{value}' out of `u8` range"),
+                            Some(*span),
+                        ));
+                        return None;
+                    }
+                    let Some(u) = value.to_u8() else {
+                        self.diags.push(Diagnostic::new(
+                            DiagCode::E0203TypeMismatch,
+                            format!("integer '{value}' exceeds `u8::MAX`"),
+                            Some(*span),
+                        ));
+                        return None;
+                    };
+                    Some(TypedExpr {
+                        kind: TypedExprKind::U8Lit(u),
+                        ty: Some(ValType::U8),
+                        diverges: false,
+                        span: *span,
+                    })
+                }
+                _ => Some(TypedExpr {
+                    kind: TypedExprKind::IntLit(value.clone()),
+                    ty: Some(ValType::Int),
+                    diverges: false,
+                    span: *span,
+                }),
+            },
+            ExprAst::I64Lit { value, span } => Some(TypedExpr {
+                kind: TypedExprKind::I64Lit(*value),
+                ty: Some(ValType::I64),
+                diverges: false,
+                span: *span,
+            }),
             ExprAst::U64Lit { value, span } => Some(TypedExpr {
                 kind: TypedExprKind::U64Lit(*value),
                 ty: Some(ValType::U64),
+                diverges: false,
+                span: *span,
+            }),
+            ExprAst::U32Lit { value, span } => Some(TypedExpr {
+                kind: TypedExprKind::U32Lit(*value),
+                ty: Some(ValType::U32),
+                diverges: false,
+                span: *span,
+            }),
+            ExprAst::U8Lit { value, span } => Some(TypedExpr {
+                kind: TypedExprKind::U8Lit(*value),
+                ty: Some(ValType::U8),
+                diverges: false,
+                span: *span,
+            }),
+            ExprAst::BytesLit { value, span } => Some(TypedExpr {
+                kind: TypedExprKind::BytesLit(value.clone()),
+                ty: Some(ValType::Bytes),
                 diverges: false,
                 span: *span,
             }),
@@ -5354,21 +5645,61 @@ impl Checker {
                 span,
             } => match op {
                 UnaryOp::Neg => {
-                    if expected == Some(&ValType::U64) {
+                    if let Some(t @ (ValType::U64 | ValType::U32 | ValType::U8)) = expected {
                         self.diags.push(Diagnostic::new(
                             DiagCode::E0203TypeMismatch,
-                            "unary '-' cannot produce `u64`",
+                            format!("unary '-' cannot produce `{t}`"),
                             Some(*span),
                         ));
                         return None;
                     }
-                    let ti = self.check_expr_expect(inner, scope, ctx, &ValType::Int)?;
+                    if expected == Some(&ValType::I64)
+                        && let ExprAst::IntLit { value, .. } = inner.as_ref()
+                    {
+                        let neg = -value.clone();
+                        let Some(i) = neg.to_i64() else {
+                            self.diags.push(Diagnostic::new(
+                                DiagCode::E0203TypeMismatch,
+                                format!("integer '{neg}' out of `i64` range"),
+                                Some(*span),
+                            ));
+                            return None;
+                        };
+                        return Some(TypedExpr {
+                            kind: TypedExprKind::I64Lit(i),
+                            ty: Some(ValType::I64),
+                            diverges: false,
+                            span: *span,
+                        });
+                    }
+                    let hint = match expected {
+                        Some(ValType::I64) => Some(&ValType::I64),
+                        Some(ValType::Int) => Some(&ValType::Int),
+                        _ => None,
+                    };
+                    let ti = self.check_expr(inner, scope, ctx, hint)?;
+                    let Some(ity) = ti.ty.clone() else {
+                        self.diags.push(Diagnostic::new(
+                            DiagCode::E0203TypeMismatch,
+                            "unary '-' operand produces no value",
+                            Some(inner.span()),
+                        ));
+                        return None;
+                    };
+                    if !matches!(ity, ValType::Int | ValType::I64) {
+                        self.diags.push(Diagnostic::new(
+                            DiagCode::E0203TypeMismatch,
+                            format!("unary '-' requires `Int` or `i64`, found `{ity}`"),
+                            Some(*span),
+                        ));
+                        return None;
+                    }
                     Some(TypedExpr {
                         kind: TypedExprKind::Unary {
                             op: *op,
                             expr: Box::new(ti),
                         },
-                        ty: Some(ValType::Int),
+                        ty: Some(ity),
                         diverges: false,
                         span: *span,
                     })
@@ -5402,11 +5733,7 @@ impl Checker {
                     })
                 }
                 BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
-                    let hint = match expected {
-                        Some(ValType::U64) => Some(&ValType::U64),
-                        Some(ValType::Int) => Some(&ValType::Int),
-                        _ => None,
-                    };
+                    let hint = expected.filter(|t| Self::is_numeric_ty(t));
                     let tl = self.check_expr(lhs, scope, ctx, hint)?;
                     let Some(lt) = tl.ty.clone() else {
                         self.diags.push(Diagnostic::new(
@@ -5416,10 +5743,12 @@ impl Checker {
                         ));
                         return None;
                     };
-                    if lt != ValType::Int && lt != ValType::U64 {
+                    if !Self::is_numeric_ty(&lt) {
                         self.diags.push(Diagnostic::new(
                             DiagCode::E0203TypeMismatch,
-                            format!("arithmetic requires `Int` or `u64` operands, got {lt}"),
+                            format!(
+                                "arithmetic requires `Int`, `i64`, `u64`, `u32`, or `u8` operands, got {lt}"
+                            ),
                             Some(lhs.span()),
                         ));
                         return None;
@@ -5487,7 +5816,7 @@ impl Checker {
                         ));
                         return None;
                     };
-                    if lt != ValType::Int && lt != ValType::U64 {
+                    if !Self::is_numeric_ty(&lt) {
                         self.diags.push(Diagnostic::new(
                             DiagCode::E0203TypeMismatch,
                             format!("ordering operator cannot compare values of type {lt}"),
@@ -6490,7 +6819,108 @@ impl Checker {
             return None;
         }
 
-        // 1. Built-in `Some(v)` / `Option::Some(v)`
+        // 1. Built-in `Bytes::empty()` / `Bytes::from_list(xs)` and explicit integer casts
+        if qualifier == ["Bytes"] {
+            if !reject_inout_args(&mut self.diags, "Bytes constructor") {
+                return None;
+            }
+            match name {
+                "empty" => {
+                    if !args.is_empty() {
+                        self.diags.push(Diagnostic::new(
+                            DiagCode::E0204ArityMismatch,
+                            format!("`Bytes::empty` expects 0 arguments, got {}", args.len()),
+                            Some(span),
+                        ));
+                        return None;
+                    }
+                    return Some(TypedExpr {
+                        kind: TypedExprKind::BytesLit(Vec::new()),
+                        ty: Some(ValType::Bytes),
+                        diverges: false,
+                        span,
+                    });
+                }
+                "from_list" => {
+                    if args.len() != 1 {
+                        self.diags.push(Diagnostic::new(
+                            DiagCode::E0204ArityMismatch,
+                            format!("`Bytes::from_list` expects 1 argument, got {}", args.len()),
+                            Some(span),
+                        ));
+                        return None;
+                    }
+                    let u8_list_ty = ValType::List(Box::new(ValType::U8));
+                    let tx = self.check_expr_expect(&args[0].expr, scope, ctx, &u8_list_ty)?;
+                    return Some(TypedExpr {
+                        kind: TypedExprKind::ContainerOp(TypedContainerOp::BytesFromList(
+                            Box::new(tx),
+                        )),
+                        ty: Some(ValType::Bytes),
+                        diverges: false,
+                        span,
+                    });
+                }
+                other => {
+                    self.diags.push(Diagnostic::new(
+                        DiagCode::E0202UnknownSymbol,
+                        format!(
+                            "unknown associated function `Bytes::{other}`; expected `Bytes::empty` or `Bytes::from_list`"
+                        ),
+                        Some(name_span),
+                    ));
+                    return None;
+                }
+            }
+        }
+
+        if let [ns] = qualifier
+            && (matches!(ns.as_str(), "Int" | "i64" | "u64" | "u32" | "u8")
+                || (ns == "int"
+                    && Self::lookup_int_cast_spec(ns, name).is_some()
+                    && !self.mod_bindings[ctx.cur_mod.0 as usize]
+                        .mods
+                        .contains_key("int")))
+        {
+            let Some((from_ty, to_ty, checked)) = Self::lookup_int_cast_spec(ns, name) else {
+                self.diags.push(Diagnostic::new(
+                    DiagCode::E0202UnknownSymbol,
+                    format!("unknown integer conversion `{ns}::{name}`"),
+                    Some(name_span),
+                ));
+                return None;
+            };
+            if !reject_inout_args(&mut self.diags, "integer conversion") {
+                return None;
+            }
+            if args.len() != 1 {
+                self.diags.push(Diagnostic::new(
+                    DiagCode::E0204ArityMismatch,
+                    format!("`{ns}::{name}` expects 1 argument, got {}", args.len()),
+                    Some(span),
+                ));
+                return None;
+            }
+            let te = self.check_expr_expect(&args[0].expr, scope, ctx, &from_ty)?;
+            let out_ty = if checked {
+                ValType::Option(Box::new(to_ty.clone()))
+            } else {
+                to_ty.clone()
+            };
+            return Some(TypedExpr {
+                kind: TypedExprKind::IntCast {
+                    expr: Box::new(te),
+                    from_ty,
+                    to_ty,
+                    checked,
+                },
+                ty: Some(out_ty),
+                diverges: false,
+                span,
+            });
+        }
+
+        // 1a. Built-in `Some(v)` / `Option::Some(v)`
         if (qualifier == ["Option"] || qualifier.is_empty()) && name == "Some" {
             if !reject_inout_args(&mut self.diags, "constructor") {
                 return None;
@@ -7114,7 +7544,7 @@ impl Checker {
 
         // Case 2: `Map { k: v, ... }` or `MapAlias { k: v, ... }`
         let (kty, vty) = resolved_map_kv?;
-        if !matches!(kty, ValType::U64 | ValType::Int | ValType::Bool) {
+        if !Self::is_valid_map_key_ty(&kty) {
             self.diags.push(Diagnostic::new(
                 DiagCode::E0203TypeMismatch,
                 format!("invalid Map key type '{kty}'"),
@@ -7461,6 +7891,91 @@ impl Checker {
                     }
                 }
             }
+            ValType::Bytes => match method {
+                "len" => {
+                    self.expect_method_arity("Bytes::len", args, 0, span)?;
+                    Some(TypedExpr {
+                        kind: TypedExprKind::ContainerOp(TypedContainerOp::BytesLen(Box::new(
+                            trecv,
+                        ))),
+                        ty: Some(ValType::Int),
+                        diverges: false,
+                        span,
+                    })
+                }
+                "is_empty" => {
+                    self.expect_method_arity("Bytes::is_empty", args, 0, span)?;
+                    Some(TypedExpr {
+                        kind: TypedExprKind::ContainerOp(TypedContainerOp::BytesIsEmpty(Box::new(
+                            trecv,
+                        ))),
+                        ty: Some(ValType::Bool),
+                        diverges: false,
+                        span,
+                    })
+                }
+                "get" => {
+                    self.expect_method_arity("Bytes::get", args, 1, span)?;
+                    let ti = self.check_expr_expect(&args[0], scope, ctx, &ValType::Int)?;
+                    Some(TypedExpr {
+                        kind: TypedExprKind::ContainerOp(TypedContainerOp::BytesGet {
+                            bytes: Box::new(trecv),
+                            index: Box::new(ti),
+                        }),
+                        ty: Some(ValType::Option(Box::new(ValType::U8))),
+                        diverges: false,
+                        span,
+                    })
+                }
+                "slice" => {
+                    self.expect_method_arity("Bytes::slice", args, 2, span)?;
+                    let ts = self.check_expr_expect(&args[0], scope, ctx, &ValType::Int)?;
+                    let te = self.check_expr_expect(&args[1], scope, ctx, &ValType::Int)?;
+                    Some(TypedExpr {
+                        kind: TypedExprKind::ContainerOp(TypedContainerOp::BytesSlice {
+                            bytes: Box::new(trecv),
+                            start: Box::new(ts),
+                            end: Box::new(te),
+                        }),
+                        ty: Some(ValType::Option(Box::new(ValType::Bytes))),
+                        diverges: false,
+                        span,
+                    })
+                }
+                "to_list" => {
+                    self.expect_method_arity("Bytes::to_list", args, 0, span)?;
+                    Some(TypedExpr {
+                        kind: TypedExprKind::ContainerOp(TypedContainerOp::BytesToList(Box::new(
+                            trecv,
+                        ))),
+                        ty: Some(ValType::List(Box::new(ValType::U8))),
+                        diverges: false,
+                        span,
+                    })
+                }
+                "eq" => {
+                    self.expect_method_arity("Bytes::eq", args, 1, span)?;
+                    let to = self.check_expr_expect(&args[0], scope, ctx, &ValType::Bytes)?;
+                    Some(TypedExpr {
+                        kind: TypedExprKind::Binary {
+                            op: BinOp::Eq,
+                            lhs: Box::new(trecv),
+                            rhs: Box::new(to),
+                        },
+                        ty: Some(ValType::Bool),
+                        diverges: false,
+                        span,
+                    })
+                }
+                other => {
+                    self.diags.push(Diagnostic::new(
+                        DiagCode::E0202UnknownSymbol,
+                        format!("unknown method '{other}' on `Bytes`"),
+                        Some(method_span),
+                    ));
+                    None
+                }
+            },
             ValType::Checked {
                 inner,
                 pred_id,
@@ -7651,7 +8166,11 @@ fn analyze_via_body_inout_usage(expr: &TypedExpr, target: LocalId) -> InOutUsage
             }
         }
         TypedExprKind::IntLit(_)
+        | TypedExprKind::I64Lit(_)
         | TypedExprKind::U64Lit(_)
+        | TypedExprKind::U32Lit(_)
+        | TypedExprKind::U8Lit(_)
+        | TypedExprKind::BytesLit(_)
         | TypedExprKind::BoolLit(_)
         | TypedExprKind::OptionNone { .. } => InOutUsage::Absent,
         TypedExprKind::EnumLit { payload, .. } => match payload {
@@ -7685,7 +8204,11 @@ fn find_any_local_in_expr(
 ) -> Option<(LocalId, String, Span)> {
     match &expr.kind {
         TypedExprKind::IntLit(_)
+        | TypedExprKind::I64Lit(_)
         | TypedExprKind::U64Lit(_)
+        | TypedExprKind::U32Lit(_)
+        | TypedExprKind::U8Lit(_)
+        | TypedExprKind::BytesLit(_)
         | TypedExprKind::BoolLit(_)
         | TypedExprKind::OptionNone { .. } => None,
         TypedExprKind::Local { id, name } => {
@@ -7707,6 +8230,7 @@ fn find_any_local_in_expr(
         | TypedExprKind::OptionSome { value: inner, .. }
         | TypedExprKind::FieldProj { base: inner, .. }
         | TypedExprKind::Unary { expr: inner, .. }
+        | TypedExprKind::IntCast { expr: inner, .. }
         | TypedExprKind::Return { value: inner }
         | TypedExprKind::CheckedCheck { expr: inner, .. }
         | TypedExprKind::CheckedFromProved { expr: inner, .. }
@@ -7744,20 +8268,34 @@ fn find_any_local_in_expr(
             TypedContainerOp::ListLen(a)
             | TypedContainerOp::ListIsEmpty(a)
             | TypedContainerOp::ListSumInt(a)
+            | TypedContainerOp::BytesLen(a)
+            | TypedContainerOp::BytesIsEmpty(a)
+            | TypedContainerOp::BytesToList(a)
+            | TypedContainerOp::BytesFromList(a)
             | TypedContainerOp::MapLen(a)
             | TypedContainerOp::MapKeys(a)
             | TypedContainerOp::MapValues(a) => find_any_local_in_expr(a, targets),
             TypedContainerOp::ListGet { list: a, index: b }
             | TypedContainerOp::ListContains { list: a, elem: b }
             | TypedContainerOp::ListPush { list: a, elem: b }
+            | TypedContainerOp::BytesGet { bytes: a, index: b }
             | TypedContainerOp::MapContains { map: a, key: b }
             | TypedContainerOp::MapGet { map: a, key: b }
             | TypedContainerOp::MapRemove { map: a, key: b } => {
                 find_any_local_in_expr(a, targets).or_else(|| find_any_local_in_expr(b, targets))
             }
-            TypedContainerOp::MapInsert { map, key, val } => find_any_local_in_expr(map, targets)
-                .or_else(|| find_any_local_in_expr(key, targets))
-                .or_else(|| find_any_local_in_expr(val, targets)),
+            TypedContainerOp::BytesSlice {
+                bytes: a,
+                start: b,
+                end: c,
+            }
+            | TypedContainerOp::MapInsert {
+                map: a,
+                key: b,
+                val: c,
+            } => find_any_local_in_expr(a, targets)
+                .or_else(|| find_any_local_in_expr(b, targets))
+                .or_else(|| find_any_local_in_expr(c, targets)),
             TypedContainerOp::ListMap { list, body, .. }
             | TypedContainerOp::ListFilter { list, body, .. } => {
                 find_any_local_in_expr(list, targets)
@@ -7788,7 +8326,11 @@ fn find_any_local_in_expr(
 fn find_inout_call_in_expr(expr: &TypedExpr) -> Option<Span> {
     match &expr.kind {
         TypedExprKind::IntLit(_)
+        | TypedExprKind::I64Lit(_)
         | TypedExprKind::U64Lit(_)
+        | TypedExprKind::U32Lit(_)
+        | TypedExprKind::U8Lit(_)
+        | TypedExprKind::BytesLit(_)
         | TypedExprKind::BoolLit(_)
         | TypedExprKind::Local { .. }
         | TypedExprKind::OptionNone { .. } => None,
@@ -7804,6 +8346,7 @@ fn find_inout_call_in_expr(expr: &TypedExpr) -> Option<Span> {
         | TypedExprKind::OptionSome { value: inner, .. }
         | TypedExprKind::FieldProj { base: inner, .. }
         | TypedExprKind::Unary { expr: inner, .. }
+        | TypedExprKind::IntCast { expr: inner, .. }
         | TypedExprKind::Return { value: inner }
         | TypedExprKind::CheckedCheck { expr: inner, .. }
         | TypedExprKind::CheckedFromProved { expr: inner, .. }
@@ -7842,20 +8385,34 @@ fn find_inout_call_in_expr(expr: &TypedExpr) -> Option<Span> {
             TypedContainerOp::ListLen(a)
             | TypedContainerOp::ListIsEmpty(a)
             | TypedContainerOp::ListSumInt(a)
+            | TypedContainerOp::BytesLen(a)
+            | TypedContainerOp::BytesIsEmpty(a)
+            | TypedContainerOp::BytesToList(a)
+            | TypedContainerOp::BytesFromList(a)
             | TypedContainerOp::MapLen(a)
             | TypedContainerOp::MapKeys(a)
             | TypedContainerOp::MapValues(a) => find_inout_call_in_expr(a),
             TypedContainerOp::ListGet { list: a, index: b }
             | TypedContainerOp::ListContains { list: a, elem: b }
             | TypedContainerOp::ListPush { list: a, elem: b }
+            | TypedContainerOp::BytesGet { bytes: a, index: b }
             | TypedContainerOp::MapContains { map: a, key: b }
             | TypedContainerOp::MapGet { map: a, key: b }
             | TypedContainerOp::MapRemove { map: a, key: b } => {
                 find_inout_call_in_expr(a).or_else(|| find_inout_call_in_expr(b))
             }
-            TypedContainerOp::MapInsert { map, key, val } => find_inout_call_in_expr(map)
-                .or_else(|| find_inout_call_in_expr(key))
-                .or_else(|| find_inout_call_in_expr(val)),
+            TypedContainerOp::BytesSlice {
+                bytes: a,
+                start: b,
+                end: c,
+            }
+            | TypedContainerOp::MapInsert {
+                map: a,
+                key: b,
+                val: c,
+            } => find_inout_call_in_expr(a)
+                .or_else(|| find_inout_call_in_expr(b))
+                .or_else(|| find_inout_call_in_expr(c)),
             TypedContainerOp::ListMap { list, body, .. }
             | TypedContainerOp::ListFilter { list, body, .. } => {
                 find_inout_call_in_expr(list).or_else(|| find_inout_call_in_expr(body))

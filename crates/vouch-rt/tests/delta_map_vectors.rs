@@ -5,7 +5,7 @@
 
 use vouch_rt::BTreeMap;
 
-pub const SIR_DIGEST: &str = "cf56b7ddf867bbc43b7048a5d89e479c153674ff3d3e5727aab55adddf305046";
+pub const SIR_DIGEST: &str = "c6f2d50da286894ad00cc6e43fb4a80d2a654b6fb5d3c0ec1a9c9b08e1bb5d60";
 pub const TARGET_NAME: &str = "delta_map_eval";
 pub const ORACLE_NAME: Option<&str> = Some("delta_map_eval");
 pub const CASE_COUNT: usize = 12;
