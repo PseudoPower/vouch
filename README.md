@@ -83,6 +83,7 @@ spec sum(xs: List<Int>) -> Int {
 
 ## 文档
 
+- [Vouch 自举与长期演进 Roadmap · Verified-Core Bootstrap](docs/bootstrap-roadmap.md) — 验证核自举定位、13-crate 基线、四大技术 Gap 选型（单态化泛型/归纳 ADT/`decreases`/内核瘦身/Translation Validator）与 Phase 1–4 实施路线
 - [Route B v0 工程设计 · 零堆分配 ISO C11 生产代码生成 (`vouch codegen --target c`)](docs/route-b-c11-codegen-design.md) — 共享 `vouch-c11-abi-v1` 零堆数据布局、目标驱动语句级降级、可移植 `CheckedU64` 算术陷阱与 [RB-02/04/05](crates/vouch-codegen-c/tests/route_b_c11_codegen.rs) · [RB-03/06/07](crates/vouch-cli/tests/route_b_c11_cli_matrix.rs) 验收矩阵
 - [S2.3/K2.2 实施计划 · 跨函数值级 Witness `Checked<T, P>` 与清结算全法则证明](docs/s2-k2-part3-implementation-plan.md) — `Checked<T, P>`（`Checked::check` + 两阶段拓扑防环 `Checked::from_proved`）、`vouch codegen` fail-closed 门禁、`examples/settlement/proofs/all_laws.vpf` 四条 Law 全称证明与 [T84–T95 验收矩阵](crates/vouch-cli/tests/s2_k2_part3_checked_matrix.rs)
 - [CartVM RV32IMC 试水示例 (`examples/cartvm_pilot`)](examples/cartvm_pilot/README.md) — `#![no_std] + alloc` 运行时与生成 Rust 代码交叉编译为 RV32IMC `.cart` 镜像，在 `cartvm` 中实测 `u64` / `BigInt` / `@verify + DeltaMap` 指令开销与堆分配，[回归与对拍测试](crates/vouch-cli/tests/cartvm_pilot.rs)
