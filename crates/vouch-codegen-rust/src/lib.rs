@@ -553,9 +553,13 @@ impl<'a> RustEmitter<'a> {
 
     fn emit_module(&mut self) {
         self.out.push_str("#![forbid(unsafe_code)]\n");
+        self.out.push_str("#![no_std]\n");
         self.out.push_str(
             "#![allow(unused_imports, unused_variables, unused_mut, unused_parens, dead_code, unreachable_code, non_snake_case)]\n\n",
         );
+        self.out.push_str("extern crate alloc;\n\n");
+        self.out.push_str("use alloc::vec;\n");
+        self.out.push_str("use alloc::vec::Vec;\n");
         self.out.push_str("use vouch_rt::*;\n");
 
         let checked_preds = collect_checked_preds_in_module(self.module);

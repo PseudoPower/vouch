@@ -1,0 +1,474 @@
+/// Production in-place (`inout ledger: MemLedger`) implementations and `@verify` guarded wrapper
+/// bound to `reserve_ticket@v1` via `implements ... via`.
+
+pub enum MemReserveStatus {
+    Ok(u64),
+    ErrInvalid,
+    ErrBusy,
+    ErrDenied,
+    ErrOverflow,
+    ErrStale,
+    ErrQuota,
+}
+
+/// Clean validation-before-mutation in-place reserve candidate (`AdapterOk` preserved on all errors).
+pub total fn reserve_inplace(
+    inout ledger: MemLedger,
+    app_gen: Int,
+    svc_id: u64,
+    pool: Int,
+    bytes: Int,
+) -> MemReserveStatus
+    implements reserve_ticket(old(ledger), app_gen, svc_id, pool, bytes) via |status| {
+        MemReserveStatus::Ok(ticket) => MemOutcome::Reserved(ledger, ticket),
+        MemReserveStatus::ErrInvalid => MemOutcome::Err(MemErr::Invalid),
+        MemReserveStatus::ErrBusy => MemOutcome::Err(MemErr::Busy),
+        MemReserveStatus::ErrDenied => MemOutcome::Err(MemErr::Denied),
+        MemReserveStatus::ErrOverflow => MemOutcome::Err(MemErr::Overflow),
+        MemReserveStatus::ErrStale => MemOutcome::Err(MemErr::Stale),
+        MemReserveStatus::ErrQuota => MemOutcome::Err(MemErr::Quota),
+    }
+{
+    let max_u32 = 4294967295;
+    if bytes <= 0 {
+        return MemReserveStatus::ErrInvalid;
+    }
+    if bytes > max_u32 {
+        return MemReserveStatus::ErrOverflow;
+    }
+    if ledger.stopping {
+        return MemReserveStatus::ErrStale;
+    }
+    if svc_id == 0u64 || svc_id > 32u64 {
+        return MemReserveStatus::ErrInvalid;
+    }
+    let policy = match find_service(ledger.services, svc_id) {
+        Some(p) => p,
+        None => return MemReserveStatus::ErrInvalid,
+    };
+
+    if pool == 0 {
+        if app_gen <= 0 || app_gen != ledger.app_gen {
+            return MemReserveStatus::ErrStale;
+        }
+        if bytes > ledger.grant_bytes - (ledger.active_reserved + ledger.active_committed) {
+            return MemReserveStatus::ErrQuota;
+        }
+        if bytes > ledger.app_pool_bytes - (ledger.app_reserved + ledger.app_committed) {
+            return MemReserveStatus::ErrQuota;
+        }
+        let service_bytes = sum_service_app_bytes(ledger.entries, app_gen, svc_id);
+        if bytes > policy.max_app_bytes - service_bytes {
+            return MemReserveStatus::ErrQuota;
+        }
+    } else if pool == 1 {
+        if app_gen != 0 || !policy.allow_system {
+            return MemReserveStatus::ErrDenied;
+        }
+        if bytes > ledger.system_pool_bytes - (ledger.sys_reserved + ledger.sys_committed) {
+            return MemReserveStatus::ErrQuota;
+        }
+    } else if pool == 2 {
+        if app_gen != 0 || !policy.allow_background {
+            return MemReserveStatus::ErrDenied;
+        }
+        if bytes > ledger.background_pool_bytes - (ledger.bg_reserved + ledger.bg_committed) {
+            return MemReserveStatus::ErrQuota;
+        }
+    } else {
+        return MemReserveStatus::ErrInvalid;
+    }
+
+    if ledger.entries.len() >= 64 {
+        return MemReserveStatus::ErrBusy;
+    }
+    if ledger.last_ticket == 18446744073709551615u64 {
+        return MemReserveStatus::ErrOverflow;
+    }
+
+    let next_ticket = ledger.last_ticket + 1u64;
+    let mut next_entries = ledger.entries;
+    next_entries.push(TicketEntry {
+        ticket: next_ticket,
+        app_gen: app_gen,
+        bytes: bytes,
+        svc_id: svc_id,
+        pool: pool,
+        committed: false,
+    });
+
+    let new_app_res = if pool == 0 { ledger.app_reserved + bytes } else { ledger.app_reserved };
+    let new_app_occ = new_app_res + ledger.app_committed;
+    let new_app_peak = if ledger.app_peak < new_app_occ { new_app_occ } else { ledger.app_peak };
+
+    let new_act_res = if pool == 0 { ledger.active_reserved + bytes } else { ledger.active_reserved };
+    let new_act_occ = new_act_res + ledger.active_committed;
+    let new_act_peak = if ledger.active_peak < new_act_occ { new_act_occ } else { ledger.active_peak };
+
+    let new_sys_res = if pool == 1 { ledger.sys_reserved + bytes } else { ledger.sys_reserved };
+    let new_sys_occ = new_sys_res + ledger.sys_committed;
+    let new_sys_peak = if ledger.sys_peak < new_sys_occ { new_sys_occ } else { ledger.sys_peak };
+
+    let new_bg_res = if pool == 2 { ledger.bg_reserved + bytes } else { ledger.bg_reserved };
+    let new_bg_occ = new_bg_res + ledger.bg_committed;
+    let new_bg_peak = if ledger.bg_peak < new_bg_occ { new_bg_occ } else { ledger.bg_peak };
+
+    ledger = MemLedger {
+        max_app_host_bytes: ledger.max_app_host_bytes,
+        app_pool_bytes: ledger.app_pool_bytes,
+        system_pool_bytes: ledger.system_pool_bytes,
+        background_pool_bytes: ledger.background_pool_bytes,
+        services: ledger.services,
+        app_gen: ledger.app_gen,
+        grant_bytes: ledger.grant_bytes,
+        active_reserved: new_act_res,
+        active_committed: ledger.active_committed,
+        active_peak: new_act_peak,
+        app_reserved: new_app_res,
+        app_committed: ledger.app_committed,
+        app_peak: new_app_peak,
+        sys_reserved: new_sys_res,
+        sys_committed: ledger.sys_committed,
+        sys_peak: new_sys_peak,
+        bg_reserved: new_bg_res,
+        bg_committed: ledger.bg_committed,
+        bg_peak: new_bg_peak,
+        entries: next_entries,
+        last_ticket: next_ticket,
+        last_gen: ledger.last_gen,
+        stopping: ledger.stopping,
+    };
+    MemReserveStatus::Ok(next_ticket)
+}
+
+/// Defective in-place candidate that updates `ledger.app_reserved` BEFORE checking per-service
+/// `max_app_bytes` and returns `ErrQuota` without restoring `ledger.app_reserved`.
+/// Caught by `vouch check` (`AdapterOkViolated`) and shrunk by `vouch falsify`.
+pub total fn reserve_buggy_partial_write(
+    inout ledger: MemLedger,
+    app_gen: Int,
+    svc_id: u64,
+    pool: Int,
+    bytes: Int,
+) -> MemReserveStatus
+    implements reserve_ticket(old(ledger), app_gen, svc_id, pool, bytes) via |status| {
+        MemReserveStatus::Ok(ticket) => MemOutcome::Reserved(ledger, ticket),
+        MemReserveStatus::ErrInvalid => MemOutcome::Err(MemErr::Invalid),
+        MemReserveStatus::ErrBusy => MemOutcome::Err(MemErr::Busy),
+        MemReserveStatus::ErrDenied => MemOutcome::Err(MemErr::Denied),
+        MemReserveStatus::ErrOverflow => MemOutcome::Err(MemErr::Overflow),
+        MemReserveStatus::ErrStale => MemOutcome::Err(MemErr::Stale),
+        MemReserveStatus::ErrQuota => MemOutcome::Err(MemErr::Quota),
+    }
+{
+    let max_u32 = 4294967295;
+    if bytes <= 0 {
+        return MemReserveStatus::ErrInvalid;
+    }
+    if bytes > max_u32 {
+        return MemReserveStatus::ErrOverflow;
+    }
+    if ledger.stopping {
+        return MemReserveStatus::ErrStale;
+    }
+    if svc_id == 0u64 || svc_id > 32u64 {
+        return MemReserveStatus::ErrInvalid;
+    }
+    let policy = match find_service(ledger.services, svc_id) {
+        Some(p) => p,
+        None => return MemReserveStatus::ErrInvalid,
+    };
+
+    if pool == 0 {
+        if app_gen <= 0 || app_gen != ledger.app_gen {
+            return MemReserveStatus::ErrStale;
+        }
+        if bytes > ledger.grant_bytes - (ledger.active_reserved + ledger.active_committed) {
+            return MemReserveStatus::ErrQuota;
+        }
+        if bytes > ledger.app_pool_bytes - (ledger.app_reserved + ledger.app_committed) {
+            return MemReserveStatus::ErrQuota;
+        }
+        // BUG: Mutate `ledger.app_reserved` before checking per-service `max_app_bytes`!
+        ledger = MemLedger {
+            max_app_host_bytes: ledger.max_app_host_bytes,
+            app_pool_bytes: ledger.app_pool_bytes,
+            system_pool_bytes: ledger.system_pool_bytes,
+            background_pool_bytes: ledger.background_pool_bytes,
+            services: ledger.services,
+            app_gen: ledger.app_gen,
+            grant_bytes: ledger.grant_bytes,
+            active_reserved: ledger.active_reserved,
+            active_committed: ledger.active_committed,
+            active_peak: ledger.active_peak,
+            app_reserved: ledger.app_reserved + bytes,
+            app_committed: ledger.app_committed,
+            app_peak: ledger.app_peak,
+            sys_reserved: ledger.sys_reserved,
+            sys_committed: ledger.sys_committed,
+            sys_peak: ledger.sys_peak,
+            bg_reserved: ledger.bg_reserved,
+            bg_committed: ledger.bg_committed,
+            bg_peak: ledger.bg_peak,
+            entries: ledger.entries,
+            last_ticket: ledger.last_ticket,
+            last_gen: ledger.last_gen,
+            stopping: ledger.stopping,
+        };
+        let service_bytes = sum_service_app_bytes(ledger.entries, app_gen, svc_id);
+        if bytes > policy.max_app_bytes - service_bytes {
+            // Forgot to restore `ledger.app_reserved` before returning ErrQuota!
+            return MemReserveStatus::ErrQuota;
+        }
+    } else if pool == 1 {
+        if app_gen != 0 || !policy.allow_system {
+            return MemReserveStatus::ErrDenied;
+        }
+        if bytes > ledger.system_pool_bytes - (ledger.sys_reserved + ledger.sys_committed) {
+            return MemReserveStatus::ErrQuota;
+        }
+    } else if pool == 2 {
+        if app_gen != 0 || !policy.allow_background {
+            return MemReserveStatus::ErrDenied;
+        }
+        if bytes > ledger.background_pool_bytes - (ledger.bg_reserved + ledger.bg_committed) {
+            return MemReserveStatus::ErrQuota;
+        }
+    } else {
+        return MemReserveStatus::ErrInvalid;
+    }
+
+    if ledger.entries.len() >= 64 {
+        return MemReserveStatus::ErrBusy;
+    }
+    if ledger.last_ticket == 18446744073709551615u64 {
+        return MemReserveStatus::ErrOverflow;
+    }
+
+    let next_ticket = ledger.last_ticket + 1u64;
+    let mut next_entries = ledger.entries;
+    next_entries.push(TicketEntry {
+        ticket: next_ticket,
+        app_gen: app_gen,
+        bytes: bytes,
+        svc_id: svc_id,
+        pool: pool,
+        committed: false,
+    });
+
+    // Note: if pool == 0, `ledger.app_reserved` already had `bytes` added above!
+    let new_app_res = ledger.app_reserved;
+    let new_app_occ = new_app_res + ledger.app_committed;
+    let new_app_peak = if ledger.app_peak < new_app_occ { new_app_occ } else { ledger.app_peak };
+
+    let new_act_res = if pool == 0 { ledger.active_reserved + bytes } else { ledger.active_reserved };
+    let new_act_occ = new_act_res + ledger.active_committed;
+    let new_act_peak = if ledger.active_peak < new_act_occ { new_act_occ } else { ledger.active_peak };
+
+    let new_sys_res = if pool == 1 { ledger.sys_reserved + bytes } else { ledger.sys_reserved };
+    let new_sys_occ = new_sys_res + ledger.sys_committed;
+    let new_sys_peak = if ledger.sys_peak < new_sys_occ { new_sys_occ } else { ledger.sys_peak };
+
+    let new_bg_res = if pool == 2 { ledger.bg_reserved + bytes } else { ledger.bg_reserved };
+    let new_bg_occ = new_bg_res + ledger.bg_committed;
+    let new_bg_peak = if ledger.bg_peak < new_bg_occ { new_bg_occ } else { ledger.bg_peak };
+
+    ledger = MemLedger {
+        max_app_host_bytes: ledger.max_app_host_bytes,
+        app_pool_bytes: ledger.app_pool_bytes,
+        system_pool_bytes: ledger.system_pool_bytes,
+        background_pool_bytes: ledger.background_pool_bytes,
+        services: ledger.services,
+        app_gen: ledger.app_gen,
+        grant_bytes: ledger.grant_bytes,
+        active_reserved: new_act_res,
+        active_committed: ledger.active_committed,
+        active_peak: new_act_peak,
+        app_reserved: new_app_res,
+        app_committed: ledger.app_committed,
+        app_peak: new_app_peak,
+        sys_reserved: new_sys_res,
+        sys_committed: ledger.sys_committed,
+        sys_peak: new_sys_peak,
+        bg_reserved: new_bg_res,
+        bg_committed: ledger.bg_committed,
+        bg_peak: new_bg_peak,
+        entries: next_entries,
+        last_ticket: next_ticket,
+        last_gen: ledger.last_gen,
+        stopping: ledger.stopping,
+    };
+    MemReserveStatus::Ok(next_ticket)
+}
+
+/// Pure total witness checking `reserve_ticket`'s exact transition and conservation invariant.
+pub total fn reserve_witness(
+    ledger: MemLedger,
+    app_gen: Int,
+    svc_id: u64,
+    pool: Int,
+    bytes: Int,
+    out: MemOutcome,
+) -> bool {
+    out == reserve_ticket_model(ledger, app_gen, svc_id, pool, bytes)
+        && outcome_invariant(out)
+}
+
+/// Guarded candidate protected at runtime by `CowStage` + `AdapterOk` + `reserve_witness`
+/// with automatic fallback to `reserve_inplace`.
+@verify(witness = reserve_witness, fallback = reserve_inplace)
+pub total fn reserve_guarded(
+    inout ledger: MemLedger,
+    app_gen: Int,
+    svc_id: u64,
+    pool: Int,
+    bytes: Int,
+) -> MemReserveStatus
+    implements reserve_ticket(old(ledger), app_gen, svc_id, pool, bytes) via |status| {
+        MemReserveStatus::Ok(ticket) => MemOutcome::Reserved(ledger, ticket),
+        MemReserveStatus::ErrInvalid => MemOutcome::Err(MemErr::Invalid),
+        MemReserveStatus::ErrBusy => MemOutcome::Err(MemErr::Busy),
+        MemReserveStatus::ErrDenied => MemOutcome::Err(MemErr::Denied),
+        MemReserveStatus::ErrOverflow => MemOutcome::Err(MemErr::Overflow),
+        MemReserveStatus::ErrStale => MemOutcome::Err(MemErr::Stale),
+        MemReserveStatus::ErrQuota => MemOutcome::Err(MemErr::Quota),
+    }
+{
+    let max_u32 = 4294967295;
+    if bytes <= 0 {
+        return MemReserveStatus::ErrInvalid;
+    }
+    if bytes > max_u32 {
+        return MemReserveStatus::ErrOverflow;
+    }
+    if ledger.stopping {
+        return MemReserveStatus::ErrStale;
+    }
+    if svc_id == 0u64 || svc_id > 32u64 {
+        return MemReserveStatus::ErrInvalid;
+    }
+    let policy = match find_service(ledger.services, svc_id) {
+        Some(p) => p,
+        None => return MemReserveStatus::ErrInvalid,
+    };
+
+    if pool == 0 {
+        if app_gen <= 0 || app_gen != ledger.app_gen {
+            return MemReserveStatus::ErrStale;
+        }
+        if bytes > ledger.grant_bytes - (ledger.active_reserved + ledger.active_committed) {
+            return MemReserveStatus::ErrQuota;
+        }
+        if bytes > ledger.app_pool_bytes - (ledger.app_reserved + ledger.app_committed) {
+            return MemReserveStatus::ErrQuota;
+        }
+        // Intentionally defective partial write before per-service cap check:
+        // CowStage catches AdapterOkFailed and safely falls back to `reserve_inplace`!
+        ledger = MemLedger {
+            max_app_host_bytes: ledger.max_app_host_bytes,
+            app_pool_bytes: ledger.app_pool_bytes,
+            system_pool_bytes: ledger.system_pool_bytes,
+            background_pool_bytes: ledger.background_pool_bytes,
+            services: ledger.services,
+            app_gen: ledger.app_gen,
+            grant_bytes: ledger.grant_bytes,
+            active_reserved: ledger.active_reserved,
+            active_committed: ledger.active_committed,
+            active_peak: ledger.active_peak,
+            app_reserved: ledger.app_reserved + bytes,
+            app_committed: ledger.app_committed,
+            app_peak: ledger.app_peak,
+            sys_reserved: ledger.sys_reserved,
+            sys_committed: ledger.sys_committed,
+            sys_peak: ledger.sys_peak,
+            bg_reserved: ledger.bg_reserved,
+            bg_committed: ledger.bg_committed,
+            bg_peak: ledger.bg_peak,
+            entries: ledger.entries,
+            last_ticket: ledger.last_ticket,
+            last_gen: ledger.last_gen,
+            stopping: ledger.stopping,
+        };
+        let service_bytes = sum_service_app_bytes(ledger.entries, app_gen, svc_id);
+        if bytes > policy.max_app_bytes - service_bytes {
+            return MemReserveStatus::ErrQuota;
+        }
+    } else if pool == 1 {
+        if app_gen != 0 || !policy.allow_system {
+            return MemReserveStatus::ErrDenied;
+        }
+        if bytes > ledger.system_pool_bytes - (ledger.sys_reserved + ledger.sys_committed) {
+            return MemReserveStatus::ErrQuota;
+        }
+    } else if pool == 2 {
+        if app_gen != 0 || !policy.allow_background {
+            return MemReserveStatus::ErrDenied;
+        }
+        if bytes > ledger.background_pool_bytes - (ledger.bg_reserved + ledger.bg_committed) {
+            return MemReserveStatus::ErrQuota;
+        }
+    } else {
+        return MemReserveStatus::ErrInvalid;
+    }
+
+    if ledger.entries.len() >= 64 {
+        return MemReserveStatus::ErrBusy;
+    }
+    if ledger.last_ticket == 18446744073709551615u64 {
+        return MemReserveStatus::ErrOverflow;
+    }
+
+    let next_ticket = ledger.last_ticket + 1u64;
+    let mut next_entries = ledger.entries;
+    next_entries.push(TicketEntry {
+        ticket: next_ticket,
+        app_gen: app_gen,
+        bytes: bytes,
+        svc_id: svc_id,
+        pool: pool,
+        committed: false,
+    });
+
+    let new_app_res = ledger.app_reserved;
+    let new_app_occ = new_app_res + ledger.app_committed;
+    let new_app_peak = if ledger.app_peak < new_app_occ { new_app_occ } else { ledger.app_peak };
+
+    let new_act_res = if pool == 0 { ledger.active_reserved + bytes } else { ledger.active_reserved };
+    let new_act_occ = new_act_res + ledger.active_committed;
+    let new_act_peak = if ledger.active_peak < new_act_occ { new_act_occ } else { ledger.active_peak };
+
+    let new_sys_res = if pool == 1 { ledger.sys_reserved + bytes } else { ledger.sys_reserved };
+    let new_sys_occ = new_sys_res + ledger.sys_committed;
+    let new_sys_peak = if ledger.sys_peak < new_sys_occ { new_sys_occ } else { ledger.sys_peak };
+
+    let new_bg_res = if pool == 2 { ledger.bg_reserved + bytes } else { ledger.bg_reserved };
+    let new_bg_occ = new_bg_res + ledger.bg_committed;
+    let new_bg_peak = if ledger.bg_peak < new_bg_occ { new_bg_occ } else { ledger.bg_peak };
+
+    ledger = MemLedger {
+        max_app_host_bytes: ledger.max_app_host_bytes,
+        app_pool_bytes: ledger.app_pool_bytes,
+        system_pool_bytes: ledger.system_pool_bytes,
+        background_pool_bytes: ledger.background_pool_bytes,
+        services: ledger.services,
+        app_gen: ledger.app_gen,
+        grant_bytes: ledger.grant_bytes,
+        active_reserved: new_act_res,
+        active_committed: ledger.active_committed,
+        active_peak: new_act_peak,
+        app_reserved: new_app_res,
+        app_committed: ledger.app_committed,
+        app_peak: new_app_peak,
+        sys_reserved: new_sys_res,
+        sys_committed: ledger.sys_committed,
+        sys_peak: new_sys_peak,
+        bg_reserved: new_bg_res,
+        bg_committed: ledger.bg_committed,
+        bg_peak: new_bg_peak,
+        entries: next_entries,
+        last_ticket: next_ticket,
+        last_gen: ledger.last_gen,
+        stopping: ledger.stopping,
+    };
+    MemReserveStatus::Ok(next_ticket)
+}

@@ -1,0 +1,6 @@
+/// Underspecified CartOS host-memory grant planning contract.
+/// Leaves `pref_req == 0` ambiguous: any grant in `min_req..=cap` satisfies `ensures`,
+/// so `vouch probe` surfaces `Ambiguous` on `cap=4, min_req=1, pref_req=0`.
+contract plan_grant_bytes(cap: Int, min_req: Int, pref_req: Int) -> Int
+    requires 0 <= min_req && min_req <= cap && (pref_req == 0 || (min_req <= pref_req && pref_req <= cap))
+    ensures |g| min_req <= g && g <= cap && (pref_req == 0 || g <= pref_req)

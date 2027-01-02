@@ -1,0 +1,221 @@
+// Universal `Checked<Int, is_nonneg>` proofs for `plan_grant_checked` (`vcl-k2-v2`).
+// 1. Discharges static `CheckedConstruct` obligation `plan_grant_checked::checked::checked_0`
+//    from `CheckedPred` facts on `cap` and `pref_req`.
+// 2. Proves `ensures_0` (`g.value() >= 0`) directly via `checked_pred` and `ensures_1`
+//    (`min_req <= g <= cap && (pref_req == 0 || g <= pref_req)`) via `CheckedValueFromProved`.
+
+proof_module plan_grant_checked_proof for plan_grant_checked {
+    type NonNegBytes = Checked<Int, is_nonneg>;
+
+    lemma model_bounds(cap: Int, min_req: Int, pref_req: Int):
+        (if (min_req <= cap) then (if (pref_req == 0) then true else (min_req <= pref_req)) else false)
+        ==> (cap >= 0)
+        ==> (pref_req >= 0)
+        ==> (if (if (min_req <= plan_grant_bytes_model(cap, min_req, pref_req))
+                 then (plan_grant_bytes_model(cap, min_req, pref_req) <= cap)
+                 else false)
+             then (if (pref_req == 0)
+                   then true
+                   else (plan_grant_bytes_model(cap, min_req, pref_req) <= pref_req))
+             else false)
+    by {
+        intro h_req, h_cap, h_pref;
+        unfold plan_grant_bytes_model(cap, min_req, pref_req) as h_def;
+        case_split (pref_req == 0) as (h_z, h_nz) {
+            true => {
+                rewrite h_z in h_def;
+                reduce_hyp h_def;
+                rewrite h_z in h_req;
+                reduce_hyp h_req;
+                case_split (min_req <= cap) as (h_mc, h_nmc) {
+                    true => {
+                        rewrite h_mc in h_req;
+                        reduce_hyp h_req;
+                        rewrite h_def;
+                        rewrite h_z;
+                        rewrite h_mc;
+                        reduce;
+                        case_split (cap <= cap) as (h_cc, h_ncc) {
+                            true => {
+                                rewrite h_cc;
+                                reduce;
+                                refl;
+                            }
+                            false => {
+                                lia;
+                            }
+                        }
+                    }
+                    false => {
+                        rewrite h_nmc in h_req;
+                        reduce_hyp h_req;
+                        contradiction h_req;
+                    }
+                }
+            }
+            false => {
+                rewrite h_nz in h_def;
+                reduce_hyp h_def;
+                unfold smaller(pref_req, cap) in h_def;
+                rewrite h_nz in h_req;
+                reduce_hyp h_req;
+                case_split (min_req <= cap) as (h_mc, h_nmc) {
+                    true => {
+                        rewrite h_mc in h_req;
+                        reduce_hyp h_req;
+                        case_split (pref_req < cap) as (h_lt, h_ge) {
+                            true => {
+                                rewrite h_lt in h_def;
+                                reduce_hyp h_def;
+                                rewrite h_def;
+                                rewrite h_nz;
+                                rewrite h_req;
+                                reduce;
+                                case_split (pref_req <= cap) as (h_pc, h_npc) {
+                                    true => {
+                                        rewrite h_pc;
+                                        reduce;
+                                        case_split (pref_req <= pref_req) as (h_pp, h_npp) {
+                                            true => {
+                                                rewrite h_pp;
+                                                reduce;
+                                                refl;
+                                            }
+                                            false => {
+                                                lia;
+                                            }
+                                        }
+                                    }
+                                    false => {
+                                        lia;
+                                    }
+                                }
+                            }
+                            false => {
+                                rewrite h_ge in h_def;
+                                reduce_hyp h_def;
+                                rewrite h_def;
+                                rewrite h_nz;
+                                rewrite h_mc;
+                                reduce;
+                                case_split (cap <= cap) as (h_cc, h_ncc) {
+                                    true => {
+                                        rewrite h_cc;
+                                        reduce;
+                                        case_split (cap <= pref_req) as (h_cp, h_ncp) {
+                                            true => {
+                                                rewrite h_cp;
+                                                reduce;
+                                                refl;
+                                            }
+                                            false => {
+                                                lia;
+                                            }
+                                        }
+                                    }
+                                    false => {
+                                        lia;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    false => {
+                        rewrite h_nmc in h_req;
+                        reduce_hyp h_req;
+                        contradiction h_req;
+                    }
+                }
+            }
+        }
+    }
+
+    lemma model_is_nonneg(cap: NonNegBytes, min_req: NonNegBytes, pref_req: NonNegBytes):
+        is_nonneg(plan_grant_bytes_model(cap.value(), min_req.value(), pref_req.value()))
+    by {
+        checked_pred cap as h_cap;
+        checked_pred pref_req as h_pref;
+        unfold is_nonneg(cap.value()) in h_cap;
+        unfold is_nonneg(pref_req.value()) in h_pref;
+        unfold plan_grant_bytes_model(cap.value(), min_req.value(), pref_req.value()) as h_def;
+        unfold is_nonneg(plan_grant_bytes_model(cap.value(), min_req.value(), pref_req.value()));
+        case_split (pref_req.value() == 0) as (h_z, h_nz) {
+            true => {
+                rewrite h_z in h_def;
+                reduce_hyp h_def;
+                lia;
+            }
+            false => {
+                rewrite h_nz in h_def;
+                reduce_hyp h_def;
+                unfold smaller(pref_req.value(), cap.value()) in h_def;
+                case_split (pref_req.value() < cap.value()) as (h_lt, h_ge) {
+                    true => {
+                        rewrite h_lt in h_def;
+                        reduce_hyp h_def;
+                        lia;
+                    }
+                    false => {
+                        rewrite h_ge in h_def;
+                        reduce_hyp h_def;
+                        lia;
+                    }
+                }
+            }
+        }
+    }
+
+    theorem checked_0 for plan_grant_checked::checked::checked_0(
+        cap: NonNegBytes,
+        min_req: NonNegBytes,
+        pref_req: NonNegBytes,
+    ):
+        is_nonneg(plan_grant_bytes_model(cap.value(), min_req.value(), pref_req.value()))
+    by {
+        apply_lemma model_is_nonneg(cap, min_req, pref_req);
+    }
+
+    theorem ensures_0 for plan_grant_checked::ensures::ensures_0(
+        cap: NonNegBytes,
+        min_req: NonNegBytes,
+        pref_req: NonNegBytes,
+    ):
+        (if (min_req.value() <= cap.value())
+         then (if (pref_req.value() == 0) then true else (min_req.value() <= pref_req.value()))
+         else false)
+        ==> plan_grant_checked(cap, min_req, pref_req).value() >= 0
+    by {
+        intro _h_req;
+        checked_pred plan_grant_checked(cap, min_req, pref_req) as h_chk;
+        unfold is_nonneg(plan_grant_checked(cap, min_req, pref_req).value()) in h_chk;
+        assume h_chk;
+    }
+
+    theorem ensures_1 for plan_grant_checked::ensures::ensures_1(
+        cap: NonNegBytes,
+        min_req: NonNegBytes,
+        pref_req: NonNegBytes,
+    ):
+        (if (min_req.value() <= cap.value())
+         then (if (pref_req.value() == 0) then true else (min_req.value() <= pref_req.value()))
+         else false)
+        ==> (let g: NonNegBytes = plan_grant_checked(cap, min_req, pref_req) in
+             (if (if (min_req.value() <= g.value()) then (g.value() <= cap.value()) else false)
+              then (if (pref_req.value() == 0) then true else (g.value() <= pref_req.value()))
+              else false))
+    by {
+        intro h_req;
+        checked_pred cap as h_cap;
+        checked_pred pref_req as h_pref;
+        unfold is_nonneg(cap.value()) in h_cap;
+        unfold is_nonneg(pref_req.value()) in h_pref;
+        use_lemma model_is_nonneg(cap, min_req, pref_req) as _h_ok;
+        unfold plan_grant_checked(cap, min_req, pref_req);
+        reduce;
+        use_lemma model_bounds(cap.value(), min_req.value(), pref_req.value()) as h_b;
+        mp h_b h_req as h_b1;
+        mp h_b1 h_cap as h_b2;
+        mp h_b2 h_pref as h_b3;
+        assume h_b3;
+    }
+}

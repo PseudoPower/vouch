@@ -6,10 +6,11 @@
 //! `AdapterOk` or the `witness` rejects the candidate, the staged write-set is
 //! simply dropped and the caller's original state was never mutably borrowed.
 
-use std::cmp::Ordering;
-use std::collections::BTreeMap;
-use std::collections::btree_map::Iter as BTreeMapIter;
-use std::iter::Peekable;
+use alloc::collections::BTreeMap;
+use alloc::collections::btree_map::Iter as BTreeMapIter;
+use alloc::vec::Vec;
+use core::cmp::Ordering;
+use core::iter::Peekable;
 
 use num_traits::Zero;
 
@@ -482,9 +483,9 @@ impl<T> CowPatch<T> {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
-    use std::collections::BTreeMap;
-    use std::rc::Rc;
+    use alloc::collections::BTreeMap;
+    use alloc::rc::Rc;
+    use core::cell::Cell;
 
     use super::*;
     use crate::int;

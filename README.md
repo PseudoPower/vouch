@@ -78,6 +78,8 @@ spec sum(xs: List<Int>) -> Int {
 ## 文档
 
 - [S2.3/K2.2 实施计划 · 跨函数值级 Witness `Checked<T, P>` 与清结算全法则证明](docs/s2-k2-part3-implementation-plan.md) — `Checked<T, P>`（`Checked::check` + 两阶段拓扑防环 `Checked::from_proved`）、`vouch codegen` fail-closed 门禁、`examples/settlement/proofs/all_laws.vpf` 四条 Law 全称证明与 [T84–T95 验收矩阵](crates/vouch-cli/tests/s2_k2_part3_checked_matrix.rs)
+- [CartVM RV32IMC 试水示例 (`examples/cartvm_pilot`)](examples/cartvm_pilot/README.md) — `#![no_std] + alloc` 运行时与生成 Rust 代码交叉编译为 RV32IMC `.cart` 镜像，在 `cartvm` 中实测 `u64` / `BigInt` / `@verify + DeltaMap` 指令开销与堆分配，[回归与对拍测试](crates/vouch-cli/tests/cartvm_pilot.rs)
+- [CartOS L3 内存配额账本建模与 C11 差分验证 (`examples/cart_mem`)](examples/cart_mem/README.md) — `cart_mem.c` 跨代多池账本形式化建模、`probe` 歧义暴露、`falsify` 最小反例缩减、`.vpf`/Alethe 2.0 `vcl-k2-v2` 证明与 31 步 C11 实时差分校验，[验证套件](crates/vouch-cli/tests/cart_mem_pilot.rs)
 - [S2.2/K2.1 实施计划 · Alethe 2.0 外部证明重建与防伪验收](docs/s2-k2-part2-implementation-plan.md) — 不受信 `vouch-alethe`（Core + QF_UF + QF_LIA）、`vouch-kernel` 独立复核、`--alethe`/`--solver cvc5` 与 [T74–T83 防伪回归矩阵](crates/vouch-cli/tests/s2_k2_part2_alethe_matrix.rs)
 - [S2.2/K2.1 落地评审](docs/s2-2-k2-1-review.md) — Stage 2 对照计划、信任边界、实时 `cvc5` 路径与后续修复记录
 - [S2.1/K2.0 代码评审](docs/s2-k2-part1-review.md) — 包装卫生性、策略依赖、回退一致与 [T63–T73 回归测试](crates/vouch-cli/tests/s2_k2_part1_review.rs)

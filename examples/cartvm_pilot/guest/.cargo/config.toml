@@ -1,0 +1,9 @@
+[build]
+target = "riscv32imc-unknown-none-elf"
+
+[target.riscv32imc-unknown-none-elf]
+rustflags = [
+  "-C", "link-arg=-Tcart.ld",
+  "-C", "link-arg=--defsym=__cart_stack_bytes=16384",
+  "-C", "relocation-model=static",
+]

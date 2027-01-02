@@ -1,0 +1,77 @@
+; Alethe 2.0 proof of `ensures:plan_grant_bytes@v1/ensures_0@plan_grant_bytes_model`:
+;   forall cap, min_req, pref_req: Int.
+;     0 <= min_req <= cap && (pref_req == 0 || min_req <= pref_req)
+;     ==> min_req <= plan_grant_bytes_model(cap, min_req, pref_req) <= cap
+;         && (pref_req == 0 || plan_grant_bytes_model(cap, min_req, pref_req) <= pref_req)
+; Reconstructed by untrusted `vouch-alethe` into VCL ProofSteps and independently checked by `vouch-kernel` (`vcl-k2-v2`).
+unsat
+(
+  (assume a_req (ite (ite (<= 0 min_req) (<= min_req cap) false) (ite (= pref_req 0) true (<= min_req pref_req)) false))
+  (assume a_neg (not (let ((v$100004 (plan_grant_bytes_model cap min_req pref_req))) (ite (ite (<= min_req v$100004) (<= v$100004 cap) false) (ite (= pref_req 0) true (<= v$100004 pref_req)) false))))
+
+  (step t_false (cl (not false)) :rule false)
+  (step t_true (cl true) :rule true)
+
+  ; 1. Extract preconditions from `a_req`
+  (step t_r1 (cl (ite (<= 0 min_req) (<= min_req cap) false) false) :rule ite1 :premises (a_req))
+  (step t_r2 (cl (ite (<= 0 min_req) (<= min_req cap) false)) :rule resolution :premises (t_r1 t_false))
+  (step t_r3 (cl (<= 0 min_req) false) :rule ite1 :premises (t_r2))
+  (step t_0_min (cl (<= 0 min_req)) :rule resolution :premises (t_r3 t_false))
+  (step t_r4 (cl (not (<= 0 min_req)) (<= min_req cap)) :rule ite2 :premises (t_r2))
+  (step t_min_cap (cl (<= min_req cap)) :rule resolution :premises (t_r4 t_0_min))
+  (step t_r5 (cl (not (ite (<= 0 min_req) (<= min_req cap) false)) (ite (= pref_req 0) true (<= min_req pref_req))) :rule ite2 :premises (a_req))
+  (step t_p_ite (cl (ite (= pref_req 0) true (<= min_req pref_req))) :rule resolution :premises (t_r5 t_r2))
+  (step t_pref_disj (cl (= pref_req 0) (<= min_req pref_req)) :rule ite1 :premises (t_p_ite))
+
+  ; 2. Beta-reduce the `let` binding in `a_neg`
+  (step t_beta (cl (= (let ((v$100004 (plan_grant_bytes_model cap min_req pref_req))) (ite (ite (<= min_req v$100004) (<= v$100004 cap) false) (ite (= pref_req 0) true (<= v$100004 pref_req)) false)) (ite (ite (<= min_req (plan_grant_bytes_model cap min_req pref_req)) (<= (plan_grant_bytes_model cap min_req pref_req) cap) false) (ite (= pref_req 0) true (<= (plan_grant_bytes_model cap min_req pref_req) pref_req)) false))) :rule beta)
+  (step t_eq_beta (cl (let ((v$100004 (plan_grant_bytes_model cap min_req pref_req))) (ite (ite (<= min_req v$100004) (<= v$100004 cap) false) (ite (= pref_req 0) true (<= v$100004 pref_req)) false)) (not (ite (ite (<= min_req (plan_grant_bytes_model cap min_req pref_req)) (<= (plan_grant_bytes_model cap min_req pref_req) cap) false) (ite (= pref_req 0) true (<= (plan_grant_bytes_model cap min_req pref_req) pref_req)) false))) :rule equiv2 :premises (t_beta))
+  (step t_not_b (cl (not (ite (ite (<= min_req (plan_grant_bytes_model cap min_req pref_req)) (<= (plan_grant_bytes_model cap min_req pref_req) cap) false) (ite (= pref_req 0) true (<= (plan_grant_bytes_model cap min_req pref_req) pref_req)) false))) :rule resolution :premises (t_eq_beta a_neg))
+
+  ; 3. Decompose negated postcondition into negated conjunct clauses
+  (step t_neg_conj (cl (not (ite (<= min_req (plan_grant_bytes_model cap min_req pref_req)) (<= (plan_grant_bytes_model cap min_req pref_req) cap) false)) (not (ite (= pref_req 0) true (<= (plan_grant_bytes_model cap min_req pref_req) pref_req)))) :rule not_ite2 :premises (t_not_b))
+  (step t_neg_c1 (cl (ite (<= min_req (plan_grant_bytes_model cap min_req pref_req)) (<= (plan_grant_bytes_model cap min_req pref_req) cap) false) (not (<= min_req (plan_grant_bytes_model cap min_req pref_req))) (not (<= (plan_grant_bytes_model cap min_req pref_req) cap))) :rule ite_neg2)
+  (step t_neg_p_true (cl (ite (= pref_req 0) true (<= (plan_grant_bytes_model cap min_req pref_req) pref_req)) (not (= pref_req 0)) (not true)) :rule ite_neg2)
+  (step t_neg_p_le (cl (ite (= pref_req 0) true (<= (plan_grant_bytes_model cap min_req pref_req) pref_req)) (= pref_req 0) (not (<= (plan_grant_bytes_model cap min_req pref_req) pref_req))) :rule ite_neg1)
+
+  (step t_bad_z (cl (not (<= min_req (plan_grant_bytes_model cap min_req pref_req))) (not (<= (plan_grant_bytes_model cap min_req pref_req) cap)) (not (= pref_req 0))) :rule resolution :premises (t_neg_conj t_neg_c1 t_neg_p_true t_true))
+  (step t_bad_nz (cl (not (<= min_req (plan_grant_bytes_model cap min_req pref_req))) (not (<= (plan_grant_bytes_model cap min_req pref_req) cap)) (= pref_req 0) (not (<= (plan_grant_bytes_model cap min_req pref_req) pref_req))) :rule resolution :premises (t_neg_conj t_neg_c1 t_neg_p_le))
+
+  ; 4. Unfold `plan_grant_bytes_model` and `smaller`
+  (step t_def_m (cl (= (plan_grant_bytes_model cap min_req pref_req) (ite (= pref_req 0) cap (smaller pref_req cap)))) :rule def_unfold)
+  (step t_def_s (cl (= (smaller pref_req cap) (ite (< pref_req cap) pref_req cap))) :rule def_unfold)
+
+  ; Branch A: `pref_req == 0` -> `plan_grant_bytes_model == cap`
+  (step t_m_z (cl (not (= pref_req 0)) (= (ite (= pref_req 0) cap (smaller pref_req cap)) cap)) :rule ite1)
+  (step t_tr_z (cl (not (= (plan_grant_bytes_model cap min_req pref_req) (ite (= pref_req 0) cap (smaller pref_req cap)))) (not (= (ite (= pref_req 0) cap (smaller pref_req cap)) cap)) (= (plan_grant_bytes_model cap min_req pref_req) cap)) :rule eq_transitive)
+  (step t_g_eq_cap_z (cl (not (= pref_req 0)) (= (plan_grant_bytes_model cap min_req pref_req) cap)) :rule resolution :premises (t_tr_z t_def_m t_m_z))
+  (step t_la_z1 (cl (not (= (plan_grant_bytes_model cap min_req pref_req) cap)) (not (<= min_req cap)) (<= min_req (plan_grant_bytes_model cap min_req pref_req))) :rule la_generic :args (1 1 1))
+  (step t_la_z2 (cl (not (= (plan_grant_bytes_model cap min_req pref_req) cap)) (<= (plan_grant_bytes_model cap min_req pref_req) cap)) :rule la_generic :args ((- 1) 1))
+  (step t_not_pz (cl (not (= pref_req 0))) :rule resolution :premises (t_bad_z t_la_z1 t_la_z2 t_g_eq_cap_z t_min_cap))
+
+  ; Since `pref_req != 0`, derive `min_req <= pref_req` and `plan_grant_bytes_model == smaller(pref_req, cap)`
+  (step t_min_pref (cl (<= min_req pref_req)) :rule resolution :premises (t_pref_disj t_not_pz))
+  (step t_m_nz (cl (= pref_req 0) (= (ite (= pref_req 0) cap (smaller pref_req cap)) (smaller pref_req cap))) :rule ite2)
+  (step t_tr_s (cl (not (= (plan_grant_bytes_model cap min_req pref_req) (ite (= pref_req 0) cap (smaller pref_req cap)))) (not (= (ite (= pref_req 0) cap (smaller pref_req cap)) (smaller pref_req cap))) (= (plan_grant_bytes_model cap min_req pref_req) (smaller pref_req cap))) :rule eq_transitive)
+  (step t_g_eq_s (cl (= (plan_grant_bytes_model cap min_req pref_req) (smaller pref_req cap))) :rule resolution :premises (t_tr_s t_def_m t_m_nz t_not_pz))
+
+  ; Branch B: `pref_req < cap` -> `plan_grant_bytes_model == pref_req`
+  (step t_s_lt (cl (not (< pref_req cap)) (= (ite (< pref_req cap) pref_req cap) pref_req)) :rule ite1)
+  (step t_tr_lt1 (cl (not (= (smaller pref_req cap) (ite (< pref_req cap) pref_req cap))) (not (= (ite (< pref_req cap) pref_req cap) pref_req)) (= (smaller pref_req cap) pref_req)) :rule eq_transitive)
+  (step t_tr_lt2 (cl (not (= (plan_grant_bytes_model cap min_req pref_req) (smaller pref_req cap))) (not (= (smaller pref_req cap) pref_req)) (= (plan_grant_bytes_model cap min_req pref_req) pref_req)) :rule eq_transitive)
+  (step t_g_eq_pref (cl (not (< pref_req cap)) (= (plan_grant_bytes_model cap min_req pref_req) pref_req)) :rule resolution :premises (t_tr_lt2 t_tr_lt1 t_def_s t_s_lt t_g_eq_s))
+  (step t_la_b1 (cl (not (= (plan_grant_bytes_model cap min_req pref_req) pref_req)) (not (<= min_req pref_req)) (<= min_req (plan_grant_bytes_model cap min_req pref_req))) :rule la_generic :args (1 1 1))
+  (step t_la_b2 (cl (not (= (plan_grant_bytes_model cap min_req pref_req) pref_req)) (not (< pref_req cap)) (<= (plan_grant_bytes_model cap min_req pref_req) cap)) :rule la_generic :args ((- 1) 1 1))
+  (step t_la_b3 (cl (not (= (plan_grant_bytes_model cap min_req pref_req) pref_req)) (<= (plan_grant_bytes_model cap min_req pref_req) pref_req)) :rule la_generic :args ((- 1) 1))
+  (step t_not_lt (cl (not (< pref_req cap))) :rule resolution :premises (t_bad_nz t_la_b1 t_la_b2 t_la_b3 t_g_eq_pref t_min_pref t_not_pz))
+
+  ; Branch C: `!(pref_req < cap)` -> `plan_grant_bytes_model == cap`
+  (step t_s_ge (cl (< pref_req cap) (= (ite (< pref_req cap) pref_req cap) cap)) :rule ite2)
+  (step t_tr_ge1 (cl (not (= (smaller pref_req cap) (ite (< pref_req cap) pref_req cap))) (not (= (ite (< pref_req cap) pref_req cap) cap)) (= (smaller pref_req cap) cap)) :rule eq_transitive)
+  (step t_tr_ge2 (cl (not (= (plan_grant_bytes_model cap min_req pref_req) (smaller pref_req cap))) (not (= (smaller pref_req cap) cap)) (= (plan_grant_bytes_model cap min_req pref_req) cap)) :rule eq_transitive)
+  (step t_g_eq_cap_ge (cl (= (plan_grant_bytes_model cap min_req pref_req) cap)) :rule resolution :premises (t_tr_ge2 t_tr_ge1 t_def_s t_s_ge t_g_eq_s t_not_lt))
+  (step t_la_c1 (cl (not (= (plan_grant_bytes_model cap min_req pref_req) cap)) (not (<= min_req cap)) (<= min_req (plan_grant_bytes_model cap min_req pref_req))) :rule la_generic :args (1 1 1))
+  (step t_la_c2 (cl (not (= (plan_grant_bytes_model cap min_req pref_req) cap)) (<= (plan_grant_bytes_model cap min_req pref_req) cap)) :rule la_generic :args ((- 1) 1))
+  (step t_la_c3 (cl (not (= (plan_grant_bytes_model cap min_req pref_req) cap)) (< pref_req cap) (<= (plan_grant_bytes_model cap min_req pref_req) pref_req)) :rule la_generic :args ((- 1) 1 1))
+  (step t_end (cl) :rule resolution :premises (t_bad_nz t_la_c1 t_la_c2 t_la_c3 t_g_eq_cap_ge t_min_cap t_not_pz t_not_lt))
+)

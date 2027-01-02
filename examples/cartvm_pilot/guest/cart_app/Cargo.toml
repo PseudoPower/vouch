@@ -1,0 +1,8 @@
+[package]
+name = "cart_app"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+vouch_gen = { path = "../vouch_gen" }
+vouch-rt = { path = "../../../../crates/vouch-rt" }

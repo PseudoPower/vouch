@@ -1,0 +1,45 @@
+# Bloated failing input for `reserve_buggy_partial_write` demonstrating `vouch falsify` shrinking.
+# Service 2 has `max_app_bytes = 32`, while `grant_bytes = 128` and `app_pool_bytes = 256`,
+# so reserving `bytes = 64` mutates `ledger.app_reserved` before failing `max_app_bytes` with `ErrQuota`.
+
+[[inputs]]
+app_gen = 1
+svc_id = 2
+pool = 0
+bytes = 64
+
+[inputs.ledger]
+max_app_host_bytes = 256
+app_pool_bytes = 256
+system_pool_bytes = 128
+background_pool_bytes = 64
+app_gen = 1
+grant_bytes = 128
+active_reserved = 0
+active_committed = 0
+active_peak = 0
+app_reserved = 0
+app_committed = 0
+app_peak = 0
+sys_reserved = 0
+sys_committed = 0
+sys_peak = 0
+bg_reserved = 0
+bg_committed = 0
+bg_peak = 0
+entries = []
+last_ticket = 0
+last_gen = 1
+stopping = false
+
+[[inputs.ledger.services]]
+svc_id = 1
+max_app_bytes = 200
+allow_system = true
+allow_background = false
+
+[[inputs.ledger.services]]
+svc_id = 2
+max_app_bytes = 32
+allow_system = false
+allow_background = false

@@ -1,0 +1,9 @@
+{
+  "id": "vouch_pilot",
+  "name": "Vouch Pilot",
+  "version": "0.1.0",
+  "runtime": {
+    "abi": 1,
+    "ram_bytes": 98304
+  }
+}

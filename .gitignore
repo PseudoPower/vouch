@@ -6,5 +6,6 @@
 
 # Build artifacts
 /target/
+/examples/cartvm_pilot/guest/target/
 *.vsir
 *.vcert

@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![no_std]
 
 //! Minimal zero-`unsafe` runtime for Rust code generated from Vouch VIR.
 //!
@@ -9,9 +10,15 @@
 //!   and panic explicitly on overflow, underflow, or division/remainder by zero.
 //! - Maps use `BTreeMap` exclusively for deterministic canonical key ordering.
 
+extern crate alloc;
+#[cfg(test)]
+extern crate std;
+
 pub mod delta;
 pub mod witness;
 
+pub use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
 pub use delta::{
     CowPatch, CowStage, DeltaMap, DeltaPatch, delta_map_contains, delta_map_entries, delta_map_get,
     delta_map_insert, delta_map_is_empty, delta_map_keys, delta_map_len, delta_map_map_values,
@@ -19,7 +26,6 @@ pub use delta::{
 };
 pub use num_bigint::BigInt as Int;
 pub use num_traits::{Signed, ToPrimitive, Zero};
-pub use std::collections::BTreeMap;
 pub use witness::{
     NoopObserver, RecordingObserver, WitnessEvent, WitnessFailureReason, WitnessObserver,
     WitnessRuntimeError,
@@ -289,6 +295,8 @@ pub fn map_map_values<K: Ord + Clone, V, U, F: FnMut(&K, &V) -> U>(
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec;
+
     use super::*;
 
     #[test]

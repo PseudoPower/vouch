@@ -1,7 +1,8 @@
 //! Runtime witness observation and failure reporting primitives for Vouch
 //! `@verify(witness = ..., fallback = ...)` generated wrappers.
 
-use std::fmt;
+use alloc::vec::Vec;
+use core::fmt;
 
 /// Cause of a candidate or fallback rejection inside a witness wrapper.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -144,11 +145,12 @@ impl fmt::Display for WitnessRuntimeError {
     }
 }
 
-impl std::error::Error for WitnessRuntimeError {}
+impl core::error::Error for WitnessRuntimeError {}
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use alloc::collections::BTreeMap;
+    use alloc::string::ToString;
 
     use super::*;
     use crate::{DeltaMap, Int, int};
@@ -238,7 +240,7 @@ mod tests {
             "plan_canonical",
             WitnessFailureReason::WitnessRejected,
         );
-        let as_dyn: &dyn std::error::Error = &err_witness;
+        let as_dyn: &dyn core::error::Error = &err_witness;
         assert!(as_dyn.to_string().contains("witness rejected"));
         assert_ne!(err_adapter, err_witness);
     }

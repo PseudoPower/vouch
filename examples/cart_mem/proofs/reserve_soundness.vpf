@@ -1,0 +1,60 @@
+// Universal `CheckerSoundness` proof for `reserve_guarded` (`vcl-k2-v2`).
+// Proves both `reserve_ticket@v1/ensures_0` and `reserve_ticket@v1/conservation_and_bounds`
+// from `reserve_witness`.
+
+proof_module reserve_soundness for reserve_guarded {
+    theorem soundness_ensures_0 for reserve_guarded::checker_soundness::ensures_0(
+        ledger: MemLedger,
+        app_gen: Int,
+        svc_id: u64,
+        pool: Int,
+        bytes: Int,
+        out: MemOutcome,
+    ):
+        bool_true(ledger_invariant(ledger))
+        ==> bool_true(reserve_witness(ledger, app_gen, svc_id, pool, bytes, out))
+        ==> (out == reserve_ticket_model(ledger, app_gen, svc_id, pool, bytes))
+    by {
+        intro _h_inv, h_wit;
+        unfold reserve_witness(ledger, app_gen, svc_id, pool, bytes, out) in h_wit;
+        case_split (out == reserve_ticket_model(ledger, app_gen, svc_id, pool, bytes)) as (h_eq, h_neq) {
+            true => {
+                bool_eq_elim h_eq as h_real;
+                assume h_real;
+            }
+            false => {
+                rewrite h_neq in h_wit;
+                reduce_hyp h_wit;
+                contradiction h_wit;
+            }
+        }
+    }
+
+    theorem soundness_conservation for reserve_guarded::checker_soundness::conservation_and_bounds(
+        ledger: MemLedger,
+        app_gen: Int,
+        svc_id: u64,
+        pool: Int,
+        bytes: Int,
+        out: MemOutcome,
+    ):
+        bool_true(ledger_invariant(ledger))
+        ==> bool_true(reserve_witness(ledger, app_gen, svc_id, pool, bytes, out))
+        ==> bool_true(outcome_invariant(out))
+    by {
+        intro _h_inv, h_wit;
+        unfold reserve_witness(ledger, app_gen, svc_id, pool, bytes, out) in h_wit;
+        case_split (out == reserve_ticket_model(ledger, app_gen, svc_id, pool, bytes)) as (h_eq, h_neq) {
+            true => {
+                rewrite h_eq in h_wit;
+                reduce_hyp h_wit;
+                assume h_wit;
+            }
+            false => {
+                rewrite h_neq in h_wit;
+                reduce_hyp h_wit;
+                contradiction h_wit;
+            }
+        }
+    }
+}

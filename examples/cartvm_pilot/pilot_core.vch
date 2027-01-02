@@ -1,0 +1,275 @@
+// CartVM Pilot Core: 3 runtime cost tiers verified by Vouch and compiled to RV32IMC.
+//
+// Tier A: Pure `u64` checked arithmetic (zero heap allocations).
+// Tier B: Arbitrary-precision `Int` (`BigInt`) scalar arithmetic.
+// Tier C: Stateful `Map<u64, Int>` + `@verify(witness = ..., fallback = ...)` with `DeltaMap` isolation.
+
+// ---------------------------------------------------------------------------
+// Tier A: Pure u64 checked arithmetic (zero heap)
+// ---------------------------------------------------------------------------
+
+spec grant_u64_spec(
+    app_pool: u64,
+    max_host: u64,
+    retiring: u64,
+    min_req: u64,
+    pref_req: u64,
+) -> u64 {
+    if retiring > app_pool {
+        0u64
+    } else if pref_req != 0u64 && pref_req < min_req {
+        0u64
+    } else {
+        let avail = app_pool - retiring;
+        let cap = if max_host < avail { max_host } else { avail };
+        if cap < min_req {
+            0u64
+        } else if pref_req == 0u64 {
+            cap
+        } else if pref_req < cap {
+            pref_req
+        } else {
+            cap
+        }
+    }
+}
+
+pub total fn calc_grant_u64(
+    app_pool: u64,
+    max_host: u64,
+    retiring: u64,
+    min_req: u64,
+    pref_req: u64,
+) -> u64
+    implements grant_u64_spec
+{
+    if retiring > app_pool {
+        return 0u64;
+    }
+    if pref_req != 0u64 && pref_req < min_req {
+        return 0u64;
+    }
+    let avail = app_pool - retiring;
+    let cap = if max_host < avail { max_host } else { avail };
+    if cap < min_req {
+        return 0u64;
+    }
+    if pref_req == 0u64 {
+        cap
+    } else if pref_req < cap {
+        pref_req
+    } else {
+        cap
+    }
+}
+
+decision DEC_GRANT_U64_DEFAULT for grant_u64_spec@v1 {
+    input: (4096u64, 2048u64, 512u64, 1024u64, 0u64),
+    expect: 2048u64,
+    rationale: "pref_req=0 takes effective host cap min(2048, 4096-512)=2048",
+}
+
+decision DEC_GRANT_U64_RETIRING_EXCEEDS for grant_u64_spec@v1 {
+    input: (1024u64, 2048u64, 2048u64, 512u64, 0u64),
+    expect: 0u64,
+    rationale: "retiring > app_pool cleanly returns 0 without u64 underflow",
+}
+
+// ---------------------------------------------------------------------------
+// Tier B: Arbitrary-precision Int (`BigInt`) scalar arithmetic
+// ---------------------------------------------------------------------------
+
+spec calc_grant_int(
+    app_pool: Int,
+    max_host: Int,
+    retiring: Int,
+    min_req: Int,
+    pref_req: Int,
+) -> Int {
+    if app_pool < 0 || max_host < 0 || retiring < 0 || min_req < 0 || pref_req < 0 {
+        0
+    } else if retiring > app_pool {
+        0
+    } else if pref_req != 0 && pref_req < min_req {
+        0
+    } else {
+        let avail = app_pool - retiring;
+        let cap = if max_host < avail { max_host } else { avail };
+        if cap < min_req {
+            0
+        } else if pref_req == 0 {
+            cap
+        } else if pref_req < cap {
+            pref_req
+        } else {
+            cap
+        }
+    }
+}
+
+pub total fn calc_grant_bigint(
+    app_pool: Int,
+    max_host: Int,
+    retiring: Int,
+    min_req: Int,
+    pref_req: Int,
+) -> Int
+    implements calc_grant_int
+{
+    if app_pool < 0 || max_host < 0 || retiring < 0 || min_req < 0 || pref_req < 0 {
+        return 0;
+    }
+    if retiring > app_pool {
+        return 0;
+    }
+    if pref_req != 0 && pref_req < min_req {
+        return 0;
+    }
+    let avail = app_pool - retiring;
+    let cap = if max_host < avail { max_host } else { avail };
+    if cap < min_req {
+        return 0;
+    }
+    if pref_req == 0 {
+        cap
+    } else if pref_req < cap {
+        pref_req
+    } else {
+        cap
+    }
+}
+
+decision DEC_GRANT_INT_DEFAULT for calc_grant_int@v1 {
+    input: (4096, 2048, 512, 1024, 0),
+    expect: 2048,
+    rationale: "BigInt scalar tier matches u64 tier on baseline host memory grant",
+}
+
+// ---------------------------------------------------------------------------
+// Tier C: Stateful Map<u64, Int> + @verify(witness, fallback) with DeltaMap
+// ---------------------------------------------------------------------------
+
+pub type Accounts = Map<u64, Int>
+
+pub enum Status {
+    Committed,
+    Rejected,
+}
+
+pub enum ChargeOutcome {
+    Committed(Accounts),
+    Rejected,
+}
+
+pub total fn charges_ref_eval(
+    before: Accounts,
+    svc: u64,
+    delta: Int,
+    cap: Int,
+) -> ChargeOutcome {
+    if svc == 99u64 || delta <= 0 {
+        return ChargeOutcome::Rejected;
+    }
+    match before.get(svc) {
+        Some(bal) => {
+            let next = bal + delta;
+            if next > cap {
+                ChargeOutcome::Rejected
+            } else {
+                let mut after = before;
+                after.set(svc, next);
+                ChargeOutcome::Committed(after)
+            }
+        }
+        None => ChargeOutcome::Rejected,
+    }
+}
+
+contract apply_charges(before: Accounts, svc: u64, delta: Int, cap: Int) -> ChargeOutcome
+    ensures |out| out == charges_ref_eval(before, svc, delta, cap)
+
+pub total fn apply_charges_witness(
+    before: Accounts,
+    svc: u64,
+    delta: Int,
+    cap: Int,
+    out: ChargeOutcome,
+) -> bool {
+    out == charges_ref_eval(before, svc, delta, cap)
+}
+
+pub total fn apply_charges_safe(
+    inout accounts: Accounts,
+    svc: u64,
+    delta: Int,
+    cap: Int,
+) -> Status
+    implements apply_charges(old(accounts), svc, delta, cap) via |status| {
+        Status::Committed => ChargeOutcome::Committed(accounts),
+        Status::Rejected => ChargeOutcome::Rejected,
+    }
+{
+    if svc == 99u64 || delta <= 0 {
+        return Status::Rejected;
+    }
+    match accounts.get(svc) {
+        Some(bal) => {
+            let next = bal + delta;
+            if next > cap {
+                Status::Rejected
+            } else {
+                accounts.set(svc, next);
+                Status::Committed
+            }
+        }
+        None => Status::Rejected,
+    }
+}
+
+@verify(witness = apply_charges_witness, fallback = apply_charges_safe)
+pub total fn apply_charges_fast(
+    inout accounts: Accounts,
+    svc: u64,
+    delta: Int,
+    cap: Int,
+) -> Status
+    implements apply_charges(old(accounts), svc, delta, cap) via |status| {
+        Status::Committed => ChargeOutcome::Committed(accounts),
+        Status::Rejected => ChargeOutcome::Rejected,
+    }
+{
+    if svc == 99u64 {
+        // Defective branch: leaves a dirty mutation before returning Rejected.
+        // `@verify` catches `AdapterOkFailed` on `DeltaMap`, discards the dirty
+        // overlay, and safely falls back to `apply_charges_safe`.
+        accounts.set(1u64, delta);
+        return Status::Rejected;
+    }
+    if delta <= 0 {
+        return Status::Rejected;
+    }
+    match accounts.get(svc) {
+        Some(bal) => {
+            let next = bal + delta;
+            if next > cap {
+                Status::Rejected
+            } else {
+                accounts.set(svc, next);
+                Status::Committed
+            }
+        }
+        None => Status::Rejected,
+    }
+}
+
+decision DEC_CHARGES_COMMIT for apply_charges@v1 {
+    input: (Accounts { 1u64: 1024, 2u64: 512, 3u64: 256 }, 1u64, 128, 2048),
+    expect: ChargeOutcome::Committed(Accounts { 1u64: 1152, 2u64: 512, 3u64: 256 }),
+    rationale: "valid service charge within cap commits delta",
+}
+
+decision DEC_CHARGES_REJECT_SVC99 for apply_charges@v1 {
+    input: (Accounts { 1u64: 1024, 2u64: 512, 3u64: 256 }, 99u64, 128, 2048),
+    expect: ChargeOutcome::Rejected,
+    rationale: "svc=99 is rejected without modifying any account balance",
+}
