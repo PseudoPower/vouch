@@ -4,7 +4,7 @@
 
 Vouch 面向需要明确行为保证的业务核心。人类审查允许的结果和关键场景，AI 可以生成候选模型、生产实现和证明。工具按性质说明检查了什么、依赖哪些假设、还缺哪些证据。
 
-**Design v5 · S0/K0 + S1/K1 + S2.1–S2.3 / K2.0–K2.2 (`vcl-k2-v2`, `sir-s2-v1`, `vir-s2-v1`)** · 当前仓库已包含完整的设计评审文档与可运行的 12-crate Rust 工作区（`vouch-front`、`vouch-sir`、`vouch-smt`、`vouch-explore`、`vouch-lower`、`vouch-kernel`、`vouch-proof`、`vouch-alethe`、`vouch-vir`、`vouch-codegen-rust`、`vouch-rt`、`vouch-cli`）。
+**Design v5 · S0/K0 + S1/K1 + S2.1–S2.3 / K2.0–K2.2 (`vcl-k2-v2`, `sir-s2-v1`, `vir-s2-v1`, `vouch-c11-abi-v1`)** · 当前仓库已包含完整的设计评审文档与可运行的 13-crate Rust 工作区（`vouch-front`、`vouch-sir`、`vouch-smt`、`vouch-explore`、`vouch-lower`、`vouch-kernel`、`vouch-proof`、`vouch-alethe`、`vouch-vir`、`vouch-codegen-rust`、`vouch-codegen-c`、`vouch-rt`、`vouch-cli`）。
 
 > **评审基线与回归状态**　K1.1（基线 `0737fc2`，[评审报告](docs/k1.1-kernel-review.md)）、K1.2.1（基线 `95dee61`，[复审报告](docs/k1.2.1-lowering-review.md)）、K1.2.2（基线 `46dce79`，[复审报告](docs/k1.2.2-review.md)）、K1.2.2 修复复审（基线 `db7fb3e`，[复审报告](docs/k1.2.2-followup-review.md)）与 S2.1/K2.0 评审（基线 `a2f8a35`，[评审报告](docs/s2-k2-part1-review.md)，[T63–T73](crates/vouch-cli/tests/s2_k2_part1_review.rs)）的全部反例均已修复并纳入默认回归套件；S2.2/K2.1（[实施计划](docs/s2-k2-part2-implementation-plan.md)）落地不受信 Alethe 2.0 证明重建 crate `vouch-alethe`（Core + QF_UF + QF_LIA → `vouch-kernel` 独立复核，[T74–T83 防伪回归矩阵](crates/vouch-cli/tests/s2_k2_part2_alethe_matrix.rs)）；S2.3/K2.2（[实施计划](docs/s2-k2-part3-implementation-plan.md)）进一步落地跨函数一等值级 Witness `Checked<T, P>`（运行期 `Checked::check` 与两阶段拓扑防环的静态 `Checked::from_proved`、`vouch codegen` fail-closed 门禁及 Rust 私有字段封装）与清结算四条 Law 全称证明（`examples/settlement/proofs/all_laws.vpf`，[T84–T95 验收矩阵](crates/vouch-cli/tests/s2_k2_part3_checked_matrix.rs)）。
 
@@ -55,6 +55,7 @@ cargo run -p vouch-cli -- prove examples/settlement/v1.vch --proof examples/sett
 cargo run -p vouch-cli -- prove examples/checked/v1.vch --proof examples/checked/proofs/checked_sorted.vpf --cert-out target/certs/checked_sorted.vcert
 cargo run -p vouch-cli -- prove examples/checked/v1.vch --alethe examples/checked/proofs/clamp_nonneg.alethe --target clamp_nonneg --obligation checked:clamp_nonneg/checked_0@clamp_nonneg --cert-out target/certs/clamp_nonneg.vcert
 cargo run -p vouch-cli -- codegen examples/checked/v1.vch --target rust --proof examples/checked/proofs/checked_sorted.vpf --alethe examples/checked/proofs/clamp_nonneg.alethe --proof-target clamp_nonneg --obligation checked:clamp_nonneg/checked_0@clamp_nonneg -o target/gen/checked_verified.rs
+cargo run -p vouch-cli -- export-c examples/cart_mem/v1.vch --target reserve_ticket --oracle reserve_ticket_impl --prefix cart_mem -o target/gen/cart_mem_reserve_oracle.h
 ```
 
 ## 一份契约，两种写法
@@ -79,7 +80,7 @@ spec sum(xs: List<Int>) -> Int {
 
 - [S2.3/K2.2 实施计划 · 跨函数值级 Witness `Checked<T, P>` 与清结算全法则证明](docs/s2-k2-part3-implementation-plan.md) — `Checked<T, P>`（`Checked::check` + 两阶段拓扑防环 `Checked::from_proved`）、`vouch codegen` fail-closed 门禁、`examples/settlement/proofs/all_laws.vpf` 四条 Law 全称证明与 [T84–T95 验收矩阵](crates/vouch-cli/tests/s2_k2_part3_checked_matrix.rs)
 - [CartVM RV32IMC 试水示例 (`examples/cartvm_pilot`)](examples/cartvm_pilot/README.md) — `#![no_std] + alloc` 运行时与生成 Rust 代码交叉编译为 RV32IMC `.cart` 镜像，在 `cartvm` 中实测 `u64` / `BigInt` / `@verify + DeltaMap` 指令开销与堆分配，[回归与对拍测试](crates/vouch-cli/tests/cartvm_pilot.rs)
-- [CartOS L3 内存配额账本建模与 C11 差分验证 (`examples/cart_mem`)](examples/cart_mem/README.md) — `cart_mem.c` 跨代多池账本形式化建模、`probe` 歧义暴露、`falsify` 最小反例缩减、`.vpf`/Alethe 2.0 `vcl-k2-v2` 证明与 31 步 C11 实时差分校验，[验证套件](crates/vouch-cli/tests/cart_mem_pilot.rs)
+- [CartOS L3 内存配额账本建模与 C11 差分验证 (`examples/cart_mem`)](examples/cart_mem/README.md) — `cart_mem.c` 跨代多池账本形式化建模、`probe` 歧义暴露、`falsify` 最小反例缩减、`.vpf`/Alethe 2.0 `vcl-k2-v2` 证明与 31 步 C11 实时差分校验，[验证套件](crates/vouch-cli/tests/cart_mem_pilot.rs) · [路线 A C11 Oracle 导出 (`vouch export-c`)](crates/vouch-cli/tests/c11_export_oracle_matrix.rs)
 - [S2.2/K2.1 实施计划 · Alethe 2.0 外部证明重建与防伪验收](docs/s2-k2-part2-implementation-plan.md) — 不受信 `vouch-alethe`（Core + QF_UF + QF_LIA）、`vouch-kernel` 独立复核、`--alethe`/`--solver cvc5` 与 [T74–T83 防伪回归矩阵](crates/vouch-cli/tests/s2_k2_part2_alethe_matrix.rs)
 - [S2.2/K2.1 落地评审](docs/s2-2-k2-1-review.md) — Stage 2 对照计划、信任边界、实时 `cvc5` 路径与后续修复记录
 - [S2.1/K2.0 代码评审](docs/s2-k2-part1-review.md) — 包装卫生性、策略依赖、回退一致与 [T63–T73 回归测试](crates/vouch-cli/tests/s2_k2_part1_review.rs)

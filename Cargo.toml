@@ -12,6 +12,7 @@ members = [
     "crates/vouch-rt",
     "crates/vouch-vir",
     "crates/vouch-codegen-rust",
+    "crates/vouch-codegen-c",
     "crates/vouch-cli",
 ]
 exclude = ["examples/cartvm_pilot/guest"]
@@ -44,3 +45,4 @@ vouch-alethe = { path = "crates/vouch-alethe" }
 vouch-rt = { path = "crates/vouch-rt" }
 vouch-vir = { path = "crates/vouch-vir" }
 vouch-codegen-rust = { path = "crates/vouch-codegen-rust" }
+vouch-codegen-c = { path = "crates/vouch-codegen-c" }

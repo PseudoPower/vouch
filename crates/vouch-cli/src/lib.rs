@@ -7,6 +7,10 @@ use std::path::{Path, PathBuf};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 
+use vouch_codegen_c::{
+    C11ExportError, C11ExportErrorKind, C11ExportOptions, export_c11_header,
+    resolve_target_signature, validate_prefix,
+};
 use vouch_explore::{
     CheckFinding, CheckReport, ContractDiffReport, CorpusCase, CrossProbeReport, FalsifyReport,
     OutputDomainSpec, ProbeFinding, ProbeReport, ScalarDomain, SearchBudget, ShrinkBudget,
@@ -347,6 +351,49 @@ pub enum Command {
         #[arg(long, default_value_t = 20_000)]
         fuel: u64,
     },
+
+    /// Export a contract, `spec`, or `fn` to a zero-heap ISO C11 ABI + oracle vector header.
+    ExportC {
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+
+        #[arg(long)]
+        target: String,
+
+        /// Optional verified model / candidate `fn` name used to compute expected outputs.
+        #[arg(long)]
+        oracle: Option<String>,
+
+        /// C11 symbol prefix (valid `[a-zA-Z_][a-zA-Z0-9_]*`, default: `vouch`).
+        #[arg(long, default_value = "vouch")]
+        prefix: String,
+
+        #[arg(long, allow_hyphen_values = true)]
+        input: Option<String>,
+
+        #[arg(long)]
+        domain: Option<PathBuf>,
+
+        #[arg(long)]
+        decisions: Option<PathBuf>,
+
+        /// Optional `.vcases.json` regression corpus loaded via `vouch_explore::load_corpus`.
+        #[arg(long)]
+        corpus: Option<PathBuf>,
+
+        /// Disable automatic type-directed oracle sampling when no `--input`/`--domain` is given.
+        #[arg(long)]
+        no_sample: bool,
+
+        #[arg(long, default_value_t = 32)]
+        max_inputs: u64,
+
+        #[arg(long, default_value_t = 20_000)]
+        fuel: u64,
+
+        #[arg(short = 'o', long)]
+        output: Option<PathBuf>,
+    },
 }
 
 pub struct CliOutcome {
@@ -635,6 +682,34 @@ fn execute_cli(cli: Cli) -> CliOutcome {
             &proof_target,
             &obligation,
             fuel,
+        ),
+        Command::ExportC {
+            files,
+            target,
+            oracle,
+            prefix,
+            input,
+            domain,
+            decisions,
+            corpus,
+            no_sample,
+            max_inputs,
+            fuel,
+            output,
+        } => exec_export_c(
+            format,
+            &files,
+            &target,
+            oracle.as_deref(),
+            &prefix,
+            input.as_deref(),
+            domain.as_deref(),
+            decisions.as_deref(),
+            corpus.as_deref(),
+            no_sample,
+            max_inputs,
+            fuel,
+            output.as_deref(),
         ),
     }
 }
@@ -5713,6 +5788,200 @@ fn exec_codegen(
                 CliOutcome {
                     exit_code: 0,
                     stdout: generated,
+                    stderr: String::new(),
+                }
+            }
+        }
+    }
+}
+
+fn c11_error_diag(err: &C11ExportError) -> Diagnostic {
+    let code = match err.kind() {
+        C11ExportErrorKind::CliOrInput => DiagCode::E0001IoOrCli,
+        C11ExportErrorKind::UnknownSymbol => DiagCode::E0202UnknownSymbol,
+        C11ExportErrorKind::SignatureMismatch => DiagCode::E0206SignatureMismatch,
+        C11ExportErrorKind::ExportRejected => DiagCode::E0301KernelAdmission,
+    };
+    Diagnostic::new(code, err.to_string(), None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exec_export_c(
+    format: OutputFormat,
+    files: &[PathBuf],
+    target: &str,
+    oracle: Option<&str>,
+    prefix: &str,
+    inline_input: Option<&str>,
+    domain_file: Option<&Path>,
+    decisions_path: Option<&Path>,
+    corpus_path: Option<&Path>,
+    no_sample: bool,
+    max_inputs: u64,
+    fuel: u64,
+    output_path: Option<&Path>,
+) -> CliOutcome {
+    if let Err(err) = validate_prefix(prefix) {
+        return render_diagnostics(format, None, &[c11_error_diag(&err)]);
+    }
+
+    let mut all_paths = files.to_vec();
+    if let Some(dp) = decisions_path {
+        all_paths.push(dp.to_path_buf());
+    }
+    let sources = match load_source_files(&all_paths) {
+        Ok(s) => s,
+        Err(d) => return render_diagnostics(format, None, &[d]),
+    };
+    let (sm, sir_res) = compile(&sources);
+    let module = match sir_res {
+        Ok(m) => m,
+        Err(diags) => return render_diagnostics(format, Some(&sm), &diags),
+    };
+
+    let resolved = match resolve_target_signature(&module, target) {
+        Ok(r) => r,
+        Err(err) => return render_diagnostics(format, Some(&sm), &[c11_error_diag(&err)]),
+    };
+
+    let loaded = if let Some(df) = domain_file {
+        let raw = match fs::read_to_string(df) {
+            Ok(s) => s,
+            Err(e) => {
+                let d = Diagnostic::new(
+                    DiagCode::E0001IoOrCli,
+                    format!("failed to read domain file '{}': {e}", df.display()),
+                    None,
+                );
+                return render_diagnostics(format, Some(&sm), &[d]);
+            }
+        };
+        match load_toml_domains(&module, &raw, resolved.params, None) {
+            Ok(l) => l,
+            Err(d) => return render_diagnostics(format, Some(&sm), &[d]),
+        }
+    } else {
+        domain::LoadedDomains {
+            input: None,
+            output: None,
+            sampling: None,
+        }
+    };
+
+    let input_domain = if let Some(raw_in) = inline_input {
+        match parse_inline_input_domain(raw_in, resolved.params) {
+            Ok(d) => Some(d),
+            Err(diag) => return render_diagnostics(format, Some(&sm), &[diag]),
+        }
+    } else {
+        loaded.input
+    };
+
+    let corpus_cases: Vec<CorpusCase> = if let Some(cp) = corpus_path {
+        match load_corpus(cp, &module) {
+            Ok(cs) => cs,
+            Err(e) => {
+                let d = Diagnostic::new(
+                    DiagCode::E0001IoOrCli,
+                    format!("failed to load corpus '{}': {e}", cp.display()),
+                    None,
+                );
+                return render_diagnostics(format, Some(&sm), &[d]);
+            }
+        }
+    } else {
+        Vec::new()
+    };
+
+    let exported = match export_c11_header(
+        &module,
+        &C11ExportOptions {
+            target,
+            oracle,
+            prefix,
+            input_domain: input_domain.as_ref(),
+            sampling_profile: loaded.sampling.as_ref(),
+            corpus: &corpus_cases,
+            no_sample,
+            max_inputs,
+            fuel,
+        },
+    ) {
+        Ok(out) => out,
+        Err(err) => return render_diagnostics(format, Some(&sm), &[c11_error_diag(&err)]),
+    };
+
+    if let Some(out_path) = output_path {
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty()
+            && let Err(e) = fs::create_dir_all(parent)
+        {
+            let d = Diagnostic::new(
+                DiagCode::E0001IoOrCli,
+                format!("failed to create directory '{}': {e}", parent.display()),
+                None,
+            );
+            return render_diagnostics(format, None, &[d]);
+        }
+        if let Err(e) = fs::write(out_path, &exported.header) {
+            let d = Diagnostic::new(
+                DiagCode::E0001IoOrCli,
+                format!("failed to write '{}': {e}", out_path.display()),
+                None,
+            );
+            return render_diagnostics(format, None, &[d]);
+        }
+    }
+
+    match format {
+        OutputFormat::Json => {
+            let payload = serde_json::json!({
+                "command": "export-c",
+                "abi_version": exported.abi_version,
+                "sir_digest": exported.sir_digest,
+                "target": exported.target,
+                "oracle": exported.oracle,
+                "prefix": exported.prefix,
+                "case_counts": {
+                    "decision_exact": exported.case_counts.decision_exact,
+                    "decision_where": exported.case_counts.decision_where,
+                    "sampled_oracle": exported.case_counts.sampled_oracle,
+                    "corpus_regression": exported.case_counts.corpus_regression,
+                    "total": exported.case_counts.total,
+                },
+                "output_path": output_path.map(|p| p.display().to_string()),
+                "header": exported.header,
+                "exit_code": 0,
+            });
+            CliOutcome {
+                exit_code: 0,
+                stdout: serde_json::to_string_pretty(&payload).unwrap() + "\n",
+                stderr: String::new(),
+            }
+        }
+        OutputFormat::Text => {
+            if let Some(out_path) = output_path {
+                CliOutcome {
+                    exit_code: 0,
+                    stdout: format!(
+                        "export-c {} => {} (abi={}, digest={}, prefix={}, cases={} [exact={}, where={}, sampled={}, corpus={}])\n",
+                        exported.target,
+                        out_path.display(),
+                        exported.abi_version,
+                        &exported.sir_digest[..exported.sir_digest.len().min(12)],
+                        exported.prefix,
+                        exported.case_counts.total,
+                        exported.case_counts.decision_exact,
+                        exported.case_counts.decision_where,
+                        exported.case_counts.sampled_oracle,
+                        exported.case_counts.corpus_regression,
+                    ),
+                    stderr: String::new(),
+                }
+            } else {
+                CliOutcome {
+                    exit_code: 0,
+                    stdout: exported.header,
                     stderr: String::new(),
                 }
             }

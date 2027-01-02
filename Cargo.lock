@@ -436,6 +436,7 @@ dependencies = [
  "serde_json",
  "toml",
  "vouch-alethe",
+ "vouch-codegen-c",
  "vouch-codegen-rust",
  "vouch-explore",
  "vouch-front",
@@ -446,6 +447,17 @@ dependencies = [
  "vouch-sir",
  "vouch-smt",
  "vouch-vir",
+]
+
+[[package]]
+name = "vouch-codegen-c"
+version = "0.1.0"
+dependencies = [
+ "num-bigint",
+ "num-traits",
+ "vouch-explore",
+ "vouch-front",
+ "vouch-sir",
 ]
 
 [[package]]
