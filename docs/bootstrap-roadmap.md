@@ -2,7 +2,7 @@
 
 > 本文档定义 **Vouch 自举（Bootstrap）** 的核心定位、现状基线、关键技术 Gap、语言与内核设计选型，以及从 **Phase 1（零语言改动自举 0.5）** 到 **Phase 4（翻译校验闭环）** 的分阶段实施路线与 Phase 1 验收标准。
 >
-> 关联基线：[MVP 架构设计 v5](mvp-architecture.md) · [Route B v0 C11 工程设计](route-b-c11-codegen-design.md) · [S2.3/K2.2 `Checked<T, P>` 计划](s2-k2-part3-implementation-plan.md)
+> 关联基线：[MVP 架构设计 v5](mvp-architecture.md) · [Phases 2–4 详细实施计划](bootstrap-phases-2-4-plan.md) · [Route B v0 / v1 C11 工程设计](route-b-c11-codegen-design.md) · [S2.3/K2.2 `Checked<T, P>` 计划](s2-k2-part3-implementation-plan.md)
 
 ---
 
@@ -41,7 +41,7 @@ Vouch 是一门面向**高保证核心业务模块与系统微核**的 Contract-
 ### 2.2 已就绪基础设施
 
 - **证明与证据链**：支持 `.vpf` 归纳证明与外部 `cvc5` Alethe 2.0 重建；支持 `ContractLaw`、`ContractEnsures`、`AdapterOk`、`CheckerSoundness` 与跨函数一等值级 `Checked<T, P>`（`CheckedConstruct`）；`vouch gate --no-cache` 支持按性质放行门槛与单向目录依赖校验（`specs/` / `witnesses/` / `src/` / `proofs/`）。
-- **多后端与 Route A / B**：`vouch codegen --target rust` 已覆盖全量可执行 `VIR`（含 `Int`/`u64`/`List`/`Map`/`inout`/`@verify`）；`--target wasm` 已覆盖纯值标量边界；Route A（`vouch export-c`）与 Route B v0（`vouch codegen --target c`）共享零堆 ISO C11 ABI。
+- **多后端与 Route A / B**：`vouch codegen --target rust` 已覆盖全量可执行 `VIR`（含 `Int`/`u64`/`List`/`Map`/`inout`/`@verify`）；`--target wasm` 已覆盖纯值标量边界；Route A（`vouch export-c`）与 Route B v0 / **v1（`2164bd0` 已落地：Checked `Int`/`i64`、只读 `List<T>` 切片、有界 `ForList` 循环、固定值 `inout`）** 共享零堆 ISO C11 ABI。
 
 ---
 
@@ -83,7 +83,7 @@ Vouch 是一门面向**高保证核心业务模块与系统微核**的 Contract-
 ### Gap D：代码生成面向工程集成与零拷贝的演进
 
 - **Rust 后端**：除独立 crate 输出外，需要模块级嵌入模式（`--rust-mode module`）、按需 `#[derive(...)]` 与面向热路径的借用/零拷贝优化（减少高频调用下的 `Clone` 与 `BigInt` 分配）。
-- **C11 后端**：Route B v0 仅面向纯值无循环微核；嵌入式全场景还需按计划推进 **v1**（只读 `List` 切片、有界 `for`、`inout` 指针、`i64`）与 **v2**（固定容量 `BoundedList`/`BoundedMap`、零堆 `@verify` 运行期隔离包装壳）。
+- **C11 后端**：Route B v0 与 **v1（已在 `2164bd0` 落地）** 已覆盖纯值微核、Checked `Int`/`i64`、只读 `List<T>` 切片、有界 `for` 循环与固定值 `inout`；嵌入式全场景剩余工作聚焦 **v2**（固定容量 `BoundedList`/`BoundedMap`、零堆 `@verify` 运行期隔离包装壳）。
 
 ---
 
@@ -115,7 +115,7 @@ Vouch 是一门面向**高保证核心业务模块与系统微核**的 Contract-
    - `Result<T, E>` 与 `?` 错误传播语法糖（纯前端脱糖）；
    - 编译期单态化参数多态泛型（`struct Foo<T>` / `fn bar<T>`）。
 2. **代码生成演进**：
-   - **Route B-C11 v1**：只读 `List<T>` 切片视图、有界 `for`、`inout`（`T *`）与 `CheckedI64`，打通 `cart_mem` 等真实嵌入式槽位表生产生成；
+   - **Route B-C11 补全与 v2 推进**（在 `2164bd0` 已落地 v1 的基础上）：补充 `u32`/`u8`/`Bytes` 对齐，并按 Phase 4 推进 v2（固定容量容器与零堆 `@verify`），打通 `cart_mem` 等带运行期校验壳的真实嵌入式槽位表生产生成；
    - **Rust 库集成打磨**：支持控制可见性/derive 与切片借用传参，降低热路径克隆成本。
 
 ### Phase 3（中长期）：内核瘦身 + `vcl-core` 信任根自举
@@ -127,7 +127,7 @@ Vouch 是一门面向**高保证核心业务模块与系统微核**的 Contract-
 ### Phase 4（远期 · 按需演进）：翻译校验闭环 + 嵌入式全能力
 
 1. **独立 Translation Validator**：为 `vouch-lower`（1.4k 行）和 `vouch-vir` 实现用 `.vch` 编写且**不共享降级辅助函数**的独立翻译校验器，确认每次降级后的 `VCL`/`VIR` 与 `SIR` 语义等价，把翻译链从 TCB 中剔除。
-2. **Route B-C11 v2**：固定容量 `BoundedList`/`BoundedMap` 与基于调用方暂存槽位的零堆 `@verify(witness = ..., fallback = ...)` 运行期隔离壳。
+2. **Route B-C11 v2**：固定容量 `BoundedList`/`BoundedMap` 与基于调用方暂存槽位的零堆 `@verify(witness = ..., fallback = ...)` 运行期隔离壳（详细实施见 [Phases 2–4 详细实施计划](bootstrap-phases-2-4-plan.md)）。
 3. **VIR 零拷贝与范围消除优化**：在 `VIR` 层引入只读借用/就地复用与基于已证边界的溢出检查消除。
 4. **明确反目标**：不强行用 `.vch` 重写 `vouch-cli`（`clap`/TOML/JSON/子进程管理）、`vouch-explore` 启发式探索器与完整前端词法/语法分析器。
 
