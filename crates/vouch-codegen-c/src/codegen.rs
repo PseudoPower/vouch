@@ -1,11 +1,12 @@
-//! Zero-heap ISO C11 production code generator (`Route B v0`, `vouch-c11-abi-v1`).
+//! Zero-heap ISO C11 production code generator (`Route B v0/v1`, `vouch-c11-abi-v1`).
 //!
-//! Lowers a validated pure-value `VirModule` into a deterministic, self-contained
+//! Lowers a validated `VirModule` into a deterministic, self-contained
 //! `static inline` ISO C11 header with:
-//! - Full fail-closed pre-validation against the Route B v0 subset;
+//! - Full fail-closed pre-validation against the Route B v1 subset;
 //! - 100% shared `vouch-c11-abi-v1` value layout and `_eq_` helpers with Route A;
 //! - Destination-driven statement-level lowering (zero GNU `({ ... })` extensions);
-//! - Portable checked `uint64_t` arithmetic with overridable `VOUCH_C11_TRAP()`;
+//! - Portable checked `uint64_t` and signed `int64_t` arithmetic with overridable `VOUCH_C11_TRAP()`;
+//! - Read-only `List<T>` slices, bounded `for` loops (`break`/`continue`), and fixed-value `inout`;
 //! - Strict `-std=c11 -Wall -Wextra -Werror -Wshadow -Wconversion -Wpedantic` hygiene.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -13,8 +14,8 @@ use std::fmt::{self, Write as _};
 
 use vouch_front::ast::ValType;
 use vouch_vir::{
-    VirBinOp, VirExpr, VirFn, VirIntRepr, VirModule, VirPassMode, VirPattern, VirStmt, VirType,
-    VirUnaryOp,
+    VirBinOp, VirContainerOp, VirExpr, VirFn, VirIntRepr, VirModule, VirPassMode, VirPattern,
+    VirStmt, VirType, VirUnaryOp,
 };
 
 use crate::C11ExportError;
@@ -41,7 +42,7 @@ pub struct C11CodegenOutput {
     pub header: String,
 }
 
-/// Fail-closed error returned by Route B v0 ISO C11 production codegen.
+/// Fail-closed error returned by Route B ISO C11 production codegen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum C11CodegenError {
     InvalidPrefix {
@@ -57,6 +58,10 @@ pub enum C11CodegenError {
     },
     EmptyEnum {
         enum_name: String,
+    },
+    IntOutOfI64Range {
+        value: String,
+        context: String,
     },
     UnsupportedType {
         context: String,
@@ -125,6 +130,14 @@ impl fmt::Display for C11CodegenError {
                     "enum '{enum_name}' has no variants and cannot be emitted in ISO C11"
                 )
             }
+            C11CodegenError::IntOutOfI64Range { value, context } => {
+                write!(
+                    f,
+                    "integer literal '{value}' in {context} is outside signed 64-bit C11 range ({}..={})",
+                    i64::MIN,
+                    i64::MAX
+                )
+            }
             C11CodegenError::UnsupportedType {
                 context,
                 ty,
@@ -132,7 +145,7 @@ impl fmt::Display for C11CodegenError {
             } => {
                 write!(
                     f,
-                    "unsupported Route B v0 type '{ty}' in {context}: {reason}"
+                    "unsupported Route B v1 type '{ty}' in {context}: {reason}"
                 )
             }
             C11CodegenError::UnsupportedPassMode {
@@ -142,13 +155,13 @@ impl fmt::Display for C11CodegenError {
             } => {
                 write!(
                     f,
-                    "unsupported Route B v0 parameter passing mode '{mode}' on '{param_name}' in function '{fn_name}'"
+                    "unsupported Route B v1 parameter passing mode '{mode}' on '{param_name}' in function '{fn_name}'"
                 )
             }
             C11CodegenError::UnsupportedWitnessWrapper { wrapper_name } => {
                 write!(
                     f,
-                    "@verify witness wrapper '{wrapper_name}' is unsupported in Route B v0 (deferred to v2)"
+                    "@verify witness wrapper '{wrapper_name}' is unsupported in Route B v1 (deferred to v2)"
                 )
             }
             C11CodegenError::UnsupportedExpr {
@@ -158,7 +171,7 @@ impl fmt::Display for C11CodegenError {
             } => {
                 write!(
                     f,
-                    "unsupported Route B v0 expression ({kind}) in function '{fn_name}': {detail}"
+                    "unsupported Route B v1 expression ({kind}) in function '{fn_name}': {detail}"
                 )
             }
             C11CodegenError::UnsupportedStmt {
@@ -168,7 +181,7 @@ impl fmt::Display for C11CodegenError {
             } => {
                 write!(
                     f,
-                    "unsupported Route B v0 statement ({kind}) in function '{fn_name}': {detail}"
+                    "unsupported Route B v1 statement ({kind}) in function '{fn_name}': {detail}"
                 )
             }
             C11CodegenError::UnsupportedPattern {
@@ -178,7 +191,7 @@ impl fmt::Display for C11CodegenError {
             } => {
                 write!(
                     f,
-                    "unsupported Route B v0 pattern ({kind}) in function '{fn_name}': {detail}"
+                    "unsupported Route B v1 pattern ({kind}) in function '{fn_name}': {detail}"
                 )
             }
             C11CodegenError::UnknownCallee { caller, callee } => {
@@ -203,7 +216,7 @@ impl fmt::Display for C11CodegenError {
 impl std::error::Error for C11CodegenError {}
 
 /// Emit a deterministic, zero-heap, self-contained ISO C11 production header
-/// (`Route B v0`) for a `VirModule`.
+/// (`Route B v0/v1`) for a `VirModule`.
 pub fn emit_c11_header(
     module: &VirModule,
     opts: &C11CodegenOptions<'_>,
@@ -249,9 +262,24 @@ pub fn emit_c11_header(
             });
         }
     }
+    for arith_op in ["add", "sub", "mul", "div", "rem", "neg"] {
+        let sym = format!("{p_lo}_i64_checked_{arith_op}");
+        if !occupied.insert(sym.clone()) {
+            return Err(C11CodegenError::SymbolCollision {
+                symbol: sym,
+                detail:
+                    "built-in CheckedI64 arithmetic helper collides with an existing layout symbol"
+                        .to_string(),
+            });
+        }
+    }
 
-    let mut checked_check_fns: BTreeMap<(VirType, String), CheckedHelperInfo> = BTreeMap::new();
+    let mut checked_check_fns: BTreeMap<(ValType, String), CheckedHelperInfo> = BTreeMap::new();
     for (inner_ty, pred_fn) in &validated.used_checked {
+        let inner_val_ty = catalog.vir_type_to_val_type(inner_ty, "Checked helper inner")?;
+        if checked_check_fns.contains_key(&(inner_val_ty.clone(), pred_fn.clone())) {
+            continue;
+        }
         let checked_vir_ty = VirType::Checked {
             inner: Box::new(inner_ty.clone()),
             pred_fn: pred_fn.clone(),
@@ -271,7 +299,7 @@ pub fn emit_c11_header(
             });
         }
         checked_check_fns.insert(
-            (inner_ty.clone(), pred_fn.clone()),
+            (inner_val_ty, pred_fn.clone()),
             CheckedHelperInfo {
                 fn_name: check_fn_name,
                 guard_macro: format!(
@@ -342,14 +370,33 @@ pub fn emit_c11_header(
         checked_check_fns: &checked_check_fns,
     };
 
-    // 4. Emit deterministic header sections (1..=7 per design §4.6).
+    // 4. Emit deterministic header sections (1..=7 per design §4.6 / §7).
     let mut out = String::new();
     let guard = format!("{p_up}_VOUCH_C11_CODEGEN_H");
+    let route_b_ver = if validated.uses_v1 { "v1" } else { "v0" };
     let _ = writeln!(
         out,
-        "/* Auto-generated by Vouch Route B v0 ({C11_ABI_VERSION}, {}). Do not edit. */",
+        "/* Auto-generated by Vouch Route B {route_b_ver} ({C11_ABI_VERSION}, {}). Do not edit. */",
         module.vir_version
     );
+    if validated.uses_i64 {
+        let _ = writeln!(
+            out,
+            "/* Finite-width boundary: Vouch `Int` (mathematical BigInt) and `i64` lower to"
+        );
+        let _ = writeln!(
+            out,
+            " * signed 64-bit `int64_t` (`{p_lo}_int_t`) with checked arithmetic (`{p_lo}_i64_checked_*`)."
+        );
+        let _ = writeln!(
+            out,
+            " * Soundness holds up to explicit `VOUCH_C11_TRAP()` on signed 64-bit overflow,"
+        );
+        let _ = writeln!(
+            out,
+            " * underflow, division/remainder by zero, or `-INT64_MIN`. */"
+        );
+    }
     if !checked_check_fns.is_empty() {
         let _ = writeln!(
             out,
@@ -419,8 +466,11 @@ pub fn emit_c11_header(
     // Section 3: Shared `vouch-c11-abi-v1` type declarations & deep `_eq_` helpers.
     layout.emit_declarations_with_catalog(&catalog, &mut out);
 
-    // Section 4: Portable CheckedU64 arithmetic helpers.
+    // Section 4: Portable CheckedU64 (and, when used in v1, CheckedI64) arithmetic helpers.
     emit_u64_checked_arith_helpers(&prefix, &mut out);
+    if validated.uses_i64 {
+        emit_i64_checked_arith_helpers(&prefix, &mut out);
+    }
 
     // Section 5: Forward prototypes for all module functions.
     if !module.functions.is_empty() {
@@ -457,12 +507,135 @@ pub fn emit_c11_header(
 }
 
 // ---------------------------------------------------------------------------
+// Route B v1 scalar / pass-mode / i64 literal helpers
+// ---------------------------------------------------------------------------
+
+/// Whether a Route B v1 type is passed by value in ISO C11 when read-only.
+///
+/// In VIR, `BigInt` defaults to `ByRef` (heap `num_bigint::BigInt` in Rust), whereas
+/// Route B v1 lowers both `BigInt` and `CheckedI64` to the 8-byte scalar
+/// `typedef int64_t <prefix>_int_t;`. Passing all read-only C11 scalars (`()`, `bool`,
+/// `u64`, `Int`/`i64`, and `Checked<C11Scalar, P>`) by value matches `vouch-c11-abi-v1`
+/// and avoids unnecessary pointer indirection on 32-bit ESP32 targets.
+fn is_c11_scalar(ty: &VirType) -> bool {
+    match ty {
+        VirType::Unit
+        | VirType::Bool
+        | VirType::Int(VirIntRepr::CheckedU64 | VirIntRepr::BigInt | VirIntRepr::CheckedI64) => {
+            true
+        }
+        VirType::Checked { inner, .. } => is_c11_scalar(inner),
+        _ => false,
+    }
+}
+
+/// Whether `InOutMut` (`T *`) is permitted for `ty` in zero-heap Route B v1.
+/// Fixed-value types (`Unit`, `Bool`, `u64`, `Int`/`i64`, `Tuple`, `Option`, `Struct`,
+/// `Enum`, and `Checked` over those) are allowed; heap/resizable containers (`List`, `Map`)
+/// are rejected fail-closed (deferred to v2 bounded buffers).
+fn is_allowed_inout_type(ty: &VirType) -> bool {
+    match ty {
+        VirType::Unit
+        | VirType::Bool
+        | VirType::Int(VirIntRepr::CheckedU64 | VirIntRepr::BigInt | VirIntRepr::CheckedI64)
+        | VirType::Tuple(_)
+        | VirType::Option(_)
+        | VirType::Struct(_)
+        | VirType::Enum(_) => true,
+        VirType::Checked { inner, .. } => is_allowed_inout_type(inner),
+        VirType::List(_) | VirType::Map(_, _) | VirType::Int(VirIntRepr::CheckedI128) => false,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum C11ParamMode {
+    Val,
+    ConstPtr,
+    MutPtr,
+}
+
+fn effective_c11_param_mode(ty: &VirType, vir_mode: VirPassMode) -> Option<C11ParamMode> {
+    match vir_mode {
+        VirPassMode::InOutMut => Some(C11ParamMode::MutPtr),
+        VirPassMode::ByVal => Some(C11ParamMode::Val),
+        VirPassMode::ByRef => {
+            if is_c11_scalar(ty) {
+                Some(C11ParamMode::Val)
+            } else {
+                Some(C11ParamMode::ConstPtr)
+            }
+        }
+        VirPassMode::DeltaMapMut | VirPassMode::CowStageMut => None,
+    }
+}
+
+fn c11_types_equivalent(a: &VirType, b: &VirType) -> bool {
+    match (normalize_vir_type(a), normalize_vir_type(b)) {
+        (
+            VirType::Int(VirIntRepr::BigInt | VirIntRepr::CheckedI64),
+            VirType::Int(VirIntRepr::BigInt | VirIntRepr::CheckedI64),
+        ) => true,
+        (VirType::Tuple(xs), VirType::Tuple(ys)) => {
+            xs.len() == ys.len()
+                && xs
+                    .iter()
+                    .zip(ys.iter())
+                    .all(|(x, y)| c11_types_equivalent(x, y))
+        }
+        (VirType::Option(x), VirType::Option(y)) | (VirType::List(x), VirType::List(y)) => {
+            c11_types_equivalent(&x, &y)
+        }
+        (
+            VirType::Checked {
+                inner: ix,
+                pred_fn: px,
+            },
+            VirType::Checked {
+                inner: iy,
+                pred_fn: py,
+            },
+        ) => px == py && c11_types_equivalent(&ix, &iy),
+        (x, y) => x == y,
+    }
+}
+
+fn parse_i64_str(raw: &str, context: &str) -> Result<i64, C11CodegenError> {
+    raw.trim()
+        .parse::<i64>()
+        .map_err(|_| C11CodegenError::IntOutOfI64Range {
+            value: raw.to_string(),
+            context: context.to_string(),
+        })
+}
+
+fn format_i64_c_lit(v: i64) -> String {
+    if v == i64::MIN {
+        "(-INT64_C(9223372036854775807) - INT64_C(1))".to_string()
+    } else if v < 0 {
+        format!("(-INT64_C({}))", -v)
+    } else {
+        format!("INT64_C({v})")
+    }
+}
+
+fn is_folded_i64_min_neg(op: VirUnaryOp, operand_ty: &VirType, inner: &VirExpr) -> bool {
+    op == VirUnaryOp::Neg
+        && matches!(
+            operand_ty,
+            VirType::Int(VirIntRepr::BigInt | VirIntRepr::CheckedI64)
+        )
+        && matches!(inner, VirExpr::IntLit(s) if s.trim() == "9223372036854775808")
+}
+
+// ---------------------------------------------------------------------------
 // Pre-validation & full expression-level type collection
 // ---------------------------------------------------------------------------
 
 struct ValidatedVirInfo {
     all_types: BTreeSet<VirType>,
     used_checked: BTreeSet<(VirType, String)>,
+    uses_i64: bool,
+    uses_v1: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -513,6 +686,9 @@ struct PreValidator<'a> {
     fn_map: BTreeMap<&'a str, &'a VirFn>,
     all_types: BTreeSet<VirType>,
     used_checked: BTreeSet<(VirType, String)>,
+    uses_i64: bool,
+    uses_v1: bool,
+    loop_depth: usize,
 }
 
 fn validate_and_collect_vir_types(module: &VirModule) -> Result<ValidatedVirInfo, C11CodegenError> {
@@ -563,6 +739,9 @@ fn validate_and_collect_vir_types(module: &VirModule) -> Result<ValidatedVirInfo
         fn_map,
         all_types: BTreeSet::new(),
         used_checked: BTreeSet::new(),
+        uses_i64: false,
+        uses_v1: false,
+        loop_depth: 0,
     };
 
     // Validate all struct declarations and register them as layout roots.
@@ -586,12 +765,25 @@ fn validate_and_collect_vir_types(module: &VirModule) -> Result<ValidatedVirInfo
     // Validate all function signatures before checking bodies.
     for f in &module.functions {
         for p in &f.params {
-            if !matches!(p.mode, VirPassMode::ByVal | VirPassMode::ByRef) {
-                return Err(C11CodegenError::UnsupportedPassMode {
-                    fn_name: f.name.clone(),
-                    param_name: p.name.clone(),
-                    mode: format!("{:?}", p.mode),
-                });
+            match p.mode {
+                VirPassMode::ByVal | VirPassMode::ByRef => {}
+                VirPassMode::InOutMut => {
+                    if !is_allowed_inout_type(&p.ty) {
+                        return Err(C11CodegenError::UnsupportedPassMode {
+                            fn_name: f.name.clone(),
+                            param_name: p.name.clone(),
+                            mode: format!("InOutMut on {:?}", p.ty),
+                        });
+                    }
+                    v.uses_v1 = true;
+                }
+                VirPassMode::DeltaMapMut | VirPassMode::CowStageMut => {
+                    return Err(C11CodegenError::UnsupportedPassMode {
+                        fn_name: f.name.clone(),
+                        param_name: p.name.clone(),
+                        mode: format!("{:?}", p.mode),
+                    });
+                }
             }
             v.validate_type(
                 &p.ty,
@@ -605,14 +797,21 @@ fn validate_and_collect_vir_types(module: &VirModule) -> Result<ValidatedVirInfo
     for f in &module.functions {
         let mut scopes: Vec<BTreeMap<String, (VirType, bool)>> = vec![BTreeMap::new()];
         for p in &f.params {
-            scopes[0].insert(p.name.clone(), (normalize_vir_type(&p.ty), false));
+            let is_mut = p.mode == VirPassMode::InOutMut;
+            scopes[0].insert(p.name.clone(), (normalize_vir_type(&p.ty), is_mut));
         }
         let _ = v.validate_expr(&f.name, &f.body, &mut scopes)?;
+    }
+
+    if v.uses_i64 {
+        v.all_types.insert(VirType::big_int());
     }
 
     Ok(ValidatedVirInfo {
         all_types: v.all_types,
         used_checked: v.used_checked,
+        uses_i64: v.uses_i64,
+        uses_v1: v.uses_v1,
     })
 }
 
@@ -620,6 +819,12 @@ impl PreValidator<'_> {
     fn record_type(&mut self, ty: &VirType) {
         let norm = normalize_vir_type(ty);
         self.all_types.insert(norm);
+    }
+
+    fn mark_i64(&mut self) {
+        self.uses_i64 = true;
+        self.uses_v1 = true;
+        self.all_types.insert(VirType::big_int());
     }
 
     fn validate_checked_pred(
@@ -636,12 +841,12 @@ impl PreValidator<'_> {
         };
         if pfn.params.len() != 1
             || !matches!(pfn.params[0].mode, VirPassMode::ByVal | VirPassMode::ByRef)
-            || normalize_vir_type(&pfn.params[0].ty) != normalize_vir_type(inner_ty)
+            || !c11_types_equivalent(&pfn.params[0].ty, inner_ty)
             || pfn.ret_ty != VirType::Bool
         {
             return Err(C11CodegenError::UnknownCheckedPred {
                 context: format!(
-                    "{context} (predicate '{pred_fn}' must be a 1-parameter bool function matching inner type)"
+                    "{context} (predicate '{pred_fn}' must be a 1-parameter read-only bool function matching inner type)"
                 ),
                 pred_fn: pred_fn.to_string(),
             });
@@ -655,30 +860,26 @@ impl PreValidator<'_> {
                 self.record_type(ty);
                 Ok(())
             }
-            VirType::Int(VirIntRepr::BigInt) => Err(C11CodegenError::UnsupportedType {
-                context: context.to_string(),
-                ty: "Int (BigInt)".to_string(),
-                reason: "arbitrary-precision BigInt is unsupported in Route B v0".to_string(),
-            }),
-            VirType::Int(VirIntRepr::CheckedI64) => Err(C11CodegenError::UnsupportedType {
-                context: context.to_string(),
-                ty: "i64 (CheckedI64)".to_string(),
-                reason: "CheckedI64 is unsupported in Route B v0 (deferred to v1)".to_string(),
-            }),
+            VirType::Int(VirIntRepr::BigInt | VirIntRepr::CheckedI64) => {
+                self.mark_i64();
+                self.record_type(ty);
+                Ok(())
+            }
             VirType::Int(VirIntRepr::CheckedI128) => Err(C11CodegenError::UnsupportedType {
                 context: context.to_string(),
                 ty: "i128 (CheckedI128)".to_string(),
                 reason: "CheckedI128 has no portable ISO C11 representation".to_string(),
             }),
-            VirType::List(_) => Err(C11CodegenError::UnsupportedType {
-                context: context.to_string(),
-                ty: "List<T>".to_string(),
-                reason: "List<T> is unsupported in Route B v0 (deferred to v1)".to_string(),
-            }),
+            VirType::List(elem) => {
+                self.uses_v1 = true;
+                self.validate_type(elem, context)?;
+                self.record_type(ty);
+                Ok(())
+            }
             VirType::Map(_, _) => Err(C11CodegenError::UnsupportedType {
                 context: context.to_string(),
                 ty: "Map<K, V>".to_string(),
-                reason: "Map<K, V> is unsupported in Route B v0 (deferred to v2)".to_string(),
+                reason: "Map<K, V> is unsupported in Route B v1 (deferred to v2)".to_string(),
             }),
             VirType::Tuple(elems) => {
                 for elem in elems {
@@ -741,7 +942,7 @@ impl PreValidator<'_> {
     }
 
     fn validate_pattern(
-        &self,
+        &mut self,
         fn_name: &str,
         pat: &VirPattern,
         scrut_ty: Option<&VirType>,
@@ -757,21 +958,19 @@ impl PreValidator<'_> {
                 }
                 Ok(())
             }
-            VirPattern::IntLit(_) => Err(C11CodegenError::UnsupportedPattern {
-                fn_name: fn_name.to_string(),
-                kind: "IntLit",
-                detail: "BigInt literal patterns are unsupported in Route B v0".to_string(),
-            }),
-            VirPattern::I64Lit(_) => Err(C11CodegenError::UnsupportedPattern {
-                fn_name: fn_name.to_string(),
-                kind: "I64Lit",
-                detail: "i64 literal patterns are unsupported in Route B v0 (deferred to v1)"
-                    .to_string(),
-            }),
+            VirPattern::IntLit(s) => {
+                let _ = parse_i64_str(s, &format!("pattern in function '{fn_name}'"))?;
+                self.mark_i64();
+                Ok(())
+            }
+            VirPattern::I64Lit(_) => {
+                self.mark_i64();
+                Ok(())
+            }
             VirPattern::I128Lit(_) => Err(C11CodegenError::UnsupportedPattern {
                 fn_name: fn_name.to_string(),
                 kind: "I128Lit",
-                detail: "i128 literal patterns are unsupported in Route B v0".to_string(),
+                detail: "i128 literal patterns are unsupported in Route B v1".to_string(),
             }),
             VirPattern::Tuple(pats) => {
                 let elem_tys: Option<&[VirType]> = match scrut_ty {
@@ -903,38 +1102,74 @@ impl PreValidator<'_> {
             VirStmt::MapSet { .. } => Err(C11CodegenError::UnsupportedStmt {
                 fn_name: fn_name.to_string(),
                 kind: "MapSet",
-                detail: "MapSet is unsupported in Route B v0 (deferred to v2)".to_string(),
+                detail: "MapSet is unsupported in Route B v1 (deferred to v2)".to_string(),
             }),
             VirStmt::MapRemove { .. } => Err(C11CodegenError::UnsupportedStmt {
                 fn_name: fn_name.to_string(),
                 kind: "MapRemove",
-                detail: "MapRemove is unsupported in Route B v0 (deferred to v2)".to_string(),
+                detail: "MapRemove is unsupported in Route B v1 (deferred to v2)".to_string(),
             }),
             VirStmt::ListPush { .. } => Err(C11CodegenError::UnsupportedStmt {
                 fn_name: fn_name.to_string(),
                 kind: "ListPush",
-                detail: "ListPush is unsupported in Route B v0 (deferred to v2)".to_string(),
+                detail: "ListPush is unsupported in Route B v1 (deferred to v2)".to_string(),
             }),
-            VirStmt::ForList { .. } => Err(C11CodegenError::UnsupportedStmt {
-                fn_name: fn_name.to_string(),
-                kind: "ForList",
-                detail: "ForList loop is unsupported in Route B v0 (deferred to v1)".to_string(),
-            }),
+            VirStmt::ForList {
+                elem_pat,
+                list,
+                body,
+            } => {
+                self.uses_v1 = true;
+                let list_ty = self.validate_expr(fn_name, list, scopes)?;
+                let elem_ty = match &list_ty {
+                    ExprTy::Known(VirType::List(elem)) => Some(elem.as_ref().clone()),
+                    ExprTy::Never => None,
+                    ExprTy::Known(other) => {
+                        return Err(C11CodegenError::UnsupportedStmt {
+                            fn_name: fn_name.to_string(),
+                            kind: "ForList",
+                            detail: format!("ForList expects List<T>, found {other:?}"),
+                        });
+                    }
+                };
+                let mut loop_scope = BTreeMap::new();
+                self.validate_pattern(fn_name, elem_pat, elem_ty.as_ref(), &mut loop_scope)?;
+                scopes.push(loop_scope);
+                self.loop_depth += 1;
+                for s in body {
+                    let _ = self.validate_stmt(fn_name, s, scopes)?;
+                }
+                self.loop_depth -= 1;
+                scopes.pop();
+                Ok(matches!(list_ty, ExprTy::Never))
+            }
             VirStmt::ForMap { .. } => Err(C11CodegenError::UnsupportedStmt {
                 fn_name: fn_name.to_string(),
                 kind: "ForMap",
-                detail: "ForMap loop is unsupported in Route B v0 (deferred to v2)".to_string(),
+                detail: "ForMap loop is unsupported in Route B v1 (deferred to v2)".to_string(),
             }),
-            VirStmt::Break => Err(C11CodegenError::UnsupportedStmt {
-                fn_name: fn_name.to_string(),
-                kind: "Break",
-                detail: "Break is unsupported in Route B v0 (deferred to v1)".to_string(),
-            }),
-            VirStmt::Continue => Err(C11CodegenError::UnsupportedStmt {
-                fn_name: fn_name.to_string(),
-                kind: "Continue",
-                detail: "Continue is unsupported in Route B v0 (deferred to v1)".to_string(),
-            }),
+            VirStmt::Break => {
+                if self.loop_depth == 0 {
+                    return Err(C11CodegenError::UnsupportedStmt {
+                        fn_name: fn_name.to_string(),
+                        kind: "Break",
+                        detail: "Break is only valid inside a ForList loop".to_string(),
+                    });
+                }
+                self.uses_v1 = true;
+                Ok(true)
+            }
+            VirStmt::Continue => {
+                if self.loop_depth == 0 {
+                    return Err(C11CodegenError::UnsupportedStmt {
+                        fn_name: fn_name.to_string(),
+                        kind: "Continue",
+                        detail: "Continue is only valid inside a ForList loop".to_string(),
+                    });
+                }
+                self.uses_v1 = true;
+                Ok(true)
+            }
         }
     }
 
@@ -957,43 +1192,192 @@ impl PreValidator<'_> {
                 self.record_type(&VirType::u64());
                 Ok(ExprTy::Known(VirType::u64()))
             }
-            VirExpr::IntLit(_) => Err(C11CodegenError::UnsupportedExpr {
-                fn_name: fn_name.to_string(),
-                kind: "IntLit",
-                detail: "BigInt literal is unsupported in Route B v0".to_string(),
-            }),
-            VirExpr::I64Lit(_) => Err(C11CodegenError::UnsupportedExpr {
-                fn_name: fn_name.to_string(),
-                kind: "I64Lit",
-                detail: "i64 literal is unsupported in Route B v0 (deferred to v1)".to_string(),
-            }),
+            VirExpr::IntLit(s) => {
+                let _ = parse_i64_str(s, &format!("integer literal in function '{fn_name}'"))?;
+                self.mark_i64();
+                self.record_type(&VirType::big_int());
+                Ok(ExprTy::Known(VirType::big_int()))
+            }
+            VirExpr::I64Lit(_) => {
+                self.mark_i64();
+                self.record_type(&VirType::i64());
+                Ok(ExprTy::Known(VirType::i64()))
+            }
             VirExpr::I128Lit(_) => Err(C11CodegenError::UnsupportedExpr {
                 fn_name: fn_name.to_string(),
                 kind: "I128Lit",
-                detail: "i128 literal is unsupported in Route B v0".to_string(),
+                detail: "i128 literal is unsupported in Route B v1".to_string(),
             }),
             VirExpr::OldBase(_) => Err(C11CodegenError::UnsupportedExpr {
                 fn_name: fn_name.to_string(),
                 kind: "OldBase",
                 detail:
-                    "OldBase is only valid in @verify wrappers and is unsupported in Route B v0"
+                    "OldBase is only valid in @verify wrappers and is unsupported in Route B v1"
                         .to_string(),
             }),
-            VirExpr::ListLit { .. } => Err(C11CodegenError::UnsupportedExpr {
-                fn_name: fn_name.to_string(),
-                kind: "ListLit",
-                detail: "ListLit is unsupported in Route B v0 (deferred to v1)".to_string(),
-            }),
+            VirExpr::ListLit { elem_ty, items } => {
+                self.uses_v1 = true;
+                self.validate_type(elem_ty, &format!("ListLit in '{fn_name}'"))?;
+                if !items.is_empty() {
+                    return Err(C11CodegenError::UnsupportedExpr {
+                        fn_name: fn_name.to_string(),
+                        kind: "ListLit",
+                        detail:
+                            "non-empty ListLit requires heap or escaping stack allocation and is unsupported in Route B v1"
+                                .to_string(),
+                    });
+                }
+                let list_ty = VirType::List(Box::new(normalize_vir_type(elem_ty)));
+                self.record_type(&list_ty);
+                Ok(ExprTy::Known(list_ty))
+            }
             VirExpr::MapLit { .. } => Err(C11CodegenError::UnsupportedExpr {
                 fn_name: fn_name.to_string(),
                 kind: "MapLit",
-                detail: "MapLit is unsupported in Route B v0 (deferred to v2)".to_string(),
+                detail: "MapLit is unsupported in Route B v1 (deferred to v2)".to_string(),
             }),
-            VirExpr::ContainerOp(_) => Err(C11CodegenError::UnsupportedExpr {
-                fn_name: fn_name.to_string(),
-                kind: "ContainerOp",
-                detail: "ContainerOp is unsupported in Route B v0".to_string(),
-            }),
+            VirExpr::ContainerOp(op) => {
+                self.uses_v1 = true;
+                match op {
+                    VirContainerOp::ListLen(list) => {
+                        let list_ty = self.validate_expr(fn_name, list, scopes)?;
+                        match list_ty {
+                            ExprTy::Never => Ok(ExprTy::Never),
+                            ExprTy::Known(VirType::List(_)) => {
+                                self.mark_i64();
+                                Ok(ExprTy::Known(VirType::big_int()))
+                            }
+                            ExprTy::Known(other) => Err(C11CodegenError::InternalInvariant {
+                                detail: format!(
+                                    "ListLen on non-List type {other:?} in '{fn_name}'"
+                                ),
+                            }),
+                        }
+                    }
+                    VirContainerOp::ListIsEmpty(list) => {
+                        let list_ty = self.validate_expr(fn_name, list, scopes)?;
+                        match list_ty {
+                            ExprTy::Never => Ok(ExprTy::Never),
+                            ExprTy::Known(VirType::List(_)) => {
+                                self.record_type(&VirType::Bool);
+                                Ok(ExprTy::Known(VirType::Bool))
+                            }
+                            ExprTy::Known(other) => Err(C11CodegenError::InternalInvariant {
+                                detail: format!(
+                                    "ListIsEmpty on non-List type {other:?} in '{fn_name}'"
+                                ),
+                            }),
+                        }
+                    }
+                    VirContainerOp::ListGet { list, index } => {
+                        let list_ty = self.validate_expr(fn_name, list, scopes)?;
+                        let idx_ty = self.validate_expr(fn_name, index, scopes)?;
+                        self.mark_i64();
+                        if let ExprTy::Known(ref it) = idx_ty
+                            && !matches!(
+                                it,
+                                VirType::Int(VirIntRepr::BigInt | VirIntRepr::CheckedI64)
+                            )
+                        {
+                            return Err(C11CodegenError::UnsupportedExpr {
+                                fn_name: fn_name.to_string(),
+                                kind: "ContainerOp::ListGet",
+                                detail: format!(
+                                    "ListGet index requires Int/i64, found {it:?}"
+                                ),
+                            });
+                        }
+                        match list_ty {
+                            ExprTy::Never => Ok(ExprTy::Never),
+                            ExprTy::Known(VirType::List(elem)) => {
+                                let opt_ty = VirType::Option(elem);
+                                self.record_type(&opt_ty);
+                                if matches!(idx_ty, ExprTy::Never) {
+                                    Ok(ExprTy::Never)
+                                } else {
+                                    Ok(ExprTy::Known(opt_ty))
+                                }
+                            }
+                            ExprTy::Known(other) => Err(C11CodegenError::InternalInvariant {
+                                detail: format!(
+                                    "ListGet on non-List type {other:?} in '{fn_name}'"
+                                ),
+                            }),
+                        }
+                    }
+                    VirContainerOp::ListContains { list, elem } => {
+                        let list_ty = self.validate_expr(fn_name, list, scopes)?;
+                        let elem_res = self.validate_expr(fn_name, elem, scopes)?;
+                        match list_ty {
+                            ExprTy::Never => Ok(ExprTy::Never),
+                            ExprTy::Known(VirType::List(_)) => {
+                                self.record_type(&VirType::Bool);
+                                if matches!(elem_res, ExprTy::Never) {
+                                    Ok(ExprTy::Never)
+                                } else {
+                                    Ok(ExprTy::Known(VirType::Bool))
+                                }
+                            }
+                            ExprTy::Known(other) => Err(C11CodegenError::InternalInvariant {
+                                detail: format!(
+                                    "ListContains on non-List type {other:?} in '{fn_name}'"
+                                ),
+                            }),
+                        }
+                    }
+                    VirContainerOp::ListSumInt(list) => {
+                        let list_ty = self.validate_expr(fn_name, list, scopes)?;
+                        match list_ty {
+                            ExprTy::Never => Ok(ExprTy::Never),
+                            ExprTy::Known(VirType::List(elem)) => match *elem {
+                                VirType::Int(VirIntRepr::BigInt | VirIntRepr::CheckedI64) => {
+                                    self.mark_i64();
+                                    Ok(ExprTy::Known(*elem))
+                                }
+                                other => Err(C11CodegenError::UnsupportedExpr {
+                                    fn_name: fn_name.to_string(),
+                                    kind: "ContainerOp::ListSumInt",
+                                    detail: format!(
+                                        "ListSumInt requires List<Int> or List<i64>, found List<{other:?}>"
+                                    ),
+                                }),
+                            },
+                            ExprTy::Known(other) => Err(C11CodegenError::InternalInvariant {
+                                detail: format!(
+                                    "ListSumInt on non-List type {other:?} in '{fn_name}'"
+                                ),
+                            }),
+                        }
+                    }
+                    VirContainerOp::ListConcat { .. }
+                    | VirContainerOp::ListPush { .. }
+                    | VirContainerOp::ListMap { .. }
+                    | VirContainerOp::ListFilter { .. }
+                    | VirContainerOp::ListFold { .. } => Err(C11CodegenError::UnsupportedExpr {
+                        fn_name: fn_name.to_string(),
+                        kind: "ContainerOp",
+                        detail:
+                            "mutating, allocating, or closure list operations (concat/push/map/filter/fold) are unsupported in Route B v1 (deferred to v2)"
+                                .to_string(),
+                    }),
+                    VirContainerOp::MapLen(_)
+                    | VirContainerOp::MapIsEmpty(_)
+                    | VirContainerOp::MapContains { .. }
+                    | VirContainerOp::MapGet { .. }
+                    | VirContainerOp::MapInsert { .. }
+                    | VirContainerOp::MapRemove { .. }
+                    | VirContainerOp::MapKeys(_)
+                    | VirContainerOp::MapValues(_)
+                    | VirContainerOp::MapMapValues { .. } => {
+                        Err(C11CodegenError::UnsupportedExpr {
+                            fn_name: fn_name.to_string(),
+                            kind: "ContainerOp",
+                            detail: "Map ContainerOp is unsupported in Route B v1 (deferred to v2)"
+                                .to_string(),
+                        })
+                    }
+                }
+            }
             VirExpr::Var(name) => match Self::lookup_var(scopes, name) {
                 Some((ty, _)) => Ok(ExprTy::Known(ty)),
                 None => Err(C11CodegenError::InternalInvariant {
@@ -1008,30 +1392,51 @@ impl PreValidator<'_> {
                 self.validate_type(operand_ty, &format!("unary expr in '{fn_name}'"))?;
                 match op {
                     VirUnaryOp::Neg => {
-                        return Err(C11CodegenError::UnsupportedExpr {
-                            fn_name: fn_name.to_string(),
-                            kind: "Unary::Neg",
-                            detail: "unary negation is unsupported in Route B v0 (no signed integer types)"
-                                .to_string(),
-                        });
+                        if !matches!(
+                            operand_ty,
+                            VirType::Int(VirIntRepr::BigInt | VirIntRepr::CheckedI64)
+                        ) {
+                            return Err(C11CodegenError::UnsupportedExpr {
+                                fn_name: fn_name.to_string(),
+                                kind: "Unary::Neg",
+                                detail: format!(
+                                    "unary negation only supports Int/i64 in Route B v1, found {operand_ty:?}"
+                                ),
+                            });
+                        }
+                        self.mark_i64();
+                        if is_folded_i64_min_neg(*op, operand_ty, expr) {
+                            let norm = normalize_vir_type(operand_ty);
+                            self.record_type(&norm);
+                            return Ok(ExprTy::Known(norm));
+                        }
+                        let inner_ty = self.validate_expr(fn_name, expr, scopes)?;
+                        if matches!(inner_ty, ExprTy::Never) {
+                            Ok(ExprTy::Never)
+                        } else {
+                            let norm = normalize_vir_type(operand_ty);
+                            self.record_type(&norm);
+                            Ok(ExprTy::Known(norm))
+                        }
                     }
                     VirUnaryOp::Not if *operand_ty != VirType::Bool => {
-                        return Err(C11CodegenError::UnsupportedExpr {
+                        Err(C11CodegenError::UnsupportedExpr {
                             fn_name: fn_name.to_string(),
                             kind: "Unary::Not",
                             detail: format!(
                                 "Unary::Not requires bool operand, found {operand_ty:?}"
                             ),
-                        });
+                        })
                     }
-                    VirUnaryOp::Not => {}
-                }
-                let inner_ty = self.validate_expr(fn_name, expr, scopes)?;
-                if matches!(inner_ty, ExprTy::Never) {
-                    Ok(ExprTy::Never)
-                } else {
-                    self.record_type(&VirType::Bool);
-                    Ok(ExprTy::Known(VirType::Bool))
+                    VirUnaryOp::Not => {
+                        let inner_ty = self.validate_expr(fn_name, expr, scopes)?;
+                        if matches!(inner_ty, ExprTy::Never) {
+                            Ok(ExprTy::Never)
+                        } else {
+                            self.record_type(&VirType::Bool);
+                            Ok(ExprTy::Known(VirType::Bool))
+                        }
+                    }
                 }
             }
             VirExpr::Binary {
@@ -1051,13 +1456,20 @@ impl PreValidator<'_> {
                     | VirBinOp::Le
                     | VirBinOp::Gt
                     | VirBinOp::Ge
-                        if *operand_ty != VirType::u64() =>
+                        if !matches!(
+                            operand_ty,
+                            VirType::Int(
+                                VirIntRepr::CheckedU64
+                                    | VirIntRepr::BigInt
+                                    | VirIntRepr::CheckedI64
+                            )
+                        ) =>
                     {
                         return Err(C11CodegenError::UnsupportedExpr {
                             fn_name: fn_name.to_string(),
                             kind: "Binary",
                             detail: format!(
-                                "operator {op:?} only supports CheckedU64 in Route B v0, found {operand_ty:?}"
+                                "operator {op:?} only supports u64/Int/i64 in Route B v1, found {operand_ty:?}"
                             ),
                         });
                     }
@@ -1091,8 +1503,9 @@ impl PreValidator<'_> {
                         if matches!(lhs_ty, ExprTy::Never) || matches!(rhs_ty, ExprTy::Never) {
                             Ok(ExprTy::Never)
                         } else {
-                            self.record_type(&VirType::u64());
-                            Ok(ExprTy::Known(VirType::u64()))
+                            let norm_op = normalize_vir_type(operand_ty);
+                            self.record_type(&norm_op);
+                            Ok(ExprTy::Known(norm_op))
                         }
                     }
                     VirBinOp::Eq
@@ -1291,15 +1704,78 @@ impl PreValidator<'_> {
                     });
                 }
                 let mut diverged = false;
+                let mut seen_inout_targets: BTreeSet<&str> = BTreeSet::new();
                 for (arg, param) in args.iter().zip(&callee_fn.params) {
-                    if arg.is_inout
-                        || !matches!(arg.pass_mode, VirPassMode::ByVal | VirPassMode::ByRef)
-                    {
-                        return Err(C11CodegenError::UnsupportedPassMode {
-                            fn_name: fn_name.to_string(),
-                            param_name: param.name.clone(),
-                            mode: format!("{:?}", arg.pass_mode),
-                        });
+                    match param.mode {
+                        VirPassMode::ByVal | VirPassMode::ByRef => {
+                            if arg.is_inout
+                                || !matches!(arg.pass_mode, VirPassMode::ByVal | VirPassMode::ByRef)
+                            {
+                                return Err(C11CodegenError::UnsupportedPassMode {
+                                    fn_name: fn_name.to_string(),
+                                    param_name: param.name.clone(),
+                                    mode: format!("{:?}", arg.pass_mode),
+                                });
+                            }
+                        }
+                        VirPassMode::InOutMut => {
+                            if !arg.is_inout
+                                || arg.pass_mode != VirPassMode::InOutMut
+                                || !is_allowed_inout_type(&param.ty)
+                            {
+                                return Err(C11CodegenError::UnsupportedPassMode {
+                                    fn_name: fn_name.to_string(),
+                                    param_name: param.name.clone(),
+                                    mode: format!("{:?}", arg.pass_mode),
+                                });
+                            }
+                            let VirExpr::Var(vname) = &arg.expr else {
+                                return Err(C11CodegenError::UnsupportedExpr {
+                                    fn_name: fn_name.to_string(),
+                                    kind: "Call::inout",
+                                    detail: format!(
+                                        "inout argument for '{}' must be a mutable variable identifier",
+                                        param.name
+                                    ),
+                                });
+                            };
+                            match Self::lookup_var(scopes, vname) {
+                                Some((_, true)) => {}
+                                Some((_, false)) => {
+                                    return Err(C11CodegenError::UnsupportedPassMode {
+                                        fn_name: fn_name.to_string(),
+                                        param_name: param.name.clone(),
+                                        mode: format!(
+                                            "InOutMut passed immutable variable '{vname}'"
+                                        ),
+                                    });
+                                }
+                                None => {
+                                    return Err(C11CodegenError::InternalInvariant {
+                                        detail: format!(
+                                            "unbound inout variable '{vname}' in '{fn_name}'"
+                                        ),
+                                    });
+                                }
+                            }
+                            if !seen_inout_targets.insert(vname.as_str()) {
+                                return Err(C11CodegenError::UnsupportedExpr {
+                                    fn_name: fn_name.to_string(),
+                                    kind: "Call::inout",
+                                    detail: format!(
+                                        "aliased inout argument '{vname}' passed more than once in call to '{callee}'"
+                                    ),
+                                });
+                            }
+                            self.uses_v1 = true;
+                        }
+                        VirPassMode::DeltaMapMut | VirPassMode::CowStageMut => {
+                            return Err(C11CodegenError::UnsupportedPassMode {
+                                fn_name: fn_name.to_string(),
+                                param_name: param.name.clone(),
+                                mode: format!("{:?}", param.mode),
+                            });
+                        }
                     }
                     if matches!(
                         self.validate_expr(fn_name, &arg.expr, scopes)?,
@@ -1470,7 +1946,7 @@ struct ModuleEmitCtx<'a> {
     catalog: &'a VirLayoutCatalog,
     fn_sigs: &'a BTreeMap<&'a str, &'a VirFn>,
     fn_c_names: &'a BTreeMap<String, String>,
-    checked_check_fns: &'a BTreeMap<(VirType, String), CheckedHelperInfo>,
+    checked_check_fns: &'a BTreeMap<(ValType, String), CheckedHelperInfo>,
 }
 
 impl<'a> ModuleEmitCtx<'a> {
@@ -1505,7 +1981,10 @@ impl<'a> ModuleEmitCtx<'a> {
         let norm = normalize_vir_type(ty);
         let brace = self.zero_init_brace(&norm)?;
         match norm {
-            VirType::Bool | VirType::Int(VirIntRepr::CheckedU64) => Ok(brace),
+            VirType::Bool
+            | VirType::Int(VirIntRepr::CheckedU64 | VirIntRepr::BigInt | VirIntRepr::CheckedI64) => {
+                Ok(brace)
+            }
             _ => {
                 let c_ty = self.c_type(&norm)?;
                 Ok(format!("(({c_ty}){brace})"))
@@ -1529,14 +2008,17 @@ impl<'a> ModuleEmitCtx<'a> {
         for (p, cname_part) in f.params.iter().zip(disambig) {
             let p_c_ty = self.c_type(&p.ty)?;
             let p_ident = format!("_vouch_p_{cname_part}");
-            match p.mode {
-                VirPassMode::ByVal => params_str.push(format!("{p_c_ty} {p_ident}")),
-                VirPassMode::ByRef => params_str.push(format!("const {p_c_ty} *{p_ident}")),
-                other => {
+            match effective_c11_param_mode(&p.ty, p.mode) {
+                Some(C11ParamMode::Val) => params_str.push(format!("{p_c_ty} {p_ident}")),
+                Some(C11ParamMode::ConstPtr) => {
+                    params_str.push(format!("const {p_c_ty} *{p_ident}"))
+                }
+                Some(C11ParamMode::MutPtr) => params_str.push(format!("{p_c_ty} *{p_ident}")),
+                None => {
                     return Err(C11CodegenError::UnsupportedPassMode {
                         fn_name: f.name.clone(),
                         param_name: p.name.clone(),
-                        mode: format!("{other:?}"),
+                        mode: format!("{:?}", p.mode),
                     });
                 }
             }
@@ -1553,7 +2035,10 @@ impl<'a> ModuleEmitCtx<'a> {
         let pred_fn_sig = self.fn_sigs[helper.pred_fn.as_str()];
         let pred_c_name = &self.fn_c_names[&helper.pred_fn];
         let zero_inner = self.zero_init_brace(&helper.inner_ty)?;
-        let by_val = helper.inner_ty.is_copy_scalar();
+        let by_val = is_c11_scalar(&helper.inner_ty);
+        let pred_mode =
+            effective_c11_param_mode(&pred_fn_sig.params[0].ty, pred_fn_sig.params[0].mode)
+                .expect("validated predicate pass mode");
 
         let _ = writeln!(out, "#ifndef {}", helper.guard_macro);
         let _ = writeln!(out, "#define {}", helper.guard_macro);
@@ -1563,10 +2048,10 @@ impl<'a> ModuleEmitCtx<'a> {
                 "VOUCH_C11_UNUSED static inline {} {}({inner_c_ty} _vouch_p_val) {{",
                 helper.opt_checked_c_ty, helper.fn_name
             );
-            let pred_arg = match pred_fn_sig.params[0].mode {
-                VirPassMode::ByVal => "_vouch_p_val",
-                VirPassMode::ByRef => "&_vouch_p_val",
-                _ => unreachable!("validated pass mode"),
+            let pred_arg = match pred_mode {
+                C11ParamMode::Val => "_vouch_p_val",
+                C11ParamMode::ConstPtr => "&_vouch_p_val",
+                C11ParamMode::MutPtr => unreachable!("predicate cannot be inout"),
             };
             let _ = writeln!(out, "    if ({pred_c_name}({pred_arg})) {{");
             let _ = writeln!(
@@ -1595,10 +2080,10 @@ impl<'a> ModuleEmitCtx<'a> {
                 helper.opt_checked_c_ty
             );
             let _ = writeln!(out, "    }}");
-            let pred_arg = match pred_fn_sig.params[0].mode {
-                VirPassMode::ByVal => "(*_vouch_p_val)",
-                VirPassMode::ByRef => "_vouch_p_val",
-                _ => unreachable!("validated pass mode"),
+            let pred_arg = match pred_mode {
+                C11ParamMode::Val => "(*_vouch_p_val)",
+                C11ParamMode::ConstPtr => "_vouch_p_val",
+                C11ParamMode::MutPtr => unreachable!("predicate cannot be inout"),
             };
             let _ = writeln!(out, "    if ({pred_c_name}({pred_arg})) {{");
             let _ = writeln!(
@@ -1640,12 +2125,12 @@ impl<'a> ModuleEmitCtx<'a> {
         if composite_lets >= 2 {
             return true;
         }
-        if !f.ret_ty.is_copy_scalar() {
+        if !is_c11_scalar(&f.ret_ty) {
             // Keep tiny composite-returning wrappers that only call leaf scalar functions
             // and declare no composite locals (e.g. `rect_union`) `static inline`.
             let only_leaf_scalar_callees = callees.iter().all(|name| {
                 self.fn_sigs.get(name.as_str()).is_some_and(|callee| {
-                    callee.ret_ty.is_copy_scalar() && !expr_has_any_call(&callee.body)
+                    is_c11_scalar(&callee.ret_ty) && !expr_has_any_call(&callee.body)
                 })
             });
             if !(only_leaf_scalar_callees && composite_lets == 0) {
@@ -1740,6 +2225,101 @@ fn emit_u64_checked_arith_helpers(prefix: &C11Prefix, out: &mut String) {
     let _ = writeln!(out, "#endif\n");
 }
 
+fn emit_i64_checked_arith_helpers(prefix: &C11Prefix, out: &mut String) {
+    let p_up = &prefix.upper;
+    let p_lo = &prefix.lower;
+    let int_t = format!("{p_lo}_int_t");
+    let _ = writeln!(out, "#ifndef {p_up}_I64_CHECKED_ARITH_DEFINED");
+    let _ = writeln!(out, "#define {p_up}_I64_CHECKED_ARITH_DEFINED");
+    let _ = writeln!(
+        out,
+        "VOUCH_C11_UNUSED static inline {int_t} {p_lo}_i64_checked_add({int_t} _vouch_a, {int_t} _vouch_b) {{\n\
+         \x20   if ((_vouch_b > INT64_C(0) && _vouch_a > INT64_MAX - _vouch_b) ||\n\
+         \x20       (_vouch_b < INT64_C(0) && _vouch_a < INT64_MIN - _vouch_b)) {{\n\
+         \x20       VOUCH_C11_TRAP();\n\
+         \x20       return INT64_C(0);\n\
+         \x20   }}\n\
+         \x20   return _vouch_a + _vouch_b;\n\
+         }}\n"
+    );
+    let _ = writeln!(
+        out,
+        "VOUCH_C11_UNUSED static inline {int_t} {p_lo}_i64_checked_sub({int_t} _vouch_a, {int_t} _vouch_b) {{\n\
+         \x20   if ((_vouch_b < INT64_C(0) && _vouch_a > INT64_MAX + _vouch_b) ||\n\
+         \x20       (_vouch_b > INT64_C(0) && _vouch_a < INT64_MIN + _vouch_b)) {{\n\
+         \x20       VOUCH_C11_TRAP();\n\
+         \x20       return INT64_C(0);\n\
+         \x20   }}\n\
+         \x20   return _vouch_a - _vouch_b;\n\
+         }}\n"
+    );
+    let _ = writeln!(
+        out,
+        "VOUCH_C11_UNUSED static inline {int_t} {p_lo}_i64_checked_mul({int_t} _vouch_a, {int_t} _vouch_b) {{\n\
+         \x20   if (_vouch_a == INT64_C(0) || _vouch_b == INT64_C(0)) {{\n\
+         \x20       return INT64_C(0);\n\
+         \x20   }}\n\
+         \x20   if (_vouch_a > INT64_C(0)) {{\n\
+         \x20       if (_vouch_b > INT64_C(0)) {{\n\
+         \x20           if (_vouch_a > INT64_MAX / _vouch_b) {{\n\
+         \x20               VOUCH_C11_TRAP();\n\
+         \x20               return INT64_C(0);\n\
+         \x20           }}\n\
+         \x20       }} else {{\n\
+         \x20           if (_vouch_b < INT64_MIN / _vouch_a) {{\n\
+         \x20               VOUCH_C11_TRAP();\n\
+         \x20               return INT64_C(0);\n\
+         \x20           }}\n\
+         \x20       }}\n\
+         \x20   }} else {{\n\
+         \x20       if (_vouch_b > INT64_C(0)) {{\n\
+         \x20           if (_vouch_a < INT64_MIN / _vouch_b) {{\n\
+         \x20               VOUCH_C11_TRAP();\n\
+         \x20               return INT64_C(0);\n\
+         \x20           }}\n\
+         \x20       }} else {{\n\
+         \x20           if (_vouch_a == INT64_MIN || _vouch_b == INT64_MIN || _vouch_a < INT64_MAX / _vouch_b) {{\n\
+         \x20               VOUCH_C11_TRAP();\n\
+         \x20               return INT64_C(0);\n\
+         \x20           }}\n\
+         \x20       }}\n\
+         \x20   }}\n\
+         \x20   return _vouch_a * _vouch_b;\n\
+         }}\n"
+    );
+    let _ = writeln!(
+        out,
+        "VOUCH_C11_UNUSED static inline {int_t} {p_lo}_i64_checked_div({int_t} _vouch_a, {int_t} _vouch_b) {{\n\
+         \x20   if (_vouch_b == INT64_C(0) || (_vouch_a == INT64_MIN && _vouch_b == (-INT64_C(1)))) {{\n\
+         \x20       VOUCH_C11_TRAP();\n\
+         \x20       return INT64_C(0);\n\
+         \x20   }}\n\
+         \x20   return _vouch_a / _vouch_b;\n\
+         }}\n"
+    );
+    let _ = writeln!(
+        out,
+        "VOUCH_C11_UNUSED static inline {int_t} {p_lo}_i64_checked_rem({int_t} _vouch_a, {int_t} _vouch_b) {{\n\
+         \x20   if (_vouch_b == INT64_C(0) || (_vouch_a == INT64_MIN && _vouch_b == (-INT64_C(1)))) {{\n\
+         \x20       VOUCH_C11_TRAP();\n\
+         \x20       return INT64_C(0);\n\
+         \x20   }}\n\
+         \x20   return _vouch_a % _vouch_b;\n\
+         }}\n"
+    );
+    let _ = writeln!(
+        out,
+        "VOUCH_C11_UNUSED static inline {int_t} {p_lo}_i64_checked_neg({int_t} _vouch_a) {{\n\
+         \x20   if (_vouch_a == INT64_MIN) {{\n\
+         \x20       VOUCH_C11_TRAP();\n\
+         \x20       return INT64_C(0);\n\
+         \x20   }}\n\
+         \x20   return -_vouch_a;\n\
+         }}"
+    );
+    let _ = writeln!(out, "#endif\n");
+}
+
 // ---------------------------------------------------------------------------
 // Function-level destination-driven ISO C11 emitter
 // ---------------------------------------------------------------------------
@@ -1757,12 +2337,49 @@ enum LoweredVal {
     Diverged,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BindingKind {
+    Val { mutable: bool },
+    ConstPtr,
+    MutPtr,
+}
+
+impl BindingKind {
+    fn is_ptr(self) -> bool {
+        matches!(self, Self::ConstPtr | Self::MutPtr)
+    }
+
+    fn is_mutable(self) -> bool {
+        matches!(self, Self::Val { mutable: true } | Self::MutPtr)
+    }
+}
+
 #[derive(Debug, Clone)]
 struct VarBinding {
     c_name: String,
     ty: VirType,
-    is_ptr: bool,
-    mutable: bool,
+    kind: BindingKind,
+}
+
+#[derive(Debug, Clone)]
+struct SliceRef {
+    /// Either `"<ptr>->"` or `"<val>."` so `.len` and `.data` never have C precedence hazards.
+    access_prefix: String,
+    elem_ty: VirType,
+}
+
+impl SliceRef {
+    fn len_expr(&self) -> String {
+        format!("{}len", self.access_prefix)
+    }
+
+    fn data_expr(&self) -> String {
+        format!("{}data", self.access_prefix)
+    }
+
+    fn data_at(&self, idx: &str) -> String {
+        format!("{}data[{idx}]", self.access_prefix)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1819,6 +2436,7 @@ struct FnEmitter<'a> {
     used_locals: BTreeSet<String>,
     next_tmp: usize,
     next_match: usize,
+    next_loop: usize,
     lines: Vec<String>,
 }
 
@@ -1828,13 +2446,19 @@ impl<'a> FnEmitter<'a> {
         let disambig = disambiguate_member_names(func.params.iter().map(|p| p.name.as_str()));
         for (p, cname_part) in func.params.iter().zip(disambig) {
             let c_name = format!("_vouch_p_{cname_part}");
+            let kind = match effective_c11_param_mode(&p.ty, p.mode)
+                .expect("validated parameter pass mode")
+            {
+                C11ParamMode::Val => BindingKind::Val { mutable: false },
+                C11ParamMode::ConstPtr => BindingKind::ConstPtr,
+                C11ParamMode::MutPtr => BindingKind::MutPtr,
+            };
             root_scope.insert(
                 p.name.clone(),
                 VarBinding {
                     c_name,
                     ty: normalize_vir_type(&p.ty),
-                    is_ptr: p.mode == VirPassMode::ByRef,
-                    mutable: false,
+                    kind,
                 },
             );
         }
@@ -1845,6 +2469,7 @@ impl<'a> FnEmitter<'a> {
             used_locals: BTreeSet::new(),
             next_tmp: 0,
             next_match: 0,
+            next_loop: 0,
             lines: Vec::new(),
         }
     }
@@ -1868,6 +2493,12 @@ impl<'a> FnEmitter<'a> {
         let id = self.next_match;
         self.next_match += 1;
         format!("_vouch_m{id}")
+    }
+
+    fn alloc_loop_idx(&mut self) -> String {
+        let id = self.next_loop;
+        self.next_loop += 1;
+        format!("_vouch_i{id}")
     }
 
     fn alloc_local_name(&mut self, raw: &str) -> String {
@@ -1904,7 +2535,7 @@ impl<'a> FnEmitter<'a> {
         let mut unused_val_params = Vec::new();
         for p in &self.func.params {
             let binding = self.lookup_var(&p.name)?;
-            if binding.is_ptr {
+            if binding.kind.is_ptr() {
                 ptr_checks.push(format!("{} == NULL", binding.c_name));
             } else if !expr_reads_var(&self.func.body, &p.name) {
                 unused_val_params.push(binding.c_name);
@@ -1946,6 +2577,8 @@ impl<'a> FnEmitter<'a> {
             VirExpr::Unit => Ok(ExprTy::Known(VirType::Unit)),
             VirExpr::BoolLit(_) => Ok(ExprTy::Known(VirType::Bool)),
             VirExpr::U64Lit(_) => Ok(ExprTy::Known(VirType::u64())),
+            VirExpr::IntLit(_) => Ok(ExprTy::Known(VirType::big_int())),
+            VirExpr::I64Lit(_) => Ok(ExprTy::Known(VirType::i64())),
             VirExpr::Var(name) => {
                 for frame in scopes.iter().rev() {
                     if let Some(ty) = frame.get(name) {
@@ -1956,11 +2589,28 @@ impl<'a> FnEmitter<'a> {
                     detail: format!("unbound var '{name}' during type inference"),
                 })
             }
-            VirExpr::Unary { expr, .. } => match self.infer_expr_ty_in(expr, scopes)? {
-                ExprTy::Never => Ok(ExprTy::Never),
-                ExprTy::Known(_) => Ok(ExprTy::Known(VirType::Bool)),
-            },
-            VirExpr::Binary { op, lhs, rhs, .. } => {
+            VirExpr::Unary {
+                op,
+                operand_ty,
+                expr,
+            } => {
+                if is_folded_i64_min_neg(*op, operand_ty, expr) {
+                    return Ok(ExprTy::Known(normalize_vir_type(operand_ty)));
+                }
+                match self.infer_expr_ty_in(expr, scopes)? {
+                    ExprTy::Never => Ok(ExprTy::Never),
+                    ExprTy::Known(_) => match op {
+                        VirUnaryOp::Not => Ok(ExprTy::Known(VirType::Bool)),
+                        VirUnaryOp::Neg => Ok(ExprTy::Known(normalize_vir_type(operand_ty))),
+                    },
+                }
+            }
+            VirExpr::Binary {
+                op,
+                operand_ty,
+                lhs,
+                rhs,
+            } => {
                 let lt = self.infer_expr_ty_in(lhs, scopes)?;
                 if matches!(lt, ExprTy::Never) {
                     return Ok(ExprTy::Never);
@@ -1976,7 +2626,7 @@ impl<'a> FnEmitter<'a> {
                         if matches!(rt, ExprTy::Never) {
                             Ok(ExprTy::Never)
                         } else {
-                            Ok(ExprTy::Known(VirType::u64()))
+                            Ok(ExprTy::Known(normalize_vir_type(operand_ty)))
                         }
                     }
                     _ => {
@@ -2016,6 +2666,51 @@ impl<'a> FnEmitter<'a> {
             VirExpr::OptionNone { elem_ty } => Ok(ExprTy::Known(VirType::Option(Box::new(
                 normalize_vir_type(elem_ty),
             )))),
+            VirExpr::ListLit { elem_ty, .. } => Ok(ExprTy::Known(VirType::List(Box::new(
+                normalize_vir_type(elem_ty),
+            )))),
+            VirExpr::ContainerOp(op) => match op {
+                VirContainerOp::ListLen(list) => match self.infer_expr_ty_in(list, scopes)? {
+                    ExprTy::Never => Ok(ExprTy::Never),
+                    ExprTy::Known(_) => Ok(ExprTy::Known(VirType::big_int())),
+                },
+                VirContainerOp::ListIsEmpty(list) => match self.infer_expr_ty_in(list, scopes)? {
+                    ExprTy::Never => Ok(ExprTy::Never),
+                    ExprTy::Known(_) => Ok(ExprTy::Known(VirType::Bool)),
+                },
+                VirContainerOp::ListGet { list, index } => {
+                    let lt = self.infer_expr_ty_in(list, scopes)?;
+                    let it = self.infer_expr_ty_in(index, scopes)?;
+                    match (lt, it) {
+                        (ExprTy::Never, _) | (_, ExprTy::Never) => Ok(ExprTy::Never),
+                        (ExprTy::Known(VirType::List(elem)), _) => {
+                            Ok(ExprTy::Known(VirType::Option(elem)))
+                        }
+                        (ExprTy::Known(other), _) => Err(C11CodegenError::InternalInvariant {
+                            detail: format!("ListGet on non-List {other:?}"),
+                        }),
+                    }
+                }
+                VirContainerOp::ListContains { list, elem } => {
+                    let lt = self.infer_expr_ty_in(list, scopes)?;
+                    let et = self.infer_expr_ty_in(elem, scopes)?;
+                    if matches!(lt, ExprTy::Never) || matches!(et, ExprTy::Never) {
+                        Ok(ExprTy::Never)
+                    } else {
+                        Ok(ExprTy::Known(VirType::Bool))
+                    }
+                }
+                VirContainerOp::ListSumInt(list) => match self.infer_expr_ty_in(list, scopes)? {
+                    ExprTy::Never => Ok(ExprTy::Never),
+                    ExprTy::Known(VirType::List(elem)) => Ok(ExprTy::Known(*elem)),
+                    ExprTy::Known(other) => Err(C11CodegenError::InternalInvariant {
+                        detail: format!("ListSumInt on non-List {other:?}"),
+                    }),
+                },
+                other => Err(C11CodegenError::InternalInvariant {
+                    detail: format!("unexpected unvalidated ContainerOp {other:?}"),
+                }),
+            },
             VirExpr::StructLit {
                 struct_name,
                 fields,
@@ -2130,6 +2825,16 @@ impl<'a> FnEmitter<'a> {
                                 break;
                             }
                         }
+                        VirStmt::ForList { list, .. } => {
+                            if matches!(self.infer_expr_ty_in(list, scopes)?, ExprTy::Never) {
+                                diverged = true;
+                                break;
+                            }
+                        }
+                        VirStmt::Break | VirStmt::Continue => {
+                            diverged = true;
+                            break;
+                        }
                         _ => {}
                     }
                 }
@@ -2230,10 +2935,10 @@ impl<'a> FnEmitter<'a> {
         match expr {
             VirExpr::Var(name) => {
                 let b = self.lookup_var(name)?;
-                if b.mutable && !allow_mut {
+                if b.kind.is_mutable() && !allow_mut {
                     return Ok(None);
                 }
-                if b.is_ptr {
+                if b.kind.is_ptr() {
                     Ok(Some(PlaceInfo {
                         val_expr: format!("(*{})", b.c_name),
                         ptr_expr: b.c_name,
@@ -2344,14 +3049,24 @@ impl<'a> FnEmitter<'a> {
             VirExpr::Unit
             | VirExpr::BoolLit(_)
             | VirExpr::U64Lit(_)
+            | VirExpr::IntLit(_)
+            | VirExpr::I64Lit(_)
             | VirExpr::OptionNone { .. } => true,
-            VirExpr::Var(name) => self.lookup_var(name).is_ok_and(|b| !b.mutable),
+            VirExpr::ListLit { items, .. } => items.is_empty(),
+            VirExpr::Var(name) => self.lookup_var(name).is_ok_and(|b| !b.kind.is_mutable()),
+            VirExpr::Unary {
+                op,
+                operand_ty,
+                expr: base,
+            } => match op {
+                VirUnaryOp::Not => self.expr_is_pure_immutable(base),
+                VirUnaryOp::Neg => is_folded_i64_min_neg(*op, operand_ty, base),
+            },
             VirExpr::FieldAccess { base, .. }
             | VirExpr::TupleProj { tuple: base, .. }
             | VirExpr::OptionSome(base)
             | VirExpr::CheckedFromProved { expr: base, .. }
-            | VirExpr::CheckedValue { expr: base, .. }
-            | VirExpr::Unary { expr: base, .. } => self.expr_is_pure_immutable(base),
+            | VirExpr::CheckedValue { expr: base, .. } => self.expr_is_pure_immutable(base),
             VirExpr::TupleLit(items) => items.iter().all(|e| self.expr_is_pure_immutable(e)),
             VirExpr::StructLit { fields, .. } => {
                 fields.iter().all(|(_, e)| self.expr_is_pure_immutable(e))
@@ -2368,12 +3083,16 @@ impl<'a> FnEmitter<'a> {
             VirExpr::If { .. }
             | VirExpr::Match { .. }
             | VirExpr::Block { .. }
-            | VirExpr::Return(_) => true,
+            | VirExpr::Return(_)
+            | VirExpr::ContainerOp(_) => true,
             VirExpr::Unit
             | VirExpr::BoolLit(_)
             | VirExpr::U64Lit(_)
+            | VirExpr::IntLit(_)
+            | VirExpr::I64Lit(_)
             | VirExpr::Var(_)
             | VirExpr::OptionNone { .. } => false,
+            VirExpr::ListLit { items, .. } => !items.is_empty(),
             VirExpr::Unary { expr, .. }
             | VirExpr::TupleProj { tuple: expr, .. }
             | VirExpr::OptionSome(expr)
@@ -2382,7 +3101,7 @@ impl<'a> FnEmitter<'a> {
             | VirExpr::CheckedValue { expr, .. } => self.expr_may_emit_stmts_or_assign(expr),
             VirExpr::CheckedCheck { inner_ty, expr, .. } => {
                 self.expr_may_emit_stmts_or_assign(expr)
-                    || (!inner_ty.is_copy_scalar()
+                    || (!is_c11_scalar(inner_ty)
                         && self
                             .as_borrowable_place(expr, true)
                             .ok()
@@ -2400,15 +3119,23 @@ impl<'a> FnEmitter<'a> {
                 {
                     return true;
                 }
-                if matches!(op, VirBinOp::Eq | VirBinOp::Ne)
-                    && !matches!(
+                if matches!(op, VirBinOp::Eq | VirBinOp::Ne) {
+                    if matches!(operand_ty, VirType::List(_)) {
+                        return true;
+                    }
+                    if !matches!(
                         operand_ty,
-                        VirType::Bool | VirType::Int(VirIntRepr::CheckedU64)
-                    )
-                {
-                    let l_place = self.as_borrowable_place(lhs, true).ok().flatten().is_some();
-                    let r_place = self.as_borrowable_place(rhs, true).ok().flatten().is_some();
-                    return !l_place || !r_place;
+                        VirType::Bool
+                            | VirType::Int(
+                                VirIntRepr::CheckedU64
+                                    | VirIntRepr::BigInt
+                                    | VirIntRepr::CheckedI64
+                            )
+                    ) {
+                        let l_place = self.as_borrowable_place(lhs, true).ok().flatten().is_some();
+                        let r_place = self.as_borrowable_place(rhs, true).ok().flatten().is_some();
+                        return !l_place || !r_place;
+                    }
                 }
                 false
             }
@@ -2419,15 +3146,22 @@ impl<'a> FnEmitter<'a> {
             VirExpr::EnumVariant { payload, .. } => payload
                 .as_deref()
                 .is_some_and(|p| self.expr_may_emit_stmts_or_assign(p)),
-            VirExpr::Call { args, .. } => args.iter().any(|a| {
-                self.expr_may_emit_stmts_or_assign(&a.expr)
-                    || (a.pass_mode == VirPassMode::ByRef
-                        && self
-                            .as_borrowable_place(&a.expr, true)
-                            .ok()
-                            .flatten()
-                            .is_none())
-            }),
+            VirExpr::Call { callee, args } => {
+                let callee_params = self.ctx.fn_sigs.get(callee.as_str()).map(|f| &f.params);
+                args.iter().enumerate().any(|(i, a)| {
+                    a.is_inout
+                        || a.pass_mode.is_mut_inout()
+                        || self.expr_may_emit_stmts_or_assign(&a.expr)
+                        || callee_params.and_then(|ps| ps.get(i)).is_some_and(|p| {
+                            effective_c11_param_mode(&p.ty, p.mode) == Some(C11ParamMode::ConstPtr)
+                                && self
+                                    .as_borrowable_place(&a.expr, true)
+                                    .ok()
+                                    .flatten()
+                                    .is_none()
+                        })
+                })
+            }
             _ => true,
         }
     }
@@ -2485,6 +3219,32 @@ impl<'a> FnEmitter<'a> {
         indent: usize,
     ) -> Result<bool, C11CodegenError> {
         self.scopes.push(BTreeMap::new());
+        let mut diverged = self.lower_stmt_sequence(stmts, tail, indent)?;
+
+        if !diverged {
+            if let Some(tail_expr) = tail {
+                diverged = self.lower_expr_to_dest(tail_expr, dest, indent)?;
+            } else {
+                match dest {
+                    Dest::Discard => {}
+                    Dest::Return | Dest::Assign(_) => {
+                        let unit = self.ctx.unit_lit_expr()?;
+                        self.emit_dest_write(dest, &unit, indent);
+                    }
+                }
+            }
+        }
+
+        self.scopes.pop();
+        Ok(diverged)
+    }
+
+    fn lower_stmt_sequence(
+        &mut self,
+        stmts: &[VirStmt],
+        tail: Option<&VirExpr>,
+        indent: usize,
+    ) -> Result<bool, C11CodegenError> {
         let mut diverged = false;
 
         for (idx, stmt) in stmts.iter().enumerate() {
@@ -2550,8 +3310,7 @@ impl<'a> FnEmitter<'a> {
                         VarBinding {
                             c_name: c_name.clone(),
                             ty: norm_ty,
-                            is_ptr: false,
-                            mutable: *mutable,
+                            kind: BindingKind::Val { mutable: *mutable },
                         },
                     );
 
@@ -2561,10 +3320,42 @@ impl<'a> FnEmitter<'a> {
                 }
                 VirStmt::Assign { target, value } => {
                     let binding = self.lookup_var(target)?;
-                    if self.lower_expr_to_dest(value, &Dest::Assign(binding.c_name), indent)? {
+                    let assign_lhs = match binding.kind {
+                        BindingKind::Val { mutable: true } => binding.c_name,
+                        BindingKind::MutPtr => format!("(*{})", binding.c_name),
+                        _ => {
+                            return Err(C11CodegenError::InternalInvariant {
+                                detail: format!(
+                                    "assignment to non-mutable variable '{target}' in '{}'",
+                                    self.func.name
+                                ),
+                            });
+                        }
+                    };
+                    if self.lower_expr_to_dest(value, &Dest::Assign(assign_lhs), indent)? {
                         diverged = true;
                         break;
                     }
+                }
+                VirStmt::ForList {
+                    elem_pat,
+                    list,
+                    body,
+                } => {
+                    if self.lower_for_list(elem_pat, list, body, indent)? {
+                        diverged = true;
+                        break;
+                    }
+                }
+                VirStmt::Break => {
+                    self.push_line(indent, "break;");
+                    diverged = true;
+                    break;
+                }
+                VirStmt::Continue => {
+                    self.push_line(indent, "continue;");
+                    diverged = true;
+                    break;
                 }
                 VirStmt::Expr(e) => {
                     if self.lower_expr_to_dest(e, &Dest::Discard, indent)? {
@@ -2573,7 +3364,6 @@ impl<'a> FnEmitter<'a> {
                     }
                 }
                 other => {
-                    self.scopes.pop();
                     return Err(C11CodegenError::InternalInvariant {
                         detail: format!("unexpected unvalidated stmt {other:?}"),
                     });
@@ -2581,22 +3371,215 @@ impl<'a> FnEmitter<'a> {
             }
         }
 
-        if !diverged {
-            if let Some(tail_expr) = tail {
-                diverged = self.lower_expr_to_dest(tail_expr, dest, indent)?;
-            } else {
-                match dest {
-                    Dest::Discard => {}
-                    Dest::Return | Dest::Assign(_) => {
-                        let unit = self.ctx.unit_lit_expr()?;
-                        self.emit_dest_write(dest, &unit, indent);
-                    }
-                }
-            }
-        }
-
-        self.scopes.pop();
         Ok(diverged)
+    }
+
+    fn lower_slice_to_ref(
+        &mut self,
+        expr: &VirExpr,
+        indent: usize,
+    ) -> Result<Option<SliceRef>, C11CodegenError> {
+        let ExprTy::Known(list_ty) = self.infer_expr_ty(expr)? else {
+            let _ = self.lower_expr_to_dest(expr, &Dest::Discard, indent)?;
+            return Ok(None);
+        };
+        let VirType::List(elem_ty) = list_ty.clone() else {
+            return Err(C11CodegenError::InternalInvariant {
+                detail: format!("expected List type for slice op, found {list_ty:?}"),
+            });
+        };
+        if let Some(place) = self.as_borrowable_place(expr, false)? {
+            if place.is_direct_ptr {
+                return Ok(Some(SliceRef {
+                    access_prefix: format!("{}->", place.ptr_expr),
+                    elem_ty: *elem_ty,
+                }));
+            }
+            if matches!(expr, VirExpr::Var(_)) {
+                return Ok(Some(SliceRef {
+                    access_prefix: format!("{}.", place.val_expr),
+                    elem_ty: *elem_ty,
+                }));
+            }
+            let c_ty = self.ctx.c_type(&list_ty)?;
+            let tmp = self.alloc_tmp();
+            self.push_line(indent, format!("const {c_ty} *{tmp} = {};", place.ptr_expr));
+            return Ok(Some(SliceRef {
+                access_prefix: format!("{tmp}->"),
+                elem_ty: *elem_ty,
+            }));
+        }
+        let val = match self.lower_expr_to_val(expr, indent)? {
+            LoweredVal::Diverged => return Ok(None),
+            LoweredVal::Expr(v) => v,
+        };
+        let c_ty = self.ctx.c_type(&list_ty)?;
+        let tmp = self.alloc_tmp();
+        self.push_line(indent, format!("const {c_ty} {tmp} = {val};"));
+        Ok(Some(SliceRef {
+            access_prefix: format!("{tmp}."),
+            elem_ty: *elem_ty,
+        }))
+    }
+
+    fn lower_for_list(
+        &mut self,
+        elem_pat: &VirPattern,
+        list: &VirExpr,
+        body: &[VirStmt],
+        indent: usize,
+    ) -> Result<bool, C11CodegenError> {
+        let Some(sref) = self.lower_slice_to_ref(list, indent)? else {
+            return Ok(true);
+        };
+        let idx_var = self.alloc_loop_idx();
+        let len_e = sref.len_expr();
+        let data_e = sref.data_expr();
+
+        self.push_line(
+            indent,
+            format!("if ({len_e} > (size_t)0u && {data_e} == NULL) {{"),
+        );
+        self.push_line(indent + 1, "VOUCH_C11_TRAP();");
+        self.push_line(indent, "} else {");
+        self.push_line(
+            indent + 1,
+            format!("for (size_t {idx_var} = (size_t)0u; {idx_var} < {len_e}; ++{idx_var}) {{"),
+        );
+
+        let elem_val = sref.data_at(&idx_var);
+        let elem_path = ScrutPath {
+            ptr_expr: format!("&{elem_val}"),
+            val_expr: elem_val,
+            is_direct_ptr: false,
+        };
+        let conds = self.build_pattern_conds(elem_pat, &elem_path, &sref.elem_ty)?;
+        let body_indent = if conds.is_empty() {
+            indent + 2
+        } else {
+            self.push_line(
+                indent + 2,
+                format!("if ({}) {{", format_conjunction(&conds)),
+            );
+            indent + 3
+        };
+
+        self.scopes.push(BTreeMap::new());
+        self.emit_for_pattern_bindings(elem_pat, &elem_path, &sref.elem_ty, body, body_indent)?;
+        let _ = self.lower_stmt_sequence(body, None, body_indent)?;
+        self.scopes.pop();
+
+        if !conds.is_empty() {
+            self.push_line(indent + 2, "}");
+        }
+        self.push_line(indent + 1, "}");
+        self.push_line(indent, "}");
+        Ok(false)
+    }
+
+    fn emit_for_pattern_bindings(
+        &mut self,
+        pat: &VirPattern,
+        path: &ScrutPath,
+        elem_ty: &VirType,
+        body: &[VirStmt],
+        indent: usize,
+    ) -> Result<(), C11CodegenError> {
+        match pat {
+            VirPattern::Wildcard
+            | VirPattern::BoolLit(_)
+            | VirPattern::IntLit(_)
+            | VirPattern::U64Lit(_)
+            | VirPattern::I64Lit(_)
+            | VirPattern::OptionNone => Ok(()),
+            VirPattern::Bind(name) => {
+                if name == "_" {
+                    return Ok(());
+                }
+                let norm_ty = normalize_vir_type(elem_ty);
+                let c_ty = self.ctx.c_type(&norm_ty)?;
+                let c_local = self.alloc_local_name(name);
+                let kind = if is_c11_scalar(&norm_ty) {
+                    self.push_line(
+                        indent,
+                        format!("const {c_ty} {c_local} = {};", path.val_expr),
+                    );
+                    BindingKind::Val { mutable: false }
+                } else {
+                    self.push_line(
+                        indent,
+                        format!("const {c_ty} *{c_local} = {};", path.ptr_expr),
+                    );
+                    BindingKind::ConstPtr
+                };
+                self.scopes.last_mut().expect("loop scope").insert(
+                    name.clone(),
+                    VarBinding {
+                        c_name: c_local.clone(),
+                        ty: norm_ty,
+                        kind,
+                    },
+                );
+                if !stmts_and_tail_read_var(body, None, name) {
+                    self.push_line(indent, format!("(void){c_local};"));
+                }
+                Ok(())
+            }
+            VirPattern::Tuple(pats) => {
+                if pats.is_empty() {
+                    return Ok(());
+                }
+                let VirType::Tuple(elem_tys) = elem_ty else {
+                    return Err(C11CodegenError::InternalInvariant {
+                        detail: format!("tuple pattern bind against {elem_ty:?}"),
+                    });
+                };
+                for (idx, (p, t)) in pats.iter().zip(elem_tys).enumerate() {
+                    let sub = path.member(&format!("f{idx}"));
+                    self.emit_for_pattern_bindings(p, &sub, t, body, indent)?;
+                }
+                Ok(())
+            }
+            VirPattern::OptionSome(inner_pat) => {
+                let VirType::Option(inner_ty) = elem_ty else {
+                    return Err(C11CodegenError::InternalInvariant {
+                        detail: format!("OptionSome bind against {elem_ty:?}"),
+                    });
+                };
+                let val_path = path.member("value");
+                self.emit_for_pattern_bindings(inner_pat, &val_path, inner_ty, body, indent)
+            }
+            VirPattern::EnumVariant {
+                enum_name,
+                variant_name,
+                payload,
+            } => {
+                if let Some(ppat) = payload {
+                    let eid = self.ctx.catalog.enum_id(enum_name).expect("validated enum");
+                    let edecl = self
+                        .ctx
+                        .module
+                        .find_enum(enum_name)
+                        .expect("validated enum");
+                    let einfo = &self.ctx.layout.enums[&eid];
+                    let vidx = edecl
+                        .variants
+                        .iter()
+                        .position(|(vn, _)| vn == variant_name)
+                        .expect("validated variant");
+                    let pty = edecl.variants[vidx].1.as_ref().expect("payload type");
+                    let mem = einfo.union_members[vidx]
+                        .as_deref()
+                        .expect("payload union member");
+                    let payload_path = path.member("data").member(mem);
+                    self.emit_for_pattern_bindings(ppat, &payload_path, pty, body, indent)?;
+                }
+                Ok(())
+            }
+            other => Err(C11CodegenError::InternalInvariant {
+                detail: format!("unexpected pattern {other:?}"),
+            }),
+        }
     }
 
     fn lower_if_to_dest(
@@ -3147,6 +4130,15 @@ impl<'a> FnEmitter<'a> {
                 out.push(format!("{} == UINT64_C({u})", path.val_expr));
                 Ok(())
             }
+            VirPattern::IntLit(s) => {
+                let v = parse_i64_str(s, &format!("pattern in '{}'", self.func.name))?;
+                out.push(format!("{} == {}", path.val_expr, format_i64_c_lit(v)));
+                Ok(())
+            }
+            VirPattern::I64Lit(v) => {
+                out.push(format!("{} == {}", path.val_expr, format_i64_c_lit(*v)));
+                Ok(())
+            }
             VirPattern::Tuple(pats) => {
                 if pats.is_empty() {
                     return Ok(());
@@ -3233,7 +4225,9 @@ impl<'a> FnEmitter<'a> {
         match pat {
             VirPattern::Wildcard
             | VirPattern::BoolLit(_)
+            | VirPattern::IntLit(_)
             | VirPattern::U64Lit(_)
+            | VirPattern::I64Lit(_)
             | VirPattern::OptionNone => Ok(()),
             VirPattern::Bind(name) => {
                 if name == "_" {
@@ -3242,25 +4236,25 @@ impl<'a> FnEmitter<'a> {
                 let norm_ty = normalize_vir_type(scrut_ty);
                 let c_ty = self.ctx.c_type(&norm_ty)?;
                 let c_local = self.alloc_local_name(name);
-                let is_ptr = !norm_ty.is_copy_scalar();
-                if is_ptr {
-                    self.push_line(
-                        indent,
-                        format!("const {c_ty} *{c_local} = {};", path.ptr_expr),
-                    );
-                } else {
+                let kind = if is_c11_scalar(&norm_ty) {
                     self.push_line(
                         indent,
                         format!("const {c_ty} {c_local} = {};", path.val_expr),
                     );
-                }
+                    BindingKind::Val { mutable: false }
+                } else {
+                    self.push_line(
+                        indent,
+                        format!("const {c_ty} *{c_local} = {};", path.ptr_expr),
+                    );
+                    BindingKind::ConstPtr
+                };
                 self.scopes.last_mut().expect("arm scope").insert(
                     name.clone(),
                     VarBinding {
                         c_name: c_local.clone(),
                         ty: norm_ty,
-                        is_ptr,
-                        mutable: false,
+                        kind,
                     },
                 );
                 let used =
@@ -3340,9 +4334,14 @@ impl<'a> FnEmitter<'a> {
                 if *b { "true" } else { "false" }.to_string(),
             )),
             VirExpr::U64Lit(u) => Ok(LoweredVal::Expr(format!("UINT64_C({u})"))),
+            VirExpr::IntLit(s) => {
+                let v = parse_i64_str(s, &format!("literal in '{}'", self.func.name))?;
+                Ok(LoweredVal::Expr(format_i64_c_lit(v)))
+            }
+            VirExpr::I64Lit(v) => Ok(LoweredVal::Expr(format_i64_c_lit(*v))),
             VirExpr::Var(name) => {
                 let b = self.lookup_var(name)?;
-                if b.is_ptr {
+                if b.kind.is_ptr() {
                     Ok(LoweredVal::Expr(format!("(*{})", b.c_name)))
                 } else {
                     Ok(LoweredVal::Expr(b.c_name))
@@ -3356,6 +4355,34 @@ impl<'a> FnEmitter<'a> {
                 LoweredVal::Diverged => Ok(LoweredVal::Diverged),
                 LoweredVal::Expr(v) => Ok(LoweredVal::Expr(format!("(bool)(!({v}))"))),
             },
+            VirExpr::Unary {
+                op: VirUnaryOp::Neg,
+                operand_ty,
+                expr: inner,
+            } => {
+                if is_folded_i64_min_neg(VirUnaryOp::Neg, operand_ty, inner) {
+                    return Ok(LoweredVal::Expr(format_i64_c_lit(i64::MIN)));
+                }
+                let p_lo = &self.ctx.prefix.lower;
+                match self.lower_expr_to_val(inner, indent)? {
+                    LoweredVal::Diverged => Ok(LoweredVal::Diverged),
+                    LoweredVal::Expr(v) => {
+                        Ok(LoweredVal::Expr(format!("{p_lo}_i64_checked_neg({v})")))
+                    }
+                }
+            }
+            VirExpr::ListLit { elem_ty, items } => {
+                debug_assert!(
+                    items.is_empty(),
+                    "non-empty ListLit rejected by pre-validator"
+                );
+                let list_ty = VirType::List(Box::new(normalize_vir_type(elem_ty)));
+                let c_ty = self.ctx.c_type(&list_ty)?;
+                Ok(LoweredVal::Expr(format!(
+                    "(({c_ty}){{ .data = NULL, .len = (size_t)0u }})"
+                )))
+            }
+            VirExpr::ContainerOp(op) => self.lower_container_op_to_val(op, indent),
             VirExpr::Binary {
                 op,
                 operand_ty,
@@ -3552,16 +4579,41 @@ impl<'a> FnEmitter<'a> {
                 let mut lowered_args = Vec::with_capacity(args.len());
 
                 for (idx, (arg, param)) in args.iter().zip(&callee_fn.params).enumerate() {
-                    let later_assign = args[idx + 1..]
-                        .iter()
-                        .any(|a| expr_contains_assign(&a.expr));
+                    let later_mut = args[idx + 1..].iter().any(|a| {
+                        a.is_inout || a.pass_mode.is_mut_inout() || expr_contains_assign(&a.expr)
+                    });
                     let later_stmts = args[idx + 1..]
                         .iter()
                         .any(|a| self.expr_may_emit_stmts_or_assign(&a.expr));
 
-                    match param.mode {
-                        VirPassMode::ByRef => {
-                            let allow_mut = !later_assign;
+                    match effective_c11_param_mode(&param.ty, param.mode)
+                        .expect("validated call param mode")
+                    {
+                        C11ParamMode::MutPtr => {
+                            let VirExpr::Var(vname) = &arg.expr else {
+                                return Err(C11CodegenError::InternalInvariant {
+                                    detail: format!(
+                                        "non-variable inout argument in call to '{callee}'"
+                                    ),
+                                });
+                            };
+                            let b = self.lookup_var(vname)?;
+                            match b.kind {
+                                BindingKind::MutPtr => lowered_args.push(b.c_name),
+                                BindingKind::Val { mutable: true } => {
+                                    lowered_args.push(format!("&{}", b.c_name))
+                                }
+                                _ => {
+                                    return Err(C11CodegenError::InternalInvariant {
+                                        detail: format!(
+                                            "immutable variable '{vname}' passed inout to '{callee}'"
+                                        ),
+                                    });
+                                }
+                            }
+                        }
+                        C11ParamMode::ConstPtr => {
+                            let allow_mut = !later_mut;
                             if let Some(place) = self.as_borrowable_place(&arg.expr, allow_mut)? {
                                 lowered_args.push(place.ptr_expr);
                             } else {
@@ -3576,12 +4628,12 @@ impl<'a> FnEmitter<'a> {
                                 lowered_args.push(format!("&{tmp}"));
                             }
                         }
-                        VirPassMode::ByVal => {
+                        C11ParamMode::Val => {
                             let val = match self.lower_expr_to_val(&arg.expr, indent)? {
                                 LoweredVal::Diverged => return Ok(LoweredVal::Diverged),
                                 LoweredVal::Expr(v) => v,
                             };
-                            if (later_assign && self.expr_reads_any_mut_var(&arg.expr))
+                            if (later_mut && self.expr_reads_any_mut_var(&arg.expr))
                                 || (later_stmts && !self.expr_is_pure_immutable(&arg.expr))
                             {
                                 let param_ty = normalize_vir_type(&param.ty);
@@ -3593,7 +4645,6 @@ impl<'a> FnEmitter<'a> {
                                 lowered_args.push(val);
                             }
                         }
-                        _ => unreachable!("validated pass mode"),
                     }
                 }
 
@@ -3608,8 +4659,9 @@ impl<'a> FnEmitter<'a> {
                 expr: inner,
             } => {
                 let norm_inner = normalize_vir_type(inner_ty);
-                let helper = &self.ctx.checked_check_fns[&(norm_inner.clone(), pred_fn.clone())];
-                let arg_str = if norm_inner.is_copy_scalar() {
+                let inner_val_ty = self.ctx.val_type(&norm_inner)?;
+                let helper = &self.ctx.checked_check_fns[&(inner_val_ty, pred_fn.clone())];
+                let arg_str = if is_c11_scalar(&norm_inner) {
                     match self.lower_expr_to_val(inner, indent)? {
                         LoweredVal::Diverged => return Ok(LoweredVal::Diverged),
                         LoweredVal::Expr(v) => v,
@@ -3689,6 +4741,225 @@ impl<'a> FnEmitter<'a> {
         }
     }
 
+    fn lower_container_op_to_val(
+        &mut self,
+        op: &VirContainerOp,
+        indent: usize,
+    ) -> Result<LoweredVal, C11CodegenError> {
+        let p_lo = &self.ctx.prefix.lower;
+        match op {
+            VirContainerOp::ListLen(list) => {
+                let Some(sref) = self.lower_slice_to_ref(list, indent)? else {
+                    return Ok(LoweredVal::Diverged);
+                };
+                let int_c_ty = self.ctx.c_type(&VirType::big_int())?;
+                let tmp = self.alloc_tmp();
+                let len_e = sref.len_expr();
+                self.push_line(indent, format!("{int_c_ty} {tmp} = INT64_C(0);"));
+                self.push_line(
+                    indent,
+                    format!("if ((uint64_t)({len_e}) > (uint64_t)INT64_MAX) {{"),
+                );
+                self.push_line(indent + 1, "VOUCH_C11_TRAP();");
+                self.push_line(indent, "} else {");
+                self.push_line(indent + 1, format!("{tmp} = ({int_c_ty})({len_e});"));
+                self.push_line(indent, "}");
+                Ok(LoweredVal::Expr(tmp))
+            }
+            VirContainerOp::ListIsEmpty(list) => {
+                let Some(sref) = self.lower_slice_to_ref(list, indent)? else {
+                    return Ok(LoweredVal::Diverged);
+                };
+                let len_e = sref.len_expr();
+                Ok(LoweredVal::Expr(format!("(bool)({len_e} == (size_t)0u)")))
+            }
+            VirContainerOp::ListGet { list, index } => {
+                if matches!(self.infer_expr_ty(list)?, ExprTy::Never) {
+                    let _ = self.lower_expr_to_dest(list, &Dest::Discard, indent)?;
+                    return Ok(LoweredVal::Diverged);
+                }
+                if matches!(self.infer_expr_ty(index)?, ExprTy::Never) {
+                    let _ = self.lower_expr_to_dest(list, &Dest::Discard, indent)?;
+                    let _ = self.lower_expr_to_dest(index, &Dest::Discard, indent)?;
+                    return Ok(LoweredVal::Diverged);
+                }
+                let Some(sref) = self.lower_slice_to_ref(list, indent)? else {
+                    return Ok(LoweredVal::Diverged);
+                };
+                let idx_val = match self.lower_expr_to_val(index, indent)? {
+                    LoweredVal::Diverged => return Ok(LoweredVal::Diverged),
+                    LoweredVal::Expr(v) => v,
+                };
+                let int_c_ty = self.ctx.c_type(&VirType::big_int())?;
+                let opt_ty = VirType::Option(Box::new(sref.elem_ty.clone()));
+                let opt_c_ty = self.ctx.c_type(&opt_ty)?;
+                let zero_elem = self.ctx.zero_init_brace(&sref.elem_ty)?;
+                let idx_tmp = self.alloc_tmp();
+                let res_tmp = self.alloc_tmp();
+                let len_e = sref.len_expr();
+                let data_e = sref.data_expr();
+                let elem_at = sref.data_at(&format!("(size_t){idx_tmp}"));
+
+                self.push_line(indent, format!("const {int_c_ty} {idx_tmp} = {idx_val};"));
+                self.push_line(
+                    indent,
+                    format!(
+                        "{opt_c_ty} {res_tmp} = (({opt_c_ty}){{ .is_some = false, .value = {zero_elem} }});"
+                    ),
+                );
+                self.push_line(
+                    indent,
+                    format!(
+                        "if ({idx_tmp} >= INT64_C(0) && (uint64_t){idx_tmp} < (uint64_t)({len_e})) {{"
+                    ),
+                );
+                self.push_line(indent + 1, format!("if ({data_e} == NULL) {{"));
+                self.push_line(indent + 2, "VOUCH_C11_TRAP();");
+                self.push_line(indent + 1, "} else {");
+                self.push_line(
+                    indent + 2,
+                    format!("{res_tmp} = (({opt_c_ty}){{ .is_some = true, .value = {elem_at} }});"),
+                );
+                self.push_line(indent + 1, "}");
+                self.push_line(indent, "}");
+                Ok(LoweredVal::Expr(res_tmp))
+            }
+            VirContainerOp::ListContains { list, elem } => {
+                if matches!(self.infer_expr_ty(list)?, ExprTy::Never) {
+                    let _ = self.lower_expr_to_dest(list, &Dest::Discard, indent)?;
+                    return Ok(LoweredVal::Diverged);
+                }
+                if matches!(self.infer_expr_ty(elem)?, ExprTy::Never) {
+                    let _ = self.lower_expr_to_dest(list, &Dest::Discard, indent)?;
+                    let _ = self.lower_expr_to_dest(elem, &Dest::Discard, indent)?;
+                    return Ok(LoweredVal::Diverged);
+                }
+                let Some(sref) = self.lower_slice_to_ref(list, indent)? else {
+                    return Ok(LoweredVal::Diverged);
+                };
+                let is_prim_eq = matches!(
+                    sref.elem_ty,
+                    VirType::Bool
+                        | VirType::Int(
+                            VirIntRepr::CheckedU64 | VirIntRepr::BigInt | VirIntRepr::CheckedI64
+                        )
+                );
+                let needle_expr = if is_prim_eq {
+                    let ev = match self.lower_expr_to_val(elem, indent)? {
+                        LoweredVal::Diverged => return Ok(LoweredVal::Diverged),
+                        LoweredVal::Expr(v) => v,
+                    };
+                    let elem_c_ty = self.ctx.c_type(&sref.elem_ty)?;
+                    let tmp = self.alloc_tmp();
+                    self.push_line(indent, format!("const {elem_c_ty} {tmp} = {ev};"));
+                    tmp
+                } else if let Some(place) = self.as_borrowable_place(elem, true)? {
+                    place.ptr_expr
+                } else {
+                    let ev = match self.lower_expr_to_val(elem, indent)? {
+                        LoweredVal::Diverged => return Ok(LoweredVal::Diverged),
+                        LoweredVal::Expr(v) => v,
+                    };
+                    let elem_c_ty = self.ctx.c_type(&sref.elem_ty)?;
+                    let tmp = self.alloc_tmp();
+                    self.push_line(indent, format!("const {elem_c_ty} {tmp} = {ev};"));
+                    format!("&{tmp}")
+                };
+
+                let found = self.alloc_tmp();
+                let idx_var = self.alloc_loop_idx();
+                let len_e = sref.len_expr();
+                let data_e = sref.data_expr();
+                let elem_at = sref.data_at(&idx_var);
+
+                self.push_line(indent, format!("bool {found} = false;"));
+                self.push_line(
+                    indent,
+                    format!("if ({len_e} > (size_t)0u && {data_e} == NULL) {{"),
+                );
+                self.push_line(indent + 1, "VOUCH_C11_TRAP();");
+                self.push_line(indent, "} else {");
+                self.push_line(
+                    indent + 1,
+                    format!(
+                        "for (size_t {idx_var} = (size_t)0u; {idx_var} < {len_e}; ++{idx_var}) {{"
+                    ),
+                );
+                if is_prim_eq {
+                    self.push_line(indent + 2, format!("if ({elem_at} == {needle_expr}) {{"));
+                    self.push_line(indent + 3, format!("{found} = true;"));
+                    self.push_line(indent + 3, "break;");
+                    self.push_line(indent + 2, "}");
+                } else {
+                    let eq_fn = self.ctx.eq_fn(&sref.elem_ty)?;
+                    if matches!(sref.elem_ty, VirType::List(_)) {
+                        self.push_line(
+                            indent + 2,
+                            format!(
+                                "if (({elem_at}.len > (size_t)0u && {elem_at}.data == NULL) || (({needle_expr})->len > (size_t)0u && ({needle_expr})->data == NULL)) {{"
+                            ),
+                        );
+                        self.push_line(indent + 3, "VOUCH_C11_TRAP();");
+                        self.push_line(indent + 3, "break;");
+                        self.push_line(
+                            indent + 2,
+                            format!("}} else if ({eq_fn}(&{elem_at}, {needle_expr})) {{"),
+                        );
+                        self.push_line(indent + 3, format!("{found} = true;"));
+                        self.push_line(indent + 3, "break;");
+                        self.push_line(indent + 2, "}");
+                    } else {
+                        self.push_line(
+                            indent + 2,
+                            format!("if ({eq_fn}(&{elem_at}, {needle_expr})) {{"),
+                        );
+                        self.push_line(indent + 3, format!("{found} = true;"));
+                        self.push_line(indent + 3, "break;");
+                        self.push_line(indent + 2, "}");
+                    }
+                }
+                self.push_line(indent + 1, "}");
+                self.push_line(indent, "}");
+                Ok(LoweredVal::Expr(found))
+            }
+            VirContainerOp::ListSumInt(list) => {
+                let Some(sref) = self.lower_slice_to_ref(list, indent)? else {
+                    return Ok(LoweredVal::Diverged);
+                };
+                let int_c_ty = self.ctx.c_type(&VirType::big_int())?;
+                let sum_tmp = self.alloc_tmp();
+                let idx_var = self.alloc_loop_idx();
+                let len_e = sref.len_expr();
+                let data_e = sref.data_expr();
+                let elem_at = sref.data_at(&idx_var);
+
+                self.push_line(indent, format!("{int_c_ty} {sum_tmp} = INT64_C(0);"));
+                self.push_line(
+                    indent,
+                    format!("if ({len_e} > (size_t)0u && {data_e} == NULL) {{"),
+                );
+                self.push_line(indent + 1, "VOUCH_C11_TRAP();");
+                self.push_line(indent, "} else {");
+                self.push_line(
+                    indent + 1,
+                    format!(
+                        "for (size_t {idx_var} = (size_t)0u; {idx_var} < {len_e}; ++{idx_var}) {{"
+                    ),
+                );
+                self.push_line(
+                    indent + 2,
+                    format!("{sum_tmp} = {p_lo}_i64_checked_add({sum_tmp}, {elem_at});"),
+                );
+                self.push_line(indent + 1, "}");
+                self.push_line(indent, "}");
+                Ok(LoweredVal::Expr(sum_tmp))
+            }
+            other => Err(C11CodegenError::InternalInvariant {
+                detail: format!("unexpected unvalidated ContainerOp {other:?}"),
+            }),
+        }
+    }
+
     fn lower_binary_to_val(
         &mut self,
         op: VirBinOp,
@@ -3750,7 +5021,10 @@ impl<'a> FnEmitter<'a> {
         if matches!(op, VirBinOp::Eq | VirBinOp::Ne)
             && !matches!(
                 norm_op_ty,
-                VirType::Bool | VirType::Int(VirIntRepr::CheckedU64)
+                VirType::Bool
+                    | VirType::Int(
+                        VirIntRepr::CheckedU64 | VirIntRepr::BigInt | VirIntRepr::CheckedI64
+                    )
             )
         {
             let rhs_assign = expr_contains_assign(rhs);
@@ -3779,16 +5053,30 @@ impl<'a> FnEmitter<'a> {
                 format!("&{tmp}")
             };
             let eq_fn = self.ctx.eq_fn(&norm_op_ty)?;
-            return if op == VirBinOp::Eq {
-                Ok(LoweredVal::Expr(format!("{eq_fn}({lhs_ptr}, {rhs_ptr})")))
+            let call_expr = if op == VirBinOp::Eq {
+                format!("{eq_fn}({lhs_ptr}, {rhs_ptr})")
             } else {
-                Ok(LoweredVal::Expr(format!(
-                    "(bool)(!{eq_fn}({lhs_ptr}, {rhs_ptr}))"
-                )))
+                format!("(bool)(!{eq_fn}({lhs_ptr}, {rhs_ptr}))")
             };
+            if matches!(norm_op_ty, VirType::List(_)) {
+                let tmp = self.alloc_tmp();
+                self.push_line(indent, format!("bool {tmp} = false;"));
+                self.push_line(
+                    indent,
+                    format!(
+                        "if ((({lhs_ptr})->len > (size_t)0u && ({lhs_ptr})->data == NULL) || (({rhs_ptr})->len > (size_t)0u && ({rhs_ptr})->data == NULL)) {{"
+                    ),
+                );
+                self.push_line(indent + 1, "VOUCH_C11_TRAP();");
+                self.push_line(indent, "} else {");
+                self.push_line(indent + 1, format!("{tmp} = {call_expr};"));
+                self.push_line(indent, "}");
+                return Ok(LoweredVal::Expr(tmp));
+            }
+            return Ok(LoweredVal::Expr(call_expr));
         }
 
-        // Scalar binary operations (`CheckedU64` arithmetic/comparison, `Bool` `==`/`!=`).
+        // Scalar binary operations (`CheckedU64` / `Int` / `CheckedI64` arith & cmp, `Bool` `==`/`!=`).
         let rhs_assign = expr_contains_assign(rhs);
         let rhs_stmts = self.expr_may_emit_stmts_or_assign(rhs);
         let lhs_raw = match self.lower_expr_to_val(lhs, indent)? {
@@ -3810,12 +5098,16 @@ impl<'a> FnEmitter<'a> {
             LoweredVal::Expr(v) => v,
         };
 
+        let arith_kind = match norm_op_ty {
+            VirType::Int(VirIntRepr::BigInt | VirIntRepr::CheckedI64) => "i64",
+            _ => "u64",
+        };
         let out_expr = match op {
-            VirBinOp::Add => format!("{p_lo}_u64_checked_add({lhs_val}, {rhs_val})"),
-            VirBinOp::Sub => format!("{p_lo}_u64_checked_sub({lhs_val}, {rhs_val})"),
-            VirBinOp::Mul => format!("{p_lo}_u64_checked_mul({lhs_val}, {rhs_val})"),
-            VirBinOp::Div => format!("{p_lo}_u64_checked_div({lhs_val}, {rhs_val})"),
-            VirBinOp::Mod => format!("{p_lo}_u64_checked_rem({lhs_val}, {rhs_val})"),
+            VirBinOp::Add => format!("{p_lo}_{arith_kind}_checked_add({lhs_val}, {rhs_val})"),
+            VirBinOp::Sub => format!("{p_lo}_{arith_kind}_checked_sub({lhs_val}, {rhs_val})"),
+            VirBinOp::Mul => format!("{p_lo}_{arith_kind}_checked_mul({lhs_val}, {rhs_val})"),
+            VirBinOp::Div => format!("{p_lo}_{arith_kind}_checked_div({lhs_val}, {rhs_val})"),
+            VirBinOp::Mod => format!("{p_lo}_{arith_kind}_checked_rem({lhs_val}, {rhs_val})"),
             VirBinOp::Eq => format!("(bool)(({lhs_val}) == ({rhs_val}))"),
             VirBinOp::Ne => format!("(bool)(({lhs_val}) != ({rhs_val}))"),
             VirBinOp::Lt => format!("(bool)(({lhs_val}) < ({rhs_val}))"),
@@ -3893,7 +5185,7 @@ impl<'a> FnEmitter<'a> {
         let mut mut_names = BTreeSet::new();
         for frame in &self.scopes {
             for (name, binding) in frame {
-                if binding.mutable {
+                if binding.kind.is_mutable() {
                     mut_names.insert(name.as_str());
                 } else {
                     mut_names.remove(name.as_str());
@@ -3961,6 +5253,20 @@ fn stmts_and_tail_read_var(stmts: &[VirStmt], tail: Option<&VirExpr>, target: &s
             {
                 return true;
             }
+            VirStmt::ForList {
+                elem_pat,
+                list,
+                body,
+            } => {
+                if expr_reads_var(list, target) {
+                    return true;
+                }
+                if !pattern_binds_var(elem_pat, target)
+                    && stmts_and_tail_read_var(body, None, target)
+                {
+                    return true;
+                }
+            }
             _ => {}
         }
     }
@@ -3981,7 +5287,9 @@ fn expr_reads_var(expr: &VirExpr, target: &str) -> bool {
         VirExpr::Binary { lhs, rhs, .. } => {
             expr_reads_var(lhs, target) || expr_reads_var(rhs, target)
         }
-        VirExpr::TupleLit(items) => items.iter().any(|e| expr_reads_var(e, target)),
+        VirExpr::TupleLit(items) | VirExpr::ListLit { items, .. } => {
+            items.iter().any(|e| expr_reads_var(e, target))
+        }
         VirExpr::StructLit { fields, .. } => fields.iter().any(|(_, e)| expr_reads_var(e, target)),
         VirExpr::EnumVariant { payload, .. } => payload
             .as_deref()
@@ -4011,6 +5319,27 @@ fn expr_reads_var(expr: &VirExpr, target: &str) -> bool {
                 })
         }
         VirExpr::Block { stmts, tail } => stmts_and_tail_read_var(stmts, tail.as_deref(), target),
+        VirExpr::ContainerOp(op) => match op {
+            VirContainerOp::ListLen(e)
+            | VirContainerOp::ListIsEmpty(e)
+            | VirContainerOp::ListSumInt(e) => expr_reads_var(e, target),
+            VirContainerOp::ListGet { list: a, index: b }
+            | VirContainerOp::ListContains { list: a, elem: b } => {
+                expr_reads_var(a, target) || expr_reads_var(b, target)
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn stmt_contains_assign(stmt: &VirStmt) -> bool {
+    match stmt {
+        VirStmt::Assign { .. } => true,
+        VirStmt::Let { value, .. } | VirStmt::Expr(value) => expr_contains_assign(value),
+        VirStmt::ForList { list, body, .. } => {
+            expr_contains_assign(list) || body.iter().any(stmt_contains_assign)
+        }
         _ => false,
     }
 }
@@ -4026,12 +5355,16 @@ fn expr_contains_assign(expr: &VirExpr) -> bool {
         | VirExpr::CheckedFromProved { expr, .. }
         | VirExpr::CheckedValue { expr, .. } => expr_contains_assign(expr),
         VirExpr::Binary { lhs, rhs, .. } => expr_contains_assign(lhs) || expr_contains_assign(rhs),
-        VirExpr::TupleLit(items) => items.iter().any(expr_contains_assign),
+        VirExpr::TupleLit(items) | VirExpr::ListLit { items, .. } => {
+            items.iter().any(expr_contains_assign)
+        }
         VirExpr::StructLit { fields, .. } => fields.iter().any(|(_, e)| expr_contains_assign(e)),
         VirExpr::EnumVariant { payload, .. } => {
             payload.as_deref().is_some_and(expr_contains_assign)
         }
-        VirExpr::Call { args, .. } => args.iter().any(|a| expr_contains_assign(&a.expr)),
+        VirExpr::Call { args, .. } => args
+            .iter()
+            .any(|a| a.is_inout || a.pass_mode.is_mut_inout() || expr_contains_assign(&a.expr)),
         VirExpr::If {
             cond,
             then_branch,
@@ -4049,12 +5382,19 @@ fn expr_contains_assign(expr: &VirExpr) -> bool {
                 })
         }
         VirExpr::Block { stmts, tail } => {
-            stmts.iter().any(|s| match s {
-                VirStmt::Assign { .. } => true,
-                VirStmt::Let { value, .. } | VirStmt::Expr(value) => expr_contains_assign(value),
-                _ => false,
-            }) || tail.as_deref().is_some_and(expr_contains_assign)
+            stmts.iter().any(stmt_contains_assign)
+                || tail.as_deref().is_some_and(expr_contains_assign)
         }
+        VirExpr::ContainerOp(op) => match op {
+            VirContainerOp::ListLen(e)
+            | VirContainerOp::ListIsEmpty(e)
+            | VirContainerOp::ListSumInt(e) => expr_contains_assign(e),
+            VirContainerOp::ListGet { list: a, index: b }
+            | VirContainerOp::ListContains { list: a, elem: b } => {
+                expr_contains_assign(a) || expr_contains_assign(b)
+            }
+            _ => false,
+        },
         _ => false,
     }
 }
@@ -4104,6 +5444,21 @@ fn format_disjunction(parts: &[String]) -> String {
     }
 }
 
+fn collect_stmt_callees(stmt: &VirStmt, out: &mut BTreeSet<String>) {
+    match stmt {
+        VirStmt::Let { value, .. } | VirStmt::Assign { value, .. } | VirStmt::Expr(value) => {
+            collect_expr_callees(value, out)
+        }
+        VirStmt::ForList { list, body, .. } => {
+            collect_expr_callees(list, out);
+            for s in body {
+                collect_stmt_callees(s, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn collect_expr_callees(expr: &VirExpr, out: &mut BTreeSet<String>) {
     match expr {
         VirExpr::Call { callee, args } => {
@@ -4127,7 +5482,7 @@ fn collect_expr_callees(expr: &VirExpr, out: &mut BTreeSet<String>) {
             collect_expr_callees(lhs, out);
             collect_expr_callees(rhs, out);
         }
-        VirExpr::TupleLit(items) => {
+        VirExpr::TupleLit(items) | VirExpr::ListLit { items, .. } => {
             for e in items {
                 collect_expr_callees(e, out);
             }
@@ -4164,17 +5519,23 @@ fn collect_expr_callees(expr: &VirExpr, out: &mut BTreeSet<String>) {
         }
         VirExpr::Block { stmts, tail } => {
             for s in stmts {
-                match s {
-                    VirStmt::Let { value, .. }
-                    | VirStmt::Assign { value, .. }
-                    | VirStmt::Expr(value) => collect_expr_callees(value, out),
-                    _ => {}
-                }
+                collect_stmt_callees(s, out);
             }
             if let Some(t) = tail {
                 collect_expr_callees(t, out);
             }
         }
+        VirExpr::ContainerOp(op) => match op {
+            VirContainerOp::ListLen(e)
+            | VirContainerOp::ListIsEmpty(e)
+            | VirContainerOp::ListSumInt(e) => collect_expr_callees(e, out),
+            VirContainerOp::ListGet { list: a, index: b }
+            | VirContainerOp::ListContains { list: a, elem: b } => {
+                collect_expr_callees(a, out);
+                collect_expr_callees(b, out);
+            }
+            _ => {}
+        },
         _ => {}
     }
 }
@@ -4183,6 +5544,19 @@ fn expr_has_any_call(expr: &VirExpr) -> bool {
     let mut callees = BTreeSet::new();
     collect_expr_callees(expr, &mut callees);
     !callees.is_empty()
+}
+
+fn count_stmt_composite_lets(stmt: &VirStmt) -> usize {
+    match stmt {
+        VirStmt::Let {
+            name, ty, value, ..
+        } => usize::from(name != "_" && !is_c11_scalar(ty)) + count_composite_lets(value),
+        VirStmt::Assign { value, .. } | VirStmt::Expr(value) => count_composite_lets(value),
+        VirStmt::ForList { list, body, .. } => {
+            count_composite_lets(list) + body.iter().map(count_stmt_composite_lets).sum::<usize>()
+        }
+        _ => 0,
+    }
 }
 
 fn count_composite_lets(expr: &VirExpr) -> usize {
@@ -4196,7 +5570,9 @@ fn count_composite_lets(expr: &VirExpr) -> usize {
         | VirExpr::CheckedFromProved { expr, .. }
         | VirExpr::CheckedValue { expr, .. } => count_composite_lets(expr),
         VirExpr::Binary { lhs, rhs, .. } => count_composite_lets(lhs) + count_composite_lets(rhs),
-        VirExpr::TupleLit(items) => items.iter().map(count_composite_lets).sum(),
+        VirExpr::TupleLit(items) | VirExpr::ListLit { items, .. } => {
+            items.iter().map(count_composite_lets).sum()
+        }
         VirExpr::StructLit { fields, .. } => {
             fields.iter().map(|(_, e)| count_composite_lets(e)).sum()
         }
@@ -4222,25 +5598,19 @@ fn count_composite_lets(expr: &VirExpr) -> usize {
                     .sum::<usize>()
         }
         VirExpr::Block { stmts, tail } => {
-            let mut n = 0usize;
-            for s in stmts {
-                match s {
-                    VirStmt::Let {
-                        name, ty, value, ..
-                    } => {
-                        if name != "_" && !ty.is_copy_scalar() {
-                            n += 1;
-                        }
-                        n += count_composite_lets(value);
-                    }
-                    VirStmt::Assign { value, .. } | VirStmt::Expr(value) => {
-                        n += count_composite_lets(value);
-                    }
-                    _ => {}
-                }
-            }
-            n + tail.as_deref().map_or(0, count_composite_lets)
+            stmts.iter().map(count_stmt_composite_lets).sum::<usize>()
+                + tail.as_deref().map_or(0, count_composite_lets)
         }
+        VirExpr::ContainerOp(op) => match op {
+            VirContainerOp::ListLen(e)
+            | VirContainerOp::ListIsEmpty(e)
+            | VirContainerOp::ListSumInt(e) => count_composite_lets(e),
+            VirContainerOp::ListGet { list: a, index: b }
+            | VirContainerOp::ListContains { list: a, elem: b } => {
+                count_composite_lets(a) + count_composite_lets(b)
+            }
+            _ => 0,
+        },
         _ => 0,
     }
 }

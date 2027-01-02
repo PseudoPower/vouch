@@ -248,7 +248,7 @@ impl LayoutDeclCatalog for SirModule {
     }
 }
 
-/// Adapter exposing a validated Route B v0 `VirModule` as a `LayoutDeclCatalog`
+/// Adapter exposing a validated Route B `VirModule` as a `LayoutDeclCatalog`
 /// with `vouch-c11-abi-v1` type-slug parity with Route A.
 #[derive(Debug, Clone)]
 pub(crate) struct VirLayoutCatalog {
@@ -385,30 +385,19 @@ impl VirLayoutCatalog {
             VirType::Unit => Ok(ValType::Tuple(vec![])),
             VirType::Bool => Ok(ValType::Bool),
             VirType::Int(VirIntRepr::CheckedU64) => Ok(ValType::U64),
-            VirType::Int(VirIntRepr::BigInt) => Err(C11CodegenError::UnsupportedType {
-                context: context.to_string(),
-                ty: "Int (BigInt)".to_string(),
-                reason: "arbitrary-precision BigInt is unsupported in Route B v0".to_string(),
-            }),
-            VirType::Int(VirIntRepr::CheckedI64) => Err(C11CodegenError::UnsupportedType {
-                context: context.to_string(),
-                ty: "i64 (CheckedI64)".to_string(),
-                reason: "CheckedI64 is unsupported in Route B v0 (deferred to v1)".to_string(),
-            }),
+            VirType::Int(VirIntRepr::BigInt | VirIntRepr::CheckedI64) => Ok(ValType::Int),
             VirType::Int(VirIntRepr::CheckedI128) => Err(C11CodegenError::UnsupportedType {
                 context: context.to_string(),
                 ty: "i128 (CheckedI128)".to_string(),
                 reason: "CheckedI128 has no portable ISO C11 representation".to_string(),
             }),
-            VirType::List(_) => Err(C11CodegenError::UnsupportedType {
-                context: context.to_string(),
-                ty: "List<T>".to_string(),
-                reason: "List<T> is unsupported in Route B v0 (deferred to v1)".to_string(),
-            }),
+            VirType::List(inner) => Ok(ValType::List(Box::new(
+                self.vir_type_to_val_type(inner, context)?,
+            ))),
             VirType::Map(_, _) => Err(C11CodegenError::UnsupportedType {
                 context: context.to_string(),
                 ty: "Map<K, V>".to_string(),
-                reason: "Map<K, V> is unsupported in Route B v0 (deferred to v2)".to_string(),
+                reason: "Map<K, V> is unsupported in Route B v1 (deferred to v2)".to_string(),
             }),
             VirType::Tuple(elems) => {
                 let mut out = Vec::with_capacity(elems.len());
@@ -849,9 +838,9 @@ impl C11LayoutRegistry {
     }
 
     /// Produce a zero/default C11 designated initializer for `ty` (bare `{ ... }` for aggregates,
-    /// scalar literal for `bool`/`u64`/`Int`), keeping Route A's `0ULL` literal format byte-exact.
+    /// scalar literal for `bool`/`u64`/`Int`), keeping Route A's `0ULL`/`0LL` literal format byte-exact.
     pub fn zero_init(&self, module: &SirModule, ty: &ValType) -> Result<String, C11ExportError> {
-        self.zero_init_inner(module, ty, "0ULL")
+        self.zero_init_inner(module, ty, "0ULL", "0LL")
     }
 
     pub(crate) fn zero_init_with_catalog(
@@ -859,7 +848,7 @@ impl C11LayoutRegistry {
         catalog: &dyn LayoutDeclCatalog,
         ty: &ValType,
     ) -> Result<String, C11ExportError> {
-        self.zero_init_inner(catalog, ty, "UINT64_C(0)")
+        self.zero_init_inner(catalog, ty, "UINT64_C(0)", "INT64_C(0)")
     }
 
     fn zero_init_inner(
@@ -867,11 +856,12 @@ impl C11LayoutRegistry {
         catalog: &dyn LayoutDeclCatalog,
         ty: &ValType,
         u64_zero: &str,
+        i64_zero: &str,
     ) -> Result<String, C11ExportError> {
         match ty {
             ValType::Bool => Ok("false".to_string()),
             ValType::U64 => Ok(u64_zero.to_string()),
-            ValType::Int => Ok("0LL".to_string()),
+            ValType::Int => Ok(i64_zero.to_string()),
             ValType::Tuple(ts) => {
                 if ts.is_empty() {
                     Ok("{ ._unit = (uint8_t)0u }".to_string())
@@ -880,7 +870,7 @@ impl C11LayoutRegistry {
                     for (idx, t) in ts.iter().enumerate() {
                         parts.push(format!(
                             ".f{idx} = {}",
-                            self.zero_init_inner(catalog, t, u64_zero)?
+                            self.zero_init_inner(catalog, t, u64_zero, i64_zero)?
                         ));
                     }
                     Ok(format!("{{ {} }}", parts.join(", ")))
@@ -888,13 +878,13 @@ impl C11LayoutRegistry {
             }
             ValType::Option(inner) => Ok(format!(
                 "{{ .is_some = false, .value = {} }}",
-                self.zero_init_inner(catalog, inner, u64_zero)?
+                self.zero_init_inner(catalog, inner, u64_zero, i64_zero)?
             )),
             ValType::List(_) => Ok("{ .data = NULL, .len = (size_t)0u }".to_string()),
             ValType::Map(_, _) => Ok("{ .entries = NULL, .len = (size_t)0u }".to_string()),
             ValType::Checked { inner, .. } => Ok(format!(
                 "{{ .value = {} }}",
-                self.zero_init_inner(catalog, inner, u64_zero)?
+                self.zero_init_inner(catalog, inner, u64_zero, i64_zero)?
             )),
             ValType::Struct(sid, sname) => {
                 let sfields =
@@ -912,7 +902,7 @@ impl C11LayoutRegistry {
                     for ((_, fty), c_fname) in sfields.iter().zip(&sinfo.c_fields) {
                         parts.push(format!(
                             ".{c_fname} = {}",
-                            self.zero_init_inner(catalog, fty, u64_zero)?
+                            self.zero_init_inner(catalog, fty, u64_zero, i64_zero)?
                         ));
                     }
                     Ok(format!("{{ {} }}", parts.join(", ")))
@@ -948,7 +938,7 @@ impl C11LayoutRegistry {
                     .expect("payload union member");
                 Ok(format!(
                     "{{ .tag = {first_tag}, .data = {{ .{first_mem} = {} }} }}",
-                    self.zero_init_inner(catalog, first_pty, u64_zero)?
+                    self.zero_init_inner(catalog, first_pty, u64_zero, i64_zero)?
                 ))
             }
         }

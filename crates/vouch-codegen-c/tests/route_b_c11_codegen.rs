@@ -1,10 +1,18 @@
 #![forbid(unsafe_code)]
-//! Route B v0 (`emit_c11_header`) verification suite:
-//! - RB-02: Complete fail-closed rejection matrix across all unsupported VIR constructs.
+//! Route B v0/v1 (`emit_c11_header`) verification suite:
+//! - RB-02: Complete fail-closed rejection matrix across all unsupported Route B v1 / v2-deferred VIR constructs.
 //! - RB-04: Strict warnings (`-std=c11 -Wall -Wextra -Werror -Wshadow -Wconversion -Wpedantic`
 //!   + `-O2 -Wframe-larger-than=512`) & full-feature compile/run test (`clang` + GNU `gcc`).
 //! - RB-05: CheckedU64 & safety-boundary trap tests (all 7 classes via custom `longjmp`
 //!   `VOUCH_C11_TRAP()`, plus default `abort()` subprocess `SIGABRT` verification).
+//! - RB-08: Checked `Int` (`i64`) arithmetic, all signed trap classes (`+`, `-`, `*`, `/`, `%`, unary `-`),
+//!   folded `-9223372036854775808`, patterns, and `IntOutOfI64Range` fail-closed compile errors.
+//! - RB-09: Read-only `List<T>` slices (`len`, `is_empty`, `get`, `contains`, `sum`, empty `[]`, `==`),
+//!   bounded `for` loops with `break`/`continue`/nested loops/`forall`/`exists`, NULL-`data` traps,
+//!   and mini `ui_layout` Flex 1D solver under `-Wframe-larger-than=512`.
+//! - RB-10: Fixed-value `inout` (`InOutMut -> T *`), nested `inout` forwarding, local `let mut` passed `inout`,
+//!   aliasing snapshot safety, NULL `inout` pointer trap, and fail-closed rejection of `inout List<T>` /
+//!   `DeltaMapMut` / `CowStageMut` / `@verify`.
 
 use std::fs;
 use std::path::PathBuf;
@@ -159,12 +167,9 @@ fn single_fn_module(f: VirFn) -> VirModule {
 fn rb02_fail_closed_rejection_matrix() {
     let opts = C11CodegenOptions { prefix: "rb" };
 
-    // 1. Unsupported types: BigInt, CheckedI64, CheckedI128, List, Map
+    // 1. Unsupported types in Route B v1: CheckedI128, Map<K, V>
     for (name, ty) in [
-        ("bigint", VirType::big_int()),
-        ("i64", VirType::i64()),
         ("i128", VirType::i128()),
-        ("list", VirType::List(Box::new(VirType::u64()))),
         (
             "map",
             VirType::Map(Box::new(VirType::u64()), Box::new(VirType::u64())),
@@ -188,27 +193,36 @@ fn rb02_fail_closed_rejection_matrix() {
         );
     }
 
-    // 2. Unsupported pass modes: InOutMut, DeltaMapMut, CowStageMut
-    for mode in [
-        VirPassMode::InOutMut,
-        VirPassMode::DeltaMapMut,
-        VirPassMode::CowStageMut,
+    // 2. Unsupported pass modes: DeltaMapMut, CowStageMut, and InOutMut on List/Map
+    for (label, ty, mode) in [
+        ("DeltaMapMut", VirType::u64(), VirPassMode::DeltaMapMut),
+        ("CowStageMut", VirType::u64(), VirPassMode::CowStageMut),
+        (
+            "InOutMut_List",
+            VirType::List(Box::new(VirType::u64())),
+            VirPassMode::InOutMut,
+        ),
+        (
+            "InOutMut_Map",
+            VirType::Map(Box::new(VirType::u64()), Box::new(VirType::u64())),
+            VirPassMode::InOutMut,
+        ),
     ] {
         let m = single_fn_module(VirFn {
             is_pub: true,
             name: "f_mode".to_string(),
             params: vec![VirParam {
                 name: "x".to_string(),
-                ty: VirType::u64(),
+                ty: ty.clone(),
                 mode,
             }],
             ret_ty: VirType::u64(),
-            body: VirExpr::Var("x".to_string()),
+            body: VirExpr::U64Lit(0),
         });
         let err = emit_c11_header(&m, &opts).unwrap_err();
         assert!(
             matches!(err, C11CodegenError::UnsupportedPassMode { .. }),
-            "expected UnsupportedPassMode for {mode:?}, got {err:?}"
+            "expected UnsupportedPassMode for {label}, got {err:?}"
         );
     }
 
@@ -251,16 +265,8 @@ fn rb02_fail_closed_rejection_matrix() {
         C11CodegenError::UnsupportedWitnessWrapper { .. }
     ));
 
-    // 4. Unsupported statements: ForList, ForMap, Break, Continue, MapSet, MapRemove, ListPush
+    // 4. Unsupported statements: ForMap, MapSet, MapRemove, ListPush, Break/Continue outside loop
     for (label, stmt) in [
-        (
-            "ForList",
-            VirStmt::ForList {
-                elem_pat: VirPattern::Wildcard,
-                list: VirExpr::U64Lit(0),
-                body: vec![],
-            },
-        ),
         (
             "ForMap",
             VirStmt::ForMap {
@@ -270,8 +276,8 @@ fn rb02_fail_closed_rejection_matrix() {
                 body: vec![],
             },
         ),
-        ("Break", VirStmt::Break),
-        ("Continue", VirStmt::Continue),
+        ("Break_outside_loop", VirStmt::Break),
+        ("Continue_outside_loop", VirStmt::Continue),
         (
             "MapSet",
             VirStmt::MapSet {
@@ -312,14 +318,77 @@ fn rb02_fail_closed_rejection_matrix() {
         );
     }
 
-    // 5. Unsupported expressions: ContainerOp, Unary::Neg, OldBase, IntLit, I64Lit, I128Lit, ListLit, MapLit
+    // 5. Unsupported expressions: allocating/closure/map ContainerOps, Unary::Neg on u64,
+    //    OldBase, I128Lit, non-empty ListLit, MapLit
     for (label, expr) in [
         (
-            "ContainerOp",
-            VirExpr::ContainerOp(VirContainerOp::ListIsEmpty(Box::new(VirExpr::U64Lit(0)))),
+            "ContainerOp::ListConcat",
+            VirExpr::ContainerOp(VirContainerOp::ListConcat {
+                lhs: Box::new(VirExpr::ListLit {
+                    elem_ty: VirType::u64(),
+                    items: vec![],
+                }),
+                rhs: Box::new(VirExpr::ListLit {
+                    elem_ty: VirType::u64(),
+                    items: vec![],
+                }),
+            }),
         ),
         (
-            "Unary::Neg",
+            "ContainerOp::ListPush",
+            VirExpr::ContainerOp(VirContainerOp::ListPush {
+                list: Box::new(VirExpr::ListLit {
+                    elem_ty: VirType::u64(),
+                    items: vec![],
+                }),
+                elem: Box::new(VirExpr::U64Lit(1)),
+            }),
+        ),
+        (
+            "ContainerOp::ListMap",
+            VirExpr::ContainerOp(VirContainerOp::ListMap {
+                list: Box::new(VirExpr::ListLit {
+                    elem_ty: VirType::u64(),
+                    items: vec![],
+                }),
+                param_name: "x".to_string(),
+                param_ty: VirType::u64(),
+                body: Box::new(VirExpr::Var("x".to_string())),
+            }),
+        ),
+        (
+            "ContainerOp::ListFilter",
+            VirExpr::ContainerOp(VirContainerOp::ListFilter {
+                list: Box::new(VirExpr::ListLit {
+                    elem_ty: VirType::u64(),
+                    items: vec![],
+                }),
+                param_name: "x".to_string(),
+                param_ty: VirType::u64(),
+                body: Box::new(VirExpr::BoolLit(true)),
+            }),
+        ),
+        (
+            "ContainerOp::ListFold",
+            VirExpr::ContainerOp(VirContainerOp::ListFold {
+                list: Box::new(VirExpr::ListLit {
+                    elem_ty: VirType::u64(),
+                    items: vec![],
+                }),
+                init: Box::new(VirExpr::U64Lit(0)),
+                acc_name: "acc".to_string(),
+                acc_ty: VirType::u64(),
+                elem_name: "x".to_string(),
+                elem_ty: VirType::u64(),
+                body: Box::new(VirExpr::Var("acc".to_string())),
+            }),
+        ),
+        (
+            "ContainerOp::MapIsEmpty",
+            VirExpr::ContainerOp(VirContainerOp::MapIsEmpty(Box::new(VirExpr::U64Lit(0)))),
+        ),
+        (
+            "Unary::Neg_u64",
             VirExpr::Unary {
                 op: VirUnaryOp::Neg,
                 operand_ty: VirType::u64(),
@@ -327,14 +396,12 @@ fn rb02_fail_closed_rejection_matrix() {
             },
         ),
         ("OldBase", VirExpr::OldBase("x".to_string())),
-        ("IntLit", VirExpr::IntLit("1".to_string())),
-        ("I64Lit", VirExpr::I64Lit(1)),
         ("I128Lit", VirExpr::I128Lit(1)),
         (
-            "ListLit",
+            "NonEmptyListLit",
             VirExpr::ListLit {
                 elem_ty: VirType::u64(),
-                items: vec![],
+                items: vec![VirExpr::U64Lit(1)],
             },
         ),
         (
@@ -360,35 +427,66 @@ fn rb02_fail_closed_rejection_matrix() {
         );
     }
 
-    // 6. Unsupported patterns: IntLit, I64Lit, I128Lit
-    for (label, pat) in [
-        ("PatInt", VirPattern::IntLit("1".to_string())),
-        ("PatI64", VirPattern::I64Lit(1)),
-        ("PatI128", VirPattern::I128Lit(1)),
-    ] {
-        let m = single_fn_module(VirFn {
+    // 6. Unsupported patterns: I128Lit
+    let m_pat_i128 = single_fn_module(VirFn {
+        is_pub: true,
+        name: "f_pat".to_string(),
+        params: vec![VirParam {
+            name: "x".to_string(),
+            ty: VirType::u64(),
+            mode: VirPassMode::ByVal,
+        }],
+        ret_ty: VirType::u64(),
+        body: VirExpr::Match {
+            scrutinee: Box::new(VirExpr::Var("x".to_string())),
+            arms: vec![vouch_vir::VirMatchArm {
+                pattern: VirPattern::I128Lit(1),
+                guard: None,
+                body: VirExpr::U64Lit(1),
+            }],
+        },
+    });
+    assert!(matches!(
+        emit_c11_header(&m_pat_i128, &opts).unwrap_err(),
+        C11CodegenError::UnsupportedPattern { .. }
+    ));
+
+    // 6b. Out-of-i64-range IntLit expression & pattern -> IntOutOfI64Range
+    for bad_lit in ["9223372036854775808", "-9223372036854775809"] {
+        let m_oob_expr = single_fn_module(VirFn {
             is_pub: true,
-            name: "f_pat".to_string(),
+            name: "f_oob".to_string(),
+            params: vec![],
+            ret_ty: VirType::big_int(),
+            body: VirExpr::IntLit(bad_lit.to_string()),
+        });
+        assert!(matches!(
+            emit_c11_header(&m_oob_expr, &opts).unwrap_err(),
+            C11CodegenError::IntOutOfI64Range { .. }
+        ));
+
+        let m_oob_pat = single_fn_module(VirFn {
+            is_pub: true,
+            name: "f_oob_pat".to_string(),
             params: vec![VirParam {
                 name: "x".to_string(),
-                ty: VirType::u64(),
-                mode: VirPassMode::ByVal,
+                ty: VirType::big_int(),
+                mode: VirPassMode::ByRef,
             }],
-            ret_ty: VirType::u64(),
+            ret_ty: VirType::big_int(),
             body: VirExpr::Match {
                 scrutinee: Box::new(VirExpr::Var("x".to_string())),
                 arms: vec![vouch_vir::VirMatchArm {
-                    pattern: pat,
+                    pattern: VirPattern::IntLit(bad_lit.to_string()),
                     guard: None,
-                    body: VirExpr::U64Lit(1),
+                    body: VirExpr::IntLit("0".to_string()),
                 }],
             },
         });
-        let err = emit_c11_header(&m, &opts).unwrap_err();
-        assert!(
-            matches!(err, C11CodegenError::UnsupportedPattern { .. }),
-            "expected UnsupportedPattern for {label}, got {err:?}"
-        );
+        assert!(matches!(
+            emit_c11_header(&m_oob_pat, &opts).unwrap_err(),
+            C11CodegenError::IntOutOfI64Range { .. }
+        ));
     }
 
     // 7. EmptyEnum
@@ -1124,5 +1222,1007 @@ int main(int argc, char **argv) {
                 res.status
             );
         }
+    }
+}
+
+// =============================================================================
+// RB-08: Checked `Int` (`i64`) arithmetic, all 6 signed trap classes, patterns,
+//        folded `INT64_MIN`, & `IntOutOfI64Range` fail-closed compile error
+// =============================================================================
+
+#[test]
+fn rb08_checked_i64_arithmetic_all_signed_traps_and_range_fail_closed() {
+    let vch_src = r#"
+pub total fn add_i(a: Int, b: Int) -> Int { a + b }
+pub total fn sub_i(a: Int, b: Int) -> Int { a - b }
+pub total fn mul_i(a: Int, b: Int) -> Int { a * b }
+pub total fn div_i(a: Int, b: Int) -> Int { a / b }
+pub total fn rem_i(a: Int, b: Int) -> Int { a % b }
+pub total fn neg_i(a: Int) -> Int { -a }
+
+pub total fn cmp_order(a: Int, b: Int) -> Int {
+    if a < b { -1 } else if a > b { 1 } else { 0 }
+}
+
+pub total fn cmp_le_ge_eq_ne(a: Int, b: Int) -> bool {
+    (a <= b || a >= b) && (a == b || a != b)
+}
+
+pub total fn min_i64_const() -> Int {
+    -9223372036854775808
+}
+
+pub total fn max_i64_const() -> Int {
+    9223372036854775807
+}
+
+pub total fn match_signed(x: Int) -> Int {
+    match x {
+        -9223372036854775808 => -100,
+        -1 => -10,
+        0 => 0,
+        9223372036854775807 => 100,
+        n => n,
+    }
+}
+"#;
+
+    let (_sm, sir_res) = compile_single("rb08_signed.vch", vch_src);
+    let sir = sir_res.expect("rb08_signed.vch must compile");
+    let mut vir = lower_sir_to_vir(&sir).expect("lower to VIR");
+
+    // Also add a synthetic `VirIntRepr::CheckedI64` function + `VirPattern::I64Lit` to prove
+    // both `BigInt` and `CheckedI64` lower identically to `<prefix>_int_t` ByVal with checked ops.
+    vir.functions.push(VirFn {
+        is_pub: true,
+        name: "checked_i64_repr_fn".to_string(),
+        params: vec![
+            VirParam {
+                name: "a".to_string(),
+                ty: VirType::i64(),
+                mode: VirPassMode::ByVal,
+            },
+            VirParam {
+                name: "b".to_string(),
+                ty: VirType::i64(),
+                mode: VirPassMode::ByVal,
+            },
+        ],
+        ret_ty: VirType::i64(),
+        body: VirExpr::Match {
+            scrutinee: Box::new(VirExpr::Var("a".to_string())),
+            arms: vec![
+                vouch_vir::VirMatchArm {
+                    pattern: VirPattern::I64Lit(i64::MIN),
+                    guard: None,
+                    body: VirExpr::I64Lit(-7),
+                },
+                vouch_vir::VirMatchArm {
+                    pattern: VirPattern::Wildcard,
+                    guard: None,
+                    body: VirExpr::Binary {
+                        op: VirBinOp::Sub,
+                        operand_ty: VirType::i64(),
+                        lhs: Box::new(VirExpr::Unary {
+                            op: VirUnaryOp::Neg,
+                            operand_ty: VirType::i64(),
+                            expr: Box::new(VirExpr::Var("a".to_string())),
+                        }),
+                        rhs: Box::new(VirExpr::Var("b".to_string())),
+                    },
+                },
+            ],
+        },
+    });
+
+    let out = emit_c11_header(&vir, &C11CodegenOptions { prefix: "s64" })
+        .expect("RB-08 header emission must succeed");
+    assert!(out.header.contains("Route B v1"));
+    assert!(out.header.contains("Finite-width boundary"));
+    assert!(out.header.contains("S64_I64_CHECKED_ARITH_DEFINED"));
+    assert!(out.header.contains("typedef int64_t s64_int_t;"));
+    assert!(
+        out.header
+            .contains("(-INT64_C(9223372036854775807) - INT64_C(1))")
+    );
+    // Verify ByVal calling convention for Int params (not `const s64_int_t *`).
+    assert!(
+        out.header
+            .contains("s64_int_t s64_add_i(s64_int_t _vouch_p_a, s64_int_t _vouch_p_b)")
+    );
+
+    // Fail-closed compile errors for out-of-range Int literals (including negated overflow).
+    for bad_src in [
+        "pub total fn too_big() -> Int { 9223372036854775808 }",
+        "pub total fn too_small() -> Int { -9223372036854775809 }",
+    ] {
+        let (_sm2, sr2) = compile_single("oob.vch", bad_src);
+        let v2 = lower_sir_to_vir(&sr2.unwrap()).unwrap();
+        let err = emit_c11_header(&v2, &C11CodegenOptions { prefix: "s64" }).unwrap_err();
+        assert!(
+            matches!(err, C11CodegenError::IntOutOfI64Range { .. }),
+            "expected IntOutOfI64Range for `{bad_src}`, got {err:?}"
+        );
+    }
+
+    let dir = Scratch::new("rb08");
+    fs::write(dir.path("s64_prod.h"), &out.header).unwrap();
+
+    let longjmp_driver = r#"
+#include <setjmp.h>
+
+static jmp_buf g_trap_env;
+static int g_trap_count = 0;
+
+#define VOUCH_C11_TRAP() do { ++g_trap_count; longjmp(g_trap_env, 1); } while (0)
+
+#include "s64_prod.h"
+#include <assert.h>
+#include <stdio.h>
+
+#define EXPECT_TRAP(expr) do { \
+    int prev = g_trap_count; \
+    if (setjmp(g_trap_env) == 0) { \
+        (void)(expr); \
+        assert(0); \
+    } \
+    assert(g_trap_count == prev + 1); \
+} while (0)
+
+int main(void) {
+    const s64_int_t i_min = s64_min_i64_const();
+    const s64_int_t i_max = s64_max_i64_const();
+    assert(i_min == INT64_MIN);
+    assert(i_max == INT64_MAX);
+
+    // 1. Addition traps (overflow & underflow) + boundary passes
+    EXPECT_TRAP(s64_add_i(i_max, INT64_C(1)));
+    EXPECT_TRAP(s64_add_i(i_min, -INT64_C(1)));
+    EXPECT_TRAP(s64_add_i(i_min, i_min));
+    assert(s64_add_i(i_max, INT64_C(0)) == i_max);
+    assert(s64_add_i(i_min, INT64_C(0)) == i_min);
+    assert(s64_add_i(INT64_C(0), i_min) == i_min);
+    assert(s64_add_i(i_min, i_max) == -INT64_C(1));
+
+    // 2. Subtraction traps (underflow & overflow) + boundary passes
+    EXPECT_TRAP(s64_sub_i(i_min, INT64_C(1)));
+    EXPECT_TRAP(s64_sub_i(i_max, -INT64_C(1)));
+    EXPECT_TRAP(s64_sub_i(INT64_C(0), i_min));
+    EXPECT_TRAP(s64_sub_i(-INT64_C(2), i_max));
+    assert(s64_sub_i(-INT64_C(1), i_min) == i_max);
+    assert(s64_sub_i(-INT64_C(1), i_max) == i_min);
+    assert(s64_sub_i(i_min, i_min) == INT64_C(0));
+
+    // 3. Multiplication traps (all 4 sign quadrants + INT64_MIN * -1 & -1 * INT64_MIN)
+    EXPECT_TRAP(s64_mul_i(i_min, -INT64_C(1)));
+    EXPECT_TRAP(s64_mul_i(-INT64_C(1), i_min));
+    EXPECT_TRAP(s64_mul_i(i_max, INT64_C(2)));
+    EXPECT_TRAP(s64_mul_i(i_min, INT64_C(2)));
+    EXPECT_TRAP(s64_mul_i(INT64_C(2), i_min));
+    EXPECT_TRAP(s64_mul_i(-INT64_C(3), -INT64_C(3074457345618258603)));
+    EXPECT_TRAP(s64_mul_i(INT64_C(3), -INT64_C(3074457345618258603)));
+    EXPECT_TRAP(s64_mul_i(i_min, i_min));
+    assert(s64_mul_i(i_min, INT64_C(1)) == i_min);
+    assert(s64_mul_i(INT64_C(1), i_min) == i_min);
+    assert(s64_mul_i(i_min, INT64_C(0)) == INT64_C(0));
+    assert(s64_mul_i(INT64_C(0), i_min) == INT64_C(0));
+    assert(s64_mul_i(INT64_C(2), -INT64_C(4611686018427387904)) == i_min);
+    assert(s64_mul_i(-i_max, -INT64_C(1)) == i_max);
+    assert(s64_mul_i(INT64_C(3), -INT64_C(3074457345618258602)) == -INT64_C(9223372036854775806));
+
+    // 4. Division traps (INT64_MIN / -1 and div by 0) + truncated-toward-zero semantics
+    EXPECT_TRAP(s64_div_i(i_min, -INT64_C(1)));
+    EXPECT_TRAP(s64_div_i(INT64_C(42), INT64_C(0)));
+    assert(s64_div_i(INT64_C(7), INT64_C(3)) == INT64_C(2));
+    assert(s64_div_i(-INT64_C(7), INT64_C(3)) == -INT64_C(2));
+    assert(s64_div_i(INT64_C(7), -INT64_C(3)) == -INT64_C(2));
+    assert(s64_div_i(-INT64_C(7), -INT64_C(3)) == INT64_C(2));
+    assert(s64_div_i(i_min, INT64_C(1)) == i_min);
+
+    // 5. Remainder traps (INT64_MIN % -1 and rem by 0) + truncated-toward-zero semantics
+    EXPECT_TRAP(s64_rem_i(i_min, -INT64_C(1)));
+    EXPECT_TRAP(s64_rem_i(INT64_C(42), INT64_C(0)));
+    assert(s64_rem_i(INT64_C(7), INT64_C(3)) == INT64_C(1));
+    assert(s64_rem_i(-INT64_C(7), INT64_C(3)) == -INT64_C(1));
+    assert(s64_rem_i(INT64_C(7), -INT64_C(3)) == INT64_C(1));
+    assert(s64_rem_i(-INT64_C(7), -INT64_C(3)) == -INT64_C(1));
+
+    // 6. Unary negation trap (-INT64_MIN)
+    EXPECT_TRAP(s64_neg_i(i_min));
+    assert(s64_neg_i(i_max) == -i_max);
+    assert(s64_neg_i(-i_max) == i_max);
+    assert(s64_neg_i(INT64_C(0)) == INT64_C(0));
+
+    // 7. Comparisons, pattern matching, and CheckedI64 VIR repr
+    assert(s64_cmp_order(-INT64_C(5), INT64_C(3)) == -INT64_C(1));
+    assert(s64_cmp_order(INT64_C(3), -INT64_C(5)) == INT64_C(1));
+    assert(s64_cmp_order(INT64_C(7), INT64_C(7)) == INT64_C(0));
+    assert(s64_cmp_le_ge_eq_ne(i_min, i_max));
+    assert(s64_match_signed(i_min) == -INT64_C(100));
+    assert(s64_match_signed(-INT64_C(1)) == -INT64_C(10));
+    assert(s64_match_signed(INT64_C(0)) == INT64_C(0));
+    assert(s64_match_signed(i_max) == INT64_C(100));
+    assert(s64_match_signed(INT64_C(19)) == INT64_C(19));
+    assert(s64_checked_i64_repr_fn(i_min, INT64_C(0)) == -INT64_C(7));
+    assert(s64_checked_i64_repr_fn(INT64_C(10), INT64_C(3)) == -INT64_C(13));
+
+    assert(g_trap_count == 20);
+    printf("RB08_SIGNED_TRAPS_OK count=%d\n", g_trap_count);
+    return 0;
+}
+"#;
+
+    for (idx, compiler) in detect_c11_compilers().iter().enumerate() {
+        let out_o2 = compile_and_run_strict(
+            &dir,
+            compiler,
+            &format!("rb08_driver_{idx}.c"),
+            &["-O2", "-Wframe-larger-than=512"],
+            longjmp_driver,
+        );
+        assert!(out_o2.contains("RB08_SIGNED_TRAPS_OK count=20"));
+    }
+
+    // Default `VOUCH_C11_TRAP()` (`abort()`) must raise SIGABRT on signed overflow / -INT64_MIN.
+    let abort_driver = r#"
+#include "s64_prod.h"
+#include <string.h>
+
+int main(int argc, char **argv) {
+    if (argc < 2) { return 0; }
+    if (strcmp(argv[1], "neg_min") == 0) {
+        volatile s64_int_t r = s64_neg_i(INT64_MIN);
+        (void)r;
+    } else if (strcmp(argv[1], "div_min") == 0) {
+        volatile s64_int_t r = s64_div_i(INT64_MIN, -INT64_C(1));
+        (void)r;
+    }
+    return 0;
+}
+"#;
+    let compilers = detect_c11_compilers();
+    let c_path = dir.path("rb08_abort.c");
+    let bin_path = dir.path("rb08_abort_bin");
+    fs::write(&c_path, abort_driver).unwrap();
+    let cc_out = Command::new(&compilers[0])
+        .args([
+            "-std=c11",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wshadow",
+            "-Wconversion",
+            "-Wpedantic",
+            "-I",
+        ])
+        .arg(&dir.0)
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("compile rb08 abort driver");
+    assert!(
+        cc_out.status.success(),
+        "rb08 abort driver failed: {}",
+        String::from_utf8_lossy(&cc_out.stderr)
+    );
+    for mode in ["neg_min", "div_min"] {
+        let res = Command::new(&bin_path).arg(mode).output().unwrap();
+        assert!(!res.status.success());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            assert_eq!(res.status.signal(), Some(6));
+        }
+    }
+}
+
+// =============================================================================
+// RB-09: Read-only `List<T>` slices, bounded loops (`break`/`continue`/nested),
+//        NULL `data` with `len > 0` traps, & mini `ui_layout` Flex 1D solver
+// =============================================================================
+
+#[test]
+fn rb09_readonly_slices_bounded_loops_null_data_traps_and_ui_layout_flex_1d() {
+    let vch_src = r#"
+pub struct LayoutItem {
+    min_w: Int,
+    max_w: Int,
+    basis: Int,
+    grow: Int,
+    visible: bool,
+}
+
+pub struct FlexSummary {
+    visible_count: Int,
+    total_used: Int,
+    remaining: Int,
+    overflowed: bool,
+    first_visible_basis: Option<Int>,
+}
+
+pub total fn clamp_i(v: Int, lo: Int, hi: Int) -> Int {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+pub total fn empty_ints() -> List<Int> {
+    []
+}
+
+pub total fn list_len_i(xs: List<Int>) -> Int {
+    xs.len()
+}
+
+pub total fn list_empty_i(xs: List<Int>) -> bool {
+    xs.is_empty()
+}
+
+pub total fn list_get_i(xs: List<Int>, idx: Int) -> Option<Int> {
+    xs.get(idx)
+}
+
+pub total fn list_contains_i(xs: List<Int>, needle: Int) -> bool {
+    xs.contains(needle)
+}
+
+pub total fn list_contains_item(items: List<LayoutItem>, needle: LayoutItem) -> bool {
+    items.contains(needle)
+}
+
+pub total fn list_sum_i(xs: List<Int>) -> Int {
+    xs.sum()
+}
+
+pub total fn lists_equal(a: List<Int>, b: List<Int>) -> bool {
+    a == b
+}
+
+pub total fn all_positive(xs: List<Int>) -> bool {
+    forall x in xs: x > 0
+}
+
+pub total fn any_negative(xs: List<Int>) -> bool {
+    exists x in xs: x < 0
+}
+
+pub total fn count_pairs_with_sum(a: List<Int>, b: List<Int>, target: Int) -> Int {
+    let mut hits = 0;
+    for x in a {
+        for y in b {
+            if x + y == target {
+                hits = hits + 1;
+            }
+        }
+    }
+    hits
+}
+
+pub total fn count_items_unused_binder(items: List<LayoutItem>) -> Int {
+    let mut n = 0;
+    for _unused in items {
+        n = n + 1;
+    }
+    n
+}
+
+pub total fn solve_flex_1d(
+    items: List<LayoutItem>,
+    container_w: Int,
+    gap: Int,
+    inout cursor_x: Int,
+) -> FlexSummary {
+    let mut visible_count = 0;
+    let mut base_sum = 0;
+    let mut total_grow = 0;
+    let mut first_basis: Option<Int> = None;
+
+    for it in items {
+        if it.visible {
+            let clamped = clamp_i(it.basis, it.min_w, it.max_w);
+            visible_count = visible_count + 1;
+            base_sum = base_sum + clamped;
+            if it.grow > 0 {
+                total_grow = total_grow + it.grow;
+            }
+            match first_basis {
+                None => {
+                    first_basis = Some(clamped);
+                }
+                Some(_) => {}
+            }
+        }
+    }
+
+    let total_gaps = if visible_count > 1 { (visible_count - 1) * gap } else { 0 };
+    let free_space = container_w - base_sum - total_gaps;
+    let extra_space = if free_space > 0 && total_grow > 0 { free_space } else { 0 };
+
+    let mut used = 0;
+    let mut seen = 0;
+    for it in items {
+        if it.visible {
+            let clamped = clamp_i(it.basis, it.min_w, it.max_w);
+            let share = if extra_space > 0 && it.grow > 0 {
+                (extra_space * it.grow) / total_grow
+            } else {
+                0
+            };
+            let final_w = clamp_i(clamped + share, it.min_w, it.max_w);
+            if seen > 0 {
+                cursor_x = cursor_x + gap;
+                used = used + gap;
+            }
+            cursor_x = cursor_x + final_w;
+            used = used + final_w;
+            seen = seen + 1;
+        }
+    }
+
+    FlexSummary {
+        visible_count: visible_count,
+        total_used: used,
+        remaining: container_w - used,
+        overflowed: used > container_w,
+        first_visible_basis: first_basis,
+    }
+}
+"#;
+
+    let (_sm, sir_res) = compile_single("rb09_slices.vch", vch_src);
+    let sir = sir_res.expect("rb09_slices.vch must compile");
+    let mut vir = lower_sir_to_vir(&sir).expect("lower to VIR");
+
+    // Add a synthetic VIR function explicitly exercising BOTH `VirStmt::Continue` and `VirStmt::Break`
+    // inside nested `ForList` loops (including `Break` inside a `Match` inside a loop!).
+    vir.functions.push(VirFn {
+        is_pub: true,
+        name: "nested_break_continue_sum".to_string(),
+        params: vec![
+            VirParam {
+                name: "rows".to_string(),
+                ty: VirType::List(Box::new(VirType::big_int())),
+                mode: VirPassMode::ByRef,
+            },
+            VirParam {
+                name: "cols".to_string(),
+                ty: VirType::List(Box::new(VirType::big_int())),
+                mode: VirPassMode::ByRef,
+            },
+        ],
+        ret_ty: VirType::big_int(),
+        body: VirExpr::Block {
+            stmts: vec![
+                VirStmt::Let {
+                    name: "acc".to_string(),
+                    mutable: true,
+                    ty: VirType::big_int(),
+                    value: VirExpr::IntLit("0".to_string()),
+                },
+                VirStmt::ForList {
+                    elem_pat: VirPattern::Bind("r".to_string()),
+                    list: VirExpr::Var("rows".to_string()),
+                    body: vec![
+                        // Skip negative rows via `continue`.
+                        VirStmt::Expr(VirExpr::If {
+                            cond: Box::new(VirExpr::Binary {
+                                op: VirBinOp::Lt,
+                                operand_ty: VirType::big_int(),
+                                lhs: Box::new(VirExpr::Var("r".to_string())),
+                                rhs: Box::new(VirExpr::IntLit("0".to_string())),
+                            }),
+                            then_branch: Box::new(VirExpr::Block {
+                                stmts: vec![VirStmt::Continue],
+                                tail: None,
+                            }),
+                            else_branch: None,
+                        }),
+                        // Stop outer loop if r == 99 via `break` inside a `match`!
+                        VirStmt::Expr(VirExpr::Match {
+                            scrutinee: Box::new(VirExpr::Var("r".to_string())),
+                            arms: vec![
+                                vouch_vir::VirMatchArm {
+                                    pattern: VirPattern::IntLit("99".to_string()),
+                                    guard: None,
+                                    body: VirExpr::Block {
+                                        stmts: vec![VirStmt::Break],
+                                        tail: None,
+                                    },
+                                },
+                                vouch_vir::VirMatchArm {
+                                    pattern: VirPattern::Wildcard,
+                                    guard: None,
+                                    body: VirExpr::Unit,
+                                },
+                            ],
+                        }),
+                        // Inner loop with its own `continue` (skip 0) and `break` (stop at 50).
+                        VirStmt::ForList {
+                            elem_pat: VirPattern::Bind("c".to_string()),
+                            list: VirExpr::Var("cols".to_string()),
+                            body: vec![
+                                VirStmt::Expr(VirExpr::If {
+                                    cond: Box::new(VirExpr::Binary {
+                                        op: VirBinOp::Eq,
+                                        operand_ty: VirType::big_int(),
+                                        lhs: Box::new(VirExpr::Var("c".to_string())),
+                                        rhs: Box::new(VirExpr::IntLit("0".to_string())),
+                                    }),
+                                    then_branch: Box::new(VirExpr::Block {
+                                        stmts: vec![VirStmt::Continue],
+                                        tail: None,
+                                    }),
+                                    else_branch: None,
+                                }),
+                                VirStmt::Expr(VirExpr::If {
+                                    cond: Box::new(VirExpr::Binary {
+                                        op: VirBinOp::Eq,
+                                        operand_ty: VirType::big_int(),
+                                        lhs: Box::new(VirExpr::Var("c".to_string())),
+                                        rhs: Box::new(VirExpr::IntLit("50".to_string())),
+                                    }),
+                                    then_branch: Box::new(VirExpr::Block {
+                                        stmts: vec![VirStmt::Break],
+                                        tail: None,
+                                    }),
+                                    else_branch: None,
+                                }),
+                                VirStmt::Assign {
+                                    target: "acc".to_string(),
+                                    value: VirExpr::Binary {
+                                        op: VirBinOp::Add,
+                                        operand_ty: VirType::big_int(),
+                                        lhs: Box::new(VirExpr::Var("acc".to_string())),
+                                        rhs: Box::new(VirExpr::Binary {
+                                            op: VirBinOp::Mul,
+                                            operand_ty: VirType::big_int(),
+                                            lhs: Box::new(VirExpr::Var("r".to_string())),
+                                            rhs: Box::new(VirExpr::Var("c".to_string())),
+                                        }),
+                                    },
+                                },
+                            ],
+                        },
+                    ],
+                },
+            ],
+            tail: Some(Box::new(VirExpr::Var("acc".to_string()))),
+        },
+    });
+
+    let out = emit_c11_header(&vir, &C11CodegenOptions { prefix: "lay" })
+        .expect("RB-09 header emission must succeed");
+    assert!(out.header.contains("Route B v1"));
+    assert!(out.header.contains("lay_slice_LayoutItem_t"));
+    assert!(out.header.contains("lay_slice_int_t"));
+    assert!(!out.header.contains("({"));
+
+    let dir = Scratch::new("rb09");
+    fs::write(dir.path("lay_prod.h"), &out.header).unwrap();
+
+    let driver = r#"
+#include <setjmp.h>
+
+static jmp_buf g_trap_env;
+static int g_trap_count = 0;
+
+#define VOUCH_C11_TRAP() do { ++g_trap_count; longjmp(g_trap_env, 1); } while (0)
+
+#include "lay_prod.h"
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+#define EXPECT_TRAP(expr) do { \
+    int prev = g_trap_count; \
+    if (setjmp(g_trap_env) == 0) { \
+        (void)(expr); \
+        assert(0); \
+    } \
+    assert(g_trap_count == prev + 1); \
+} while (0)
+
+int main(void) {
+    // 1. Empty slice literal & basic slice ops
+    lay_slice_int_t empty = lay_empty_ints();
+    assert(empty.data == NULL && empty.len == (size_t)0u);
+    assert(lay_list_empty_i(&empty) == true);
+    assert(lay_list_len_i(&empty) == INT64_C(0));
+    assert(lay_list_sum_i(&empty) == INT64_C(0));
+    assert(lay_list_contains_i(&empty, INT64_C(1)) == false);
+    assert(!lay_list_get_i(&empty, INT64_C(0)).is_some);
+
+    const lay_int_t arr[] = { INT64_C(10), -INT64_C(5), INT64_C(20) };
+    const lay_slice_int_t xs = { .data = arr, .len = (size_t)3u };
+    assert(lay_list_empty_i(&xs) == false);
+    assert(lay_list_len_i(&xs) == INT64_C(3));
+    assert(lay_list_sum_i(&xs) == INT64_C(25));
+    assert(lay_list_contains_i(&xs, -INT64_C(5)) == true);
+    assert(lay_list_contains_i(&xs, INT64_C(99)) == false);
+
+    // 2. ListGet in-bounds, negative, and OOB
+    lay_opt_int_t g0 = lay_list_get_i(&xs, INT64_C(0));
+    lay_opt_int_t g2 = lay_list_get_i(&xs, INT64_C(2));
+    lay_opt_int_t g_neg = lay_list_get_i(&xs, -INT64_C(1));
+    lay_opt_int_t g_oob = lay_list_get_i(&xs, INT64_C(3));
+    assert(g0.is_some && g0.value == INT64_C(10));
+    assert(g2.is_some && g2.value == INT64_C(20));
+    assert(!g_neg.is_some);
+    assert(!g_oob.is_some);
+
+    // 3. Slice equality, quantifiers (forall/exists -> ForList + Break), nested loops
+    const lay_int_t arr2[] = { INT64_C(10), -INT64_C(5), INT64_C(20) };
+    const lay_slice_int_t ys = { .data = arr2, .len = (size_t)3u };
+    assert(lay_lists_equal(&xs, &ys) == true);
+    assert(lay_lists_equal(&xs, &empty) == false);
+    assert(lay_all_positive(&xs) == false);
+    assert(lay_any_negative(&xs) == true);
+
+    const lay_int_t pos_arr[] = { INT64_C(1), INT64_C(2), INT64_C(3) };
+    const lay_slice_int_t pos = { .data = pos_arr, .len = (size_t)3u };
+    assert(lay_all_positive(&pos) == true);
+    assert(lay_any_negative(&pos) == false);
+    assert(lay_count_pairs_with_sum(&pos, &pos, INT64_C(4)) == INT64_C(3)); // (1,3),(2,2),(3,1)
+
+    // 4. Nested ForList with Break (inside Match) and Continue
+    // rows: -2 (skip), 2, 3, 99 (break), 100 (unreached)
+    // cols: 0 (skip), 4, 5, 50 (break), 10 (unreached)
+    // sum = 2*(4+5) + 3*(4+5) = 18 + 27 = 45
+    const lay_int_t rows_a[] = { -INT64_C(2), INT64_C(2), INT64_C(3), INT64_C(99), INT64_C(100) };
+    const lay_int_t cols_a[] = { INT64_C(0), INT64_C(4), INT64_C(5), INT64_C(50), INT64_C(10) };
+    const lay_slice_int_t rows_s = { .data = rows_a, .len = (size_t)5u };
+    const lay_slice_int_t cols_s = { .data = cols_a, .len = (size_t)5u };
+    assert(lay_nested_break_continue_sum(&rows_s, &cols_s) == INT64_C(45));
+
+    // 5. List<LayoutItem> contains with dirty padding bytes + mini ui_layout Flex 1D solver
+    lay_LayoutItem_t items_a[4];
+    memset(items_a, 0xAA, sizeof(items_a));
+    items_a[0].min_w = INT64_C(20); items_a[0].max_w = INT64_C(100); items_a[0].basis = INT64_C(30); items_a[0].grow = INT64_C(1); items_a[0].visible = true;
+    items_a[1].min_w = INT64_C(10); items_a[1].max_w = INT64_C(80);  items_a[1].basis = INT64_C(50); items_a[1].grow = INT64_C(0); items_a[1].visible = false;
+    items_a[2].min_w = INT64_C(40); items_a[2].max_w = INT64_C(200); items_a[2].basis = INT64_C(20); items_a[2].grow = INT64_C(2); items_a[2].visible = true;
+    items_a[3].min_w = INT64_C(10); items_a[3].max_w = INT64_C(50);  items_a[3].basis = INT64_C(30); items_a[3].grow = INT64_C(1); items_a[3].visible = true;
+    const lay_slice_LayoutItem_t items_s = { .data = items_a, .len = (size_t)4u };
+
+    lay_LayoutItem_t probe;
+    memset(&probe, 0x55, sizeof(probe));
+    probe.min_w = INT64_C(40); probe.max_w = INT64_C(200); probe.basis = INT64_C(20); probe.grow = INT64_C(2); probe.visible = true;
+    assert(lay_list_contains_item(&items_s, &probe) == true);
+    assert(lay_count_items_unused_binder(&items_s) == INT64_C(4));
+
+    // Container width = 220, gap = 10, start cursor_x = 12.
+    // Visible items:
+    //   item 0: clamped basis 30, grow 1
+    //   item 2: clamped basis 40 (min_w=40), grow 2
+    //   item 3: clamped basis 30, grow 1
+    // base_sum = 100, total_gaps = 2*10 = 20, free_space = 100, total_grow = 4
+    // shares: item0 += 25 -> 55 (<=100); item2 += 50 -> 90 (<=200); item3 += 25 -> 55 clamped to max_w 50!
+    // total_used = 55 + 10 + 90 + 10 + 50 = 215, remaining = 5, cursor_x = 12 + 215 = 227!
+    lay_int_t cursor = INT64_C(12);
+    lay_FlexSummary_t sum = lay_solve_flex_1d(&items_s, INT64_C(220), INT64_C(10), &cursor);
+    assert(sum.visible_count == INT64_C(3));
+    assert(sum.total_used == INT64_C(215));
+    assert(sum.remaining == INT64_C(5));
+    assert(sum.overflowed == false);
+    assert(sum.first_visible_basis.is_some && sum.first_visible_basis.value == INT64_C(30));
+    assert(cursor == INT64_C(227));
+
+    // 6. Safety traps: NULL slice pointer, NULL data with len > 0 across all deref ops, & sum overflow!
+    const lay_slice_int_t bad_slice = { .data = NULL, .len = (size_t)3u };
+    EXPECT_TRAP(lay_list_len_i(NULL));
+    EXPECT_TRAP(lay_list_get_i(&bad_slice, INT64_C(0)));
+    // Out-of-bounds ListGet on bad_slice does not dereference data -> returns None cleanly!
+    assert(!lay_list_get_i(&bad_slice, -INT64_C(1)).is_some);
+    assert(!lay_list_get_i(&bad_slice, INT64_C(3)).is_some);
+    EXPECT_TRAP(lay_list_contains_i(&bad_slice, INT64_C(1)));
+    EXPECT_TRAP(lay_list_sum_i(&bad_slice));
+    EXPECT_TRAP(lay_all_positive(&bad_slice));
+    EXPECT_TRAP(lay_lists_equal(&bad_slice, &xs));
+
+    const lay_int_t ovf_arr[] = { INT64_MAX, INT64_C(1) };
+    const lay_slice_int_t ovf_slice = { .data = ovf_arr, .len = (size_t)2u };
+    EXPECT_TRAP(lay_list_sum_i(&ovf_slice));
+
+    // ListLen overflow check when size_t is 64-bit: len > INT64_MAX must trap!
+    if (sizeof(size_t) >= sizeof(uint64_t)) {
+        const lay_slice_int_t huge_len = { .data = arr, .len = (size_t)INT64_MAX + (size_t)1u };
+        EXPECT_TRAP(lay_list_len_i(&huge_len));
+    }
+
+    printf("RB09_SLICES_AND_FLEX1D_OK traps=%d\n", g_trap_count);
+    return 0;
+}
+"#;
+
+    for (idx, compiler) in detect_c11_compilers().iter().enumerate() {
+        let out_o2 = compile_and_run_strict(
+            &dir,
+            compiler,
+            &format!("rb09_driver_{idx}.c"),
+            &["-O2", "-Wframe-larger-than=512"],
+            driver,
+        );
+        assert!(out_o2.contains("RB09_SLICES_AND_FLEX1D_OK"));
+    }
+}
+
+// =============================================================================
+// RB-10: Fixed-value `inout` (`InOutMut -> T *`), nested forwarding, local `let mut`,
+//        aliasing snapshot safety, NULL pointer trap, & fail-closed rejections
+// =============================================================================
+
+#[test]
+fn rb10_inout_fixed_value_params_forwarding_null_trap_and_rejections() {
+    let vch_src = r#"
+pub struct Cursor {
+    x: Int,
+    y: Int,
+    steps: u64,
+    active: bool,
+}
+
+pub enum Mode {
+    Idle,
+    Move(Int),
+}
+
+pub total fn is_nonneg(v: Int) -> bool {
+    v >= 0
+}
+
+pub type NonNeg = Checked<Int, is_nonneg>
+
+pub total fn bump_scalar(inout v: Int, delta: Int) -> Int {
+    v = v + delta;
+    v
+}
+
+pub total fn leaf_step(inout c: Cursor, dx: Int, dy: Int) -> u64 {
+    c = Cursor {
+        x: c.x + dx,
+        y: c.y + dy,
+        steps: c.steps + 1u64,
+        active: c.active,
+    };
+    c.steps
+}
+
+pub total fn mid_step(inout c: Cursor, mode: Mode) -> u64 {
+    match mode {
+        Mode::Idle => c.steps,
+        Mode::Move(d) => leaf_step(inout c, d, -d),
+    }
+}
+
+pub total fn outer_batch(inout c: Cursor, deltas: List<Int>) -> Int {
+    for d in deltas {
+        let _ = mid_step(inout c, Mode::Move(d));
+    }
+    c.x - c.y
+}
+
+pub total fn local_mut_to_inout(start: Int, deltas: List<Int>) -> Cursor {
+    let mut local_c = Cursor { x: start, y: 0, steps: 0u64, active: true };
+    let mut acc = start;
+    for d in deltas {
+        let _ = bump_scalar(inout acc, d);
+        let _ = leaf_step(inout local_c, d, 1);
+    }
+    Cursor {
+        x: local_c.x + acc,
+        y: local_c.y,
+        steps: local_c.steps,
+        active: local_c.active,
+    }
+}
+
+pub total fn match_and_mutate_inout(inout m: Mode) -> Int {
+    match m {
+        Mode::Idle => {
+            m = Mode::Move(10);
+            0
+        }
+        Mode::Move(v) => {
+            m = Mode::Idle;
+            v
+        }
+    }
+}
+
+pub total fn update_checked_inout(inout n: NonNeg, next: NonNeg) -> Int {
+    let old_v = n.value();
+    n = next;
+    old_v + n.value()
+}
+
+pub total fn read_two_cursors(snap: Cursor, updated: Cursor) -> Int {
+    snap.x * 1000 + updated.x
+}
+
+pub total fn test_alias_snapshot() -> Int {
+    let mut c = Cursor { x: 7, y: 0, steps: 0u64, active: true };
+    read_two_cursors(c, {
+        let _ = leaf_step(inout c, 100, 0);
+        c
+    })
+}
+"#;
+
+    let (_sm, sir_res) = compile_single("rb10_inout.vch", vch_src);
+    let sir = sir_res.expect("rb10_inout.vch must compile");
+    let vir = lower_sir_to_vir(&sir).expect("lower to VIR");
+
+    let out = emit_c11_header(&vir, &C11CodegenOptions { prefix: "io" })
+        .expect("RB-10 header emission must succeed");
+    assert!(out.header.contains("Route B v1"));
+    assert!(
+        out.header
+            .contains("io_int_t io_bump_scalar(io_int_t *_vouch_p_v, io_int_t _vouch_p_delta)")
+    );
+    assert!(out.header.contains(
+        "uint64_t io_leaf_step(io_Cursor_t *_vouch_p_c, io_int_t _vouch_p_dx, io_int_t _vouch_p_dy)"
+    ));
+
+    // Fail-closed rejections:
+    // 1. `inout List<Int>`
+    let bad_inout_list = r#"
+pub total fn bad_list_mut(inout xs: List<Int>) -> Int {
+    xs.len()
+}
+"#;
+    let (_sm2, sr2) = compile_single("bad_inout_list.vch", bad_inout_list);
+    let v2 = lower_sir_to_vir(&sr2.unwrap()).unwrap();
+    assert!(matches!(
+        emit_c11_header(&v2, &C11CodegenOptions { prefix: "io" }).unwrap_err(),
+        C11CodegenError::UnsupportedPassMode { .. }
+    ));
+
+    // 2. `inout Checked<List<Int>, is_empty_l>`
+    let bad_inout_checked_list = r#"
+pub total fn is_empty_l(xs: List<Int>) -> bool { xs.is_empty() }
+pub type EmptyInts = Checked<List<Int>, is_empty_l>
+pub total fn bad_chk_list(inout xs: EmptyInts) -> bool { xs.value().is_empty() }
+"#;
+    let (_sm3, sr3) = compile_single("bad_chk_list.vch", bad_inout_checked_list);
+    let v3 = lower_sir_to_vir(&sr3.unwrap()).unwrap();
+    assert!(matches!(
+        emit_c11_header(&v3, &C11CodegenOptions { prefix: "io" }).unwrap_err(),
+        C11CodegenError::UnsupportedPassMode { .. }
+    ));
+
+    // 3. Aliased duplicate `inout` arguments in VIR `Call` (`f(inout x, inout x)`)
+    let aliased_call = VirModule::new(
+        vec![],
+        vec![],
+        vec![
+            VirFn {
+                is_pub: true,
+                name: "swap_like".to_string(),
+                params: vec![
+                    VirParam {
+                        name: "a".to_string(),
+                        ty: VirType::big_int(),
+                        mode: VirPassMode::InOutMut,
+                    },
+                    VirParam {
+                        name: "b".to_string(),
+                        ty: VirType::big_int(),
+                        mode: VirPassMode::InOutMut,
+                    },
+                ],
+                ret_ty: VirType::Unit,
+                body: VirExpr::Unit,
+            },
+            VirFn {
+                is_pub: true,
+                name: "caller".to_string(),
+                params: vec![VirParam {
+                    name: "x".to_string(),
+                    ty: VirType::big_int(),
+                    mode: VirPassMode::InOutMut,
+                }],
+                ret_ty: VirType::Unit,
+                body: VirExpr::Call {
+                    callee: "swap_like".to_string(),
+                    args: vec![
+                        VirCallArg::inout(VirExpr::Var("x".to_string())),
+                        VirCallArg::inout(VirExpr::Var("x".to_string())),
+                    ],
+                },
+            },
+        ],
+    );
+    assert!(matches!(
+        emit_c11_header(&aliased_call, &C11CodegenOptions { prefix: "io" }).unwrap_err(),
+        C11CodegenError::UnsupportedExpr { .. }
+    ));
+
+    let dir = Scratch::new("rb10");
+    fs::write(dir.path("io_prod.h"), &out.header).unwrap();
+
+    let driver = r#"
+#include <setjmp.h>
+
+static jmp_buf g_trap_env;
+static int g_trap_count = 0;
+
+#define VOUCH_C11_TRAP() do { ++g_trap_count; longjmp(g_trap_env, 1); } while (0)
+
+#include "io_prod.h"
+#include <assert.h>
+#include <stdio.h>
+
+#define EXPECT_TRAP(expr) do { \
+    int prev = g_trap_count; \
+    if (setjmp(g_trap_env) == 0) { \
+        (void)(expr); \
+        assert(0); \
+    } \
+    assert(g_trap_count == prev + 1); \
+} while (0)
+
+int main(void) {
+    // 1. Scalar inout
+    io_int_t v = INT64_C(10);
+    assert(io_bump_scalar(&v, -INT64_C(3)) == INT64_C(7));
+    assert(v == INT64_C(7));
+
+    // 2. Nested inout forwarding (`outer_batch` -> `mid_step` -> `leaf_step`)
+    io_Cursor_t c = { .x = INT64_C(1), .y = INT64_C(2), .steps = UINT64_C(0), .active = true };
+    const io_int_t ds_arr[] = { INT64_C(5), -INT64_C(2), INT64_C(4) };
+    const io_slice_int_t ds = { .data = ds_arr, .len = (size_t)3u };
+    // dx sum = 7 -> x = 8, dy sum = -7 -> y = -5, steps = 3, x - y = 13
+    assert(io_outer_batch(&c, &ds) == INT64_C(13));
+    assert(c.x == INT64_C(8) && c.y == -INT64_C(5) && c.steps == UINT64_C(3));
+
+    // 3. Local `let mut` passed `inout` (both scalar and struct)
+    // start = 10; deltas = [5, -2, 4] (sum 7) -> local_c.x = 17, acc = 17 -> x = 34, y = 3, steps = 3
+    io_Cursor_t res = io_local_mut_to_inout(INT64_C(10), &ds);
+    assert(res.x == INT64_C(34) && res.y == INT64_C(3) && res.steps == UINT64_C(3) && res.active);
+
+    // 4. Match & mutate inout enum safely
+    io_Mode_t m = { .tag = IO_MODE_IDLE, .data = { .Move = INT64_C(0) } };
+    assert(io_match_and_mutate_inout(&m) == INT64_C(0));
+    assert(m.tag == IO_MODE_MOVE && m.data.Move == INT64_C(10));
+    assert(io_match_and_mutate_inout(&m) == INT64_C(10));
+    assert(m.tag == IO_MODE_IDLE);
+
+    // 5. Checked<Int, is_nonneg> inout
+    io_opt_checked_is_nonneg_int_t n1 = io_checked_is_nonneg_int_check(INT64_C(4));
+    io_opt_checked_is_nonneg_int_t n2 = io_checked_is_nonneg_int_check(INT64_C(9));
+    assert(n1.is_some && n2.is_some);
+    io_checked_is_nonneg_int_t slot = n1.value;
+    assert(io_update_checked_inout(&slot, n2.value) == INT64_C(13));
+    assert(slot.value == INT64_C(9));
+
+    // 6. Aliasing snapshot protection: snap.x = 7, live.x = 107 -> 7107!
+    assert(io_test_alias_snapshot() == INT64_C(7107));
+
+    // 7. NULL inout pointer traps
+    EXPECT_TRAP(io_bump_scalar(NULL, INT64_C(1)));
+    EXPECT_TRAP(io_leaf_step(NULL, INT64_C(1), INT64_C(1)));
+    EXPECT_TRAP(io_outer_batch(NULL, &ds));
+    EXPECT_TRAP(io_match_and_mutate_inout(NULL));
+    EXPECT_TRAP(io_update_checked_inout(NULL, n2.value));
+
+    assert(g_trap_count == 5);
+    printf("RB10_INOUT_OK traps=%d\n", g_trap_count);
+    return 0;
+}
+"#;
+
+    for (idx, compiler) in detect_c11_compilers().iter().enumerate() {
+        let out_o2 = compile_and_run_strict(
+            &dir,
+            compiler,
+            &format!("rb10_driver_{idx}.c"),
+            &["-O2", "-Wframe-larger-than=512"],
+            driver,
+        );
+        assert!(out_o2.contains("RB10_INOUT_OK traps=5"));
     }
 }

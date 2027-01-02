@@ -1,13 +1,18 @@
 #![forbid(unsafe_code)]
-//! CLI integration tests for Route B v0 (`vouch codegen --target c`):
+//! CLI integration tests for Route B v0/v1 (`vouch codegen --target c`):
 //! - RB-03: Static `Checked::from_proved` admission gate (fail-closed without writing `-o`,
-//!   PathFacts auto-discharge, `.vpf` discharge) + CLI `--prefix` & output format checks.
+//!   PathFacts auto-discharge, `.vpf` discharge) + CLI `--prefix` & fail-closed checks.
 //! - RB-06: Self-contained Route A × Route B differential harness in BOTH `#include` orders
 //!   (`A -> B` and `B -> A`) covering `Struct`, `Enum`, `Tuple`, `Option`, `Checked`
 //!   (including `spec` predicate), and guarded `match`.
 //! - RB-07: Live CartOS `ui_dirty.vch` Route A × Route B differential self-consistency across
 //!   all 3 contracts (`clip_rect`, `dirty_bounds`, `dirty_add`) in BOTH include orders,
 //!   under `-std=c11 -O2 -Wall -Wextra -Werror -Wshadow -Wconversion -Wpedantic -Wframe-larger-than=512`.
+//! - RB-09 (CLI): Mini `ui_layout` Flex 1D solver (`List<LayoutItem>`, signed `Int` arithmetic,
+//!   clamped sizes, summary struct) verified Route A × Route B in BOTH `#include` orders.
+//! - RB-11: Real Vouch examples (`examples/abs/strict.vch` and `examples/checked/v1.vch`
+//!   with `Checked<List<Int>, is_sorted>`, `clamp_nonneg` + `clamp_nonneg.alethe` proof gate,
+//!   `safe_div`, `head_if_sorted` Route A × Route B, and fail-closed rejection on `pair_sorted`).
 
 use std::fs;
 use std::path::PathBuf;
@@ -355,20 +360,38 @@ int main(void) {
         assert!(!bad_out.exists());
     }
 
-    // 6. Unsupported Route B v0 feature (`Int` / `BigInt`) rejected with exit code 2 & no `-o`.
-    let bigint_vch = tmp.write(
-        "bigint_bad.vch",
+    // 6. Unsupported Route B v1 feature (`Map<u64, Int>`) and `IntOutOfI64Range` rejected
+    //    with exit code 2 & no `-o` created.
+    let map_vch = tmp.write(
+        "map_bad.vch",
         r#"
-pub total fn inc_int(x: Int) -> Int {
-    x + 1
+pub total fn map_size(m: Map<u64, Int>) -> Int {
+    m.len()
 }
 "#,
     );
-    let bigint_out = tmp.path("must_not_exist_bigint.h");
-    let bigint_out_s = bigint_out.to_string_lossy().into_owned();
-    let (code_bi, j_bi) = run_json(&["codegen", &bigint_vch, "--target", "c", "-o", &bigint_out_s]);
-    assert_eq!(code_bi, 2, "BigInt must be rejected in Route B v0: {j_bi}");
-    assert!(!bigint_out.exists());
+    let map_out = tmp.path("must_not_exist_map.h");
+    let map_out_s = map_out.to_string_lossy().into_owned();
+    let (code_map, j_map) = run_json(&["codegen", &map_vch, "--target", "c", "-o", &map_out_s]);
+    assert_eq!(code_map, 2, "Map must be rejected in Route B v1: {j_map}");
+    assert!(!map_out.exists());
+
+    let oob_vch = tmp.write(
+        "oob_int_bad.vch",
+        r#"
+pub total fn huge_int() -> Int {
+    9223372036854775808
+}
+"#,
+    );
+    let oob_out = tmp.path("must_not_exist_oob.h");
+    let oob_out_s = oob_out.to_string_lossy().into_owned();
+    let (code_oob, j_oob) = run_json(&["codegen", &oob_vch, "--target", "c", "-o", &oob_out_s]);
+    assert_eq!(
+        code_oob, 2,
+        "out-of-i64-range Int literal must fail closed: {j_oob}"
+    );
+    assert!(!oob_out.exists());
 }
 
 // =============================================================================
@@ -733,4 +756,498 @@ int main(void) {{
         j_add["case_counts"],
         out_ab.trim()
     );
+}
+
+// =============================================================================
+// RB-09 (CLI): Mini `ui_layout` Flex 1D solver Route A × Route B (both orders)
+// =============================================================================
+
+#[test]
+fn rb09_ui_layout_flex_1d_route_a_times_route_b_both_include_orders() {
+    let tmp = Scratch::new("rb09_flex");
+
+    let fixture = tmp.write(
+        "ui_layout_mini.vch",
+        r#"
+pub struct LayoutItem {
+    min_w: Int,
+    max_w: Int,
+    basis: Int,
+    grow: Int,
+    visible: bool,
+}
+
+pub struct FlexOut {
+    visible_count: Int,
+    used_w: Int,
+    remaining_w: Int,
+    overflowed: bool,
+    end_x: Int,
+    first_visible_w: Option<Int>,
+}
+
+pub total fn clamp_i(v: Int, lo: Int, hi: Int) -> Int {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+pub total fn advance_cursor(inout x: Int, delta: Int) -> () {
+    x = x + delta;
+    ()
+}
+
+contract flex_1d(items: List<LayoutItem>, origin_x: Int, container_w: Int, gap: Int) -> FlexOut
+
+pub total fn flex_1d_impl(
+    items: List<LayoutItem>,
+    origin_x: Int,
+    container_w: Int,
+    gap: Int,
+) -> FlexOut implements flex_1d {
+    let mut visible_count = 0;
+    let mut base_sum = 0;
+    let mut total_grow = 0;
+    for it in items {
+        if it.visible {
+            let b = clamp_i(it.basis, it.min_w, it.max_w);
+            visible_count = visible_count + 1;
+            base_sum = base_sum + b;
+            if it.grow > 0 {
+                total_grow = total_grow + it.grow;
+            }
+        }
+    }
+
+    let gaps = if visible_count > 1 { (visible_count - 1) * gap } else { 0 };
+    let free = container_w - base_sum - gaps;
+    let extra = if free > 0 && total_grow > 0 { free } else { 0 };
+
+    let mut cur_x = origin_x;
+    let mut used = 0;
+    let mut seen = 0;
+    let mut first_w: Option<Int> = None;
+
+    for it in items {
+        if it.visible {
+            let b = clamp_i(it.basis, it.min_w, it.max_w);
+            let share = if extra > 0 && it.grow > 0 {
+                (extra * it.grow) / total_grow
+            } else {
+                0
+            };
+            let w = clamp_i(b + share, it.min_w, it.max_w);
+            if seen > 0 {
+                advance_cursor(inout cur_x, gap);
+                used = used + gap;
+            }
+            advance_cursor(inout cur_x, w);
+            used = used + w;
+            match first_w {
+                None => {
+                    first_w = Some(w);
+                }
+                Some(_) => {}
+            }
+            seen = seen + 1;
+        }
+    }
+
+    FlexOut {
+        visible_count: visible_count,
+        used_w: used,
+        remaining_w: container_w - used,
+        overflowed: used > container_w,
+        end_x: cur_x,
+        first_visible_w: first_w,
+    }
+}
+
+decision DEC_FLEX_EMPTY for flex_1d@v1 {
+    input: ([], -10, 320, 8),
+    expect: FlexOut {
+        visible_count: 0,
+        used_w: 0,
+        remaining_w: 320,
+        overflowed: false,
+        end_x: -10,
+        first_visible_w: None,
+    },
+    rationale: "empty item list leaves origin_x unchanged and full container remaining",
+}
+
+decision DEC_FLEX_GROW_CLAMP for flex_1d@v1 {
+    input: (
+        [
+            LayoutItem { min_w: 20, max_w: 100, basis: 30, grow: 1, visible: true },
+            LayoutItem { min_w: 10, max_w: 80, basis: 50, grow: 0, visible: false },
+            LayoutItem { min_w: 40, max_w: 200, basis: 20, grow: 2, visible: true },
+            LayoutItem { min_w: 10, max_w: 50, basis: 30, grow: 1, visible: true },
+        ],
+        12,
+        220,
+        10,
+    ),
+    expect: FlexOut {
+        visible_count: 3,
+        used_w: 215,
+        remaining_w: 5,
+        overflowed: false,
+        end_x: 227,
+        first_visible_w: Some(55),
+    },
+    rationale: "hidden items are skipped, grow distributes free space, max_w clamps item 3",
+}
+
+decision DEC_FLEX_OVERFLOW_SIGNED for flex_1d@v1 {
+    input: (
+        [
+            LayoutItem { min_w: 60, max_w: 100, basis: 70, grow: 1, visible: true },
+            LayoutItem { min_w: 50, max_w: 100, basis: 60, grow: 1, visible: true },
+        ],
+        -20,
+        100,
+        10,
+    ),
+    expect: FlexOut {
+        visible_count: 2,
+        used_w: 140,
+        remaining_w: -40,
+        overflowed: true,
+        end_x: 120,
+        first_visible_w: Some(70),
+    },
+    rationale: "when basis+gaps exceed container_w, remaining_w is negative and overflowed is true",
+}
+"#,
+    );
+
+    let prod_h = tmp.path_str("ui_lay_prod.h");
+    let oracle_h = tmp.path_str("ui_lay_oracle.h");
+
+    let (c_prod, j_prod) = run_json(&[
+        "codegen", &fixture, "--target", "c", "--prefix", "ui_lay", "-o", &prod_h,
+    ]);
+    assert_eq!(c_prod, 0, "Route B codegen failed: {j_prod}");
+    assert_eq!(j_prod["abi_version"], C11_ABI_VERSION);
+    assert_eq!(j_prod["prefix"], "ui_lay");
+    assert_eq!(j_prod["non_abi_items"], serde_json::json!([]));
+    assert!(
+        j_prod["execution_dependencies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str().unwrap_or("").contains("finite-width boundary"))
+    );
+
+    let (c_ora, j_ora) = run_json(&[
+        "export-c",
+        &fixture,
+        "--target",
+        "flex_1d",
+        "--oracle",
+        "flex_1d_impl",
+        "--prefix",
+        "ui_lay",
+        "--max-inputs",
+        "24",
+        "-o",
+        &oracle_h,
+    ]);
+    assert_eq!(c_ora, 0, "Route A export-c failed: {j_ora}");
+    assert_eq!(j_ora["case_counts"]["decision_exact"], 3);
+
+    let make_driver = |includes: &str, tag: &str| {
+        format!(
+            r#"
+{includes}
+#include <assert.h>
+#include <stdio.h>
+
+int main(void) {{
+    assert(UI_LAY_FLEX_1D_CASE_COUNT >= 3u);
+    size_t checked = 0u;
+    for (size_t i = 0u; i < UI_LAY_FLEX_1D_CASE_COUNT; ++i) {{
+        const ui_lay_flex_1d_case_t *tc = &ui_lay_flex_1d_cases[i];
+        ui_lay_FlexOut_t actual = ui_lay_flex_1d_impl(
+            &tc->input.items,
+            tc->input.origin_x,
+            tc->input.container_w,
+            tc->input.gap);
+        assert(ui_lay_flex_1d_check_output(tc, &actual));
+        ++checked;
+    }}
+    printf("{tag}_OK checked=%zu\n", checked);
+    return 0;
+}}
+"#
+        )
+    };
+
+    let out_ab = compile_and_run_strict_c11(
+        &tmp,
+        "rb09_ab.c",
+        &["-O2", "-Wframe-larger-than=512"],
+        &make_driver(
+            "#include \"ui_lay_oracle.h\"\n#include \"ui_lay_prod.h\"",
+            "RB09_FLEX_AB",
+        ),
+    );
+    assert!(out_ab.contains("RB09_FLEX_AB_OK"), "out_ab={out_ab}");
+
+    let out_ba = compile_and_run_strict_c11(
+        &tmp,
+        "rb09_ba.c",
+        &["-O2", "-Wframe-larger-than=512"],
+        &make_driver(
+            "#include \"ui_lay_prod.h\"\n#include \"ui_lay_oracle.h\"",
+            "RB09_FLEX_BA",
+        ),
+    );
+    assert!(out_ba.contains("RB09_FLEX_BA_OK"), "out_ba={out_ba}");
+}
+
+// =============================================================================
+// RB-11: Real Vouch examples (`examples/abs/strict.vch` & `examples/checked/v1.vch`)
+// =============================================================================
+
+#[test]
+fn rb11_real_vouch_examples_abs_and_checked_v1() {
+    let root = workspace_root();
+    let tmp = Scratch::new("rb11_examples");
+
+    // -------------------------------------------------------------------------
+    // Part 1: `examples/abs/strict.vch` compiled directly via `vouch codegen --target c`
+    // -------------------------------------------------------------------------
+    let abs_vch = root.join("examples/abs/strict.vch");
+    let abs_vch_s = abs_vch.to_string_lossy().into_owned();
+    let abs_h = tmp.path_str("abs_strict.h");
+
+    let (c_abs, j_abs) = run_json(&[
+        "codegen", &abs_vch_s, "--target", "c", "--prefix", "abs_ex", "-o", &abs_h,
+    ]);
+    assert_eq!(c_abs, 0, "codegen examples/abs/strict.vch failed: {j_abs}");
+    assert_eq!(j_abs["abi_version"], C11_ABI_VERSION);
+    assert_eq!(j_abs["prefix"], "abs_ex");
+    assert_eq!(j_abs["non_abi_items"], serde_json::json!([]));
+
+    let abs_driver = r#"
+#include <setjmp.h>
+static jmp_buf g_env;
+static int g_traps = 0;
+#define VOUCH_C11_TRAP() do { ++g_traps; longjmp(g_env, 1); } while (0)
+
+#include "abs_strict.h"
+#include <assert.h>
+#include <stdio.h>
+
+int main(void) {
+    assert(abs_ex_abs_ok(INT64_C(0)) == INT64_C(0));
+    assert(abs_ex_abs_ok(INT64_C(42)) == INT64_C(42));
+    assert(abs_ex_abs_ok(-INT64_C(42)) == INT64_C(42));
+    assert(abs_ex_abs_ok(INT64_MAX) == INT64_MAX);
+    assert(abs_ex_abs_ok(-INT64_MAX) == INT64_MAX);
+
+    // `-INT64_MIN` must trap cleanly rather than invoking signed overflow UB!
+    if (setjmp(g_env) == 0) {
+        (void)abs_ex_abs_ok(INT64_MIN);
+        assert(0);
+    }
+    assert(g_traps == 1);
+    printf("RB11_ABS_STRICT_OK\n");
+    return 0;
+}
+"#;
+    let abs_out = compile_and_run_strict_c11(
+        &tmp,
+        "rb11_abs.c",
+        &["-O2", "-Wframe-larger-than=512"],
+        abs_driver,
+    );
+    assert!(abs_out.contains("RB11_ABS_STRICT_OK"), "abs_out={abs_out}");
+
+    // -------------------------------------------------------------------------
+    // Part 2: `examples/checked/v1.vch`
+    //   (a) Full file fails closed on `pair_sorted` (non-empty `[a, b]` ListLit).
+    //   (b) Read-only functions from `examples/checked/v1.vch` (`head_if_sorted` with
+    //       `Checked<List<Int>, is_sorted>`, `nonzero_reciprocal_bound`, `safe_div`,
+    //       `add_nonneg_impl`, `clamp_nonneg`) pass kernel Alethe proof gate using the
+    //       real `examples/checked/proofs/clamp_nonneg.alethe`, emit strict C11, and
+    //       pass Route A × Route B on `head_sorted_contract` in BOTH include orders!
+    // -------------------------------------------------------------------------
+    let checked_v1_path = root.join("examples/checked/v1.vch");
+    let checked_v1_s = checked_v1_path.to_string_lossy().into_owned();
+    let sorted_vpf = root
+        .join("examples/checked/proofs/checked_sorted.vpf")
+        .to_string_lossy()
+        .into_owned();
+    let clamp_alethe = root
+        .join("examples/checked/proofs/clamp_nonneg.alethe")
+        .to_string_lossy()
+        .into_owned();
+
+    // (a) Full `examples/checked/v1.vch` fails closed because `pair_sorted` allocates `[a, b]`.
+    let full_checked_out = tmp.path("must_not_exist_full_checked.h");
+    let full_checked_out_s = full_checked_out.to_string_lossy().into_owned();
+    let (c_full, j_full) = run_json(&[
+        "codegen",
+        &checked_v1_s,
+        "--target",
+        "c",
+        "--prefix",
+        "chk_v1",
+        "--proof",
+        &sorted_vpf,
+        "--alethe",
+        &clamp_alethe,
+        "--proof-target",
+        "clamp_nonneg",
+        "--obligation",
+        "checked:clamp_nonneg/checked_0@clamp_nonneg",
+        "-o",
+        &full_checked_out_s,
+    ]);
+    assert_eq!(
+        c_full, 2,
+        "full examples/checked/v1.vch must fail closed on non-empty ListLit in pair_sorted: {j_full}"
+    );
+    assert!(!full_checked_out.exists());
+
+    // (b) Strip only section 3 (`pair_sorted`) from real `examples/checked/v1.vch`, keeping
+    //     every read-only function & decision verbatim from the repository file!
+    let v1_raw = fs::read_to_string(&checked_v1_path).expect("read examples/checked/v1.vch");
+    let sec3_start = v1_raw
+        .find("// 3. Multi-step semantic proof:")
+        .expect("section 3 marker in examples/checked/v1.vch");
+    let sec4_start = v1_raw
+        .find("// 4. Cross-function consumer contract")
+        .expect("section 4 marker in examples/checked/v1.vch");
+    let v1_readonly_src = format!("{}{}", &v1_raw[..sec3_start], &v1_raw[sec4_start..]);
+    let v1_readonly_path = tmp.write("checked_v1_readonly.vch", &v1_readonly_src);
+
+    // Proof gate check: omitting `--alethe` for `clamp_nonneg` MUST fail closed (exit 2, no `-o`).
+    let unproved_chk_h = tmp.path("must_not_exist_chk_unproved.h");
+    let unproved_chk_s = unproved_chk_h.to_string_lossy().into_owned();
+    let (c_unp, j_unp) = run_json(&[
+        "codegen",
+        &v1_readonly_path,
+        "--target",
+        "c",
+        "--prefix",
+        "chk_v1",
+        "-o",
+        &unproved_chk_s,
+    ]);
+    assert_eq!(
+        c_unp, 2,
+        "missing clamp_nonneg proof must fail closed: {j_unp}"
+    );
+    assert!(!unproved_chk_h.exists());
+
+    // With real `clamp_nonneg.alethe`: succeeds and emits clean Route B v1 C11 header!
+    let chk_prod_h = tmp.path_str("chk_v1_prod.h");
+    let (c_chk, j_chk) = run_json(&[
+        "codegen",
+        &v1_readonly_path,
+        "--target",
+        "c",
+        "--prefix",
+        "chk_v1",
+        "--alethe",
+        &clamp_alethe,
+        "--proof-target",
+        "clamp_nonneg",
+        "--obligation",
+        "checked:clamp_nonneg/checked_0@clamp_nonneg",
+        "-o",
+        &chk_prod_h,
+    ]);
+    assert_eq!(c_chk, 0, "codegen checked v1 readonly failed: {j_chk}");
+    assert_eq!(j_chk["abi_version"], C11_ABI_VERSION);
+    assert_eq!(j_chk["prefix"], "chk_v1");
+    assert_eq!(j_chk["non_abi_items"], serde_json::json!([]));
+
+    // Export Route A oracle header for `head_sorted_contract` (`DEC_HEAD_SORTED_*`).
+    let chk_oracle_h = tmp.path_str("chk_v1_head_oracle.h");
+    let (c_ora, j_ora) = run_json(&[
+        "export-c",
+        &v1_readonly_path,
+        "--target",
+        "head_sorted_contract",
+        "--oracle",
+        "head_if_sorted",
+        "--prefix",
+        "chk_v1",
+        "--max-inputs",
+        "16",
+        "-o",
+        &chk_oracle_h,
+    ]);
+    assert_eq!(c_ora, 0, "export-c head_sorted_contract failed: {j_ora}");
+    assert_eq!(j_ora["case_counts"]["decision_exact"], 3);
+
+    let make_chk_driver = |includes: &str, tag: &str| {
+        format!(
+            r#"
+{includes}
+#include <assert.h>
+#include <stdio.h>
+
+int main(void) {{
+    // 1. Route A × Route B on `head_if_sorted` (`Checked<List<Int>, is_sorted>`)
+    assert(CHK_V1_HEAD_SORTED_CONTRACT_CASE_COUNT >= 3u);
+    size_t checked = 0u;
+    for (size_t i = 0u; i < CHK_V1_HEAD_SORTED_CONTRACT_CASE_COUNT; ++i) {{
+        const chk_v1_head_sorted_contract_case_t *tc = &chk_v1_head_sorted_contract_cases[i];
+        chk_v1_opt_int_t actual = chk_v1_head_if_sorted(&tc->input.xs);
+        assert(chk_v1_head_sorted_contract_check_output(tc, &actual));
+        ++checked;
+    }}
+
+    // 2. `clamp_nonneg` (Alethe-proved `Checked::from_proved`) & `add_nonneg_impl`
+    chk_v1_checked_is_nonneg_int_t c_neg = chk_v1_clamp_nonneg(-INT64_C(15));
+    chk_v1_checked_is_nonneg_int_t c_pos = chk_v1_clamp_nonneg(INT64_C(27));
+    assert(c_neg.value == INT64_C(0));
+    assert(c_pos.value == INT64_C(27));
+    assert(chk_v1_add_nonneg_impl(c_neg, c_pos) == INT64_C(27));
+
+    // 3. `nonzero_reciprocal_bound` (PathFacts auto-proved) & `safe_div`
+    chk_v1_opt_checked_is_nonzero_int_t nz0 = chk_v1_nonzero_reciprocal_bound(INT64_C(0));
+    chk_v1_opt_checked_is_nonzero_int_t nz3 = chk_v1_nonzero_reciprocal_bound(-INT64_C(3));
+    assert(!nz0.is_some);
+    assert(nz3.is_some);
+    assert(chk_v1_safe_div(INT64_C(21), nz3.value) == -INT64_C(7));
+
+    printf("{tag}_OK checked=%zu\n", checked);
+    return 0;
+}}
+"#
+        )
+    };
+
+    let out_ab = compile_and_run_strict_c11(
+        &tmp,
+        "rb11_chk_ab.c",
+        &["-O2", "-Wframe-larger-than=512"],
+        &make_chk_driver(
+            "#include \"chk_v1_head_oracle.h\"\n#include \"chk_v1_prod.h\"",
+            "RB11_CHK_AB",
+        ),
+    );
+    assert!(out_ab.contains("RB11_CHK_AB_OK"), "out_ab={out_ab}");
+
+    let out_ba = compile_and_run_strict_c11(
+        &tmp,
+        "rb11_chk_ba.c",
+        &["-O2", "-Wframe-larger-than=512"],
+        &make_chk_driver(
+            "#include \"chk_v1_prod.h\"\n#include \"chk_v1_head_oracle.h\"",
+            "RB11_CHK_BA",
+        ),
+    );
+    assert!(out_ba.contains("RB11_CHK_BA_OK"), "out_ba={out_ba}");
 }

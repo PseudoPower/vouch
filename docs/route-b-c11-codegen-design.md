@@ -1,6 +1,6 @@
-# Vouch Route B v0 工程设计 · 零堆分配 ISO C11 生产代码生成
+# Vouch Route B v0 / v1 工程设计 · 零堆分配 ISO C11 生产代码生成
 
-> 本文档定义 **Vouch Route B v0**（`vouch codegen --target c`）的完整架构、ABI 契约、VIR 降级规则、严格告警卫生与验收测试矩阵，作为 `vouch-vir`、`vouch-codegen-c` 与 `vouch-cli` 的直接实现规范。
+> 本文档定义 **Vouch Route B**（`vouch codegen --target c`）的完整架构、ABI 契约、VIR 降级规则、严格告警卫生与验收测试矩阵，覆盖 **v0（纯值零堆基线）** 与 **v1（Checked `Int`/`i64`、只读 `List<T>` 切片与有界循环、固定值 `inout`）**，作为 `vouch-vir`、`vouch-codegen-c` 与 `vouch-cli` 的直接实现规范。
 >
 > 关联基线：[架构 v5](mvp-architecture.md)（§4.1、§7.3、§8）、[S2.3/K2.2 `Checked<T, P>` 计划](s2-k2-part3-implementation-plan.md)、既有 Route A 零堆 C11 Oracle 导出（`vouch-c11-abi-v1`，`crates/vouch-codegen-c`）。
 
@@ -36,9 +36,9 @@ Vouch 面向嵌入式 C11 项目的两条互补路线共享同一套零堆数据
 
 | 阶段 | 能力范围 | 典型目标场景 |
 | --- | --- | --- |
-| **v0（本设计）** | 零堆纯值 ISO C11 生产代码生成：`Unit`、`bool`、`u64`（`CheckedU64`）、`Tuple`、`Option`、`Struct`、`Enum`、`Checked<T, P>`；`ByVal` + `ByRef`（`const T *`）；无循环/无容器/无 `@verify`；单头文件 `static inline`；与 Route A `vouch-c11-abi-v1` 全量互操作 | CartOS `ui_dirty.vch`、纯值状态机、协议解析/裁剪/校验微核 |
-| **v1（后续）** | 只读 `List<T>` 切片视图（复用 `vouch-c11-abi-v1` 的 `{ const T *data; size_t len; }`）、有界 `for` 循环与 `break`/`continue`、调用方提供固定容量输出缓冲区 / `inout`（`T *`）、以及前端新增 `i64`（`CheckedI64`）表面类型与防溢出有符号算术（含 `INT64_MIN / -1` 与 `-INT64_MIN` 陷阱） | 只读批次扫描、固定槽位原地更新（如 `cart_mem` 槽位表） |
-| **v2（后续）** | 固定容量有界容器（`BoundedList` / `BoundedMap` 静态容量缓冲）与零堆 `@verify(witness = ..., fallback = ...)` 运行期隔离包装壳（基于栈上或调用方暂存槽位的回滚与提交） | 带运行期 Witness 校验壳的嵌入式关键路径 |
+| **v0（已落地，字节级冻结）** | 零堆纯值 ISO C11 生产代码生成：`Unit`、`bool`、`u64`（`CheckedU64`）、`Tuple`、`Option`、`Struct`、`Enum`、`Checked<T, P>`；`ByVal` + `ByRef`（`const T *`）；无循环/无容器/无 `@verify`；单头文件 `static inline`；与 Route A `vouch-c11-abi-v1` 全量互操作 | CartOS `ui_dirty.vch`、纯值状态机、协议解析/裁剪/校验微核 |
+| **v1（已落地，见 §7）** | Checked 有符号 64 位整数（`Int` / `BigInt` 与 `CheckedI64` 统一按值降级为 `<prefix>_int_t` = `int64_t` + 防溢出/除零/`INT64_MIN` 陷阱 + 显式有限位宽信任边界披露）；只读 `List<T>` 切片视图（复用 `vouch-c11-abi-v1` 的 `{ const T *data; size_t len; }` + 空列表字面量 `[]` + `len`/`is_empty`/`get`/`contains`/`sum`）；有界 `for` 循环（含 `forall`/`exists` 量词、`break`/`continue`、嵌套循环与 `len > 0 && data == NULL` 陷阱防御）；固定值 `inout`（`InOutMut -> T *` + 嵌套转发与局部 `let mut` 转发 + 别名快照保护）。纯 v0 模块保持 100% 字节一致 | CartOS `ui_layout` Flex 1D、`ui_focus`、`examples/abs/strict.vch`、`examples/checked/v1.vch` 只读切片与 `Checked<List<Int>, is_sorted>` |
+| **v2（后续）** | 固定容量有界容器（`BoundedList` / `BoundedMap` 静态容量缓冲、可变 `inout List`/`Map`）与零堆 `@verify(witness = ..., fallback = ...)` 运行期隔离包装壳（基于栈上或调用方暂存槽位的回滚与提交） | 带运行期 Witness 校验壳的嵌入式关键路径、`cart_mem` 槽位表 |
 
 ---
 
@@ -634,3 +634,69 @@ VOUCH_C11_UNUSED static inline uint64_t <prefix>_u64_checked_rem(uint64_t _vouch
 | **RB-05** | `vouch-codegen-c` 端到端陷阱测试 | `CheckedU64` 与安全边界陷阱验证 | ① 使用自定义 `#define VOUCH_C11_TRAP() longjmp(env, 1)` 在单进程内精确捕获全部 7 类陷阱：`u64` 加法上溢、减法下溢、乘法上溢、除零、取模零、`ByRef` 空指针入参、外部构造非法 `Enum.tag`；② 使用默认 `VOUCH_C11_TRAP()`（`abort()`）在子进程中验证溢出/除零触发非零信号终止（`SIGABRT`） |
 | **RB-06** | `vouch-cli` 端到端差分测试 | 仓库内自包含 Route A × Route B 双向对拍 | 编写含 `Struct`/`Enum`/`Tuple`/`Option`/`Checked`/守卫 `match` 的独立 `.vch` 夹具，分别运行 `vouch codegen --target c --prefix demo` 与 `vouch export-c --prefix demo`，验证 **A→B** 与 **B→A** 两种 `#include` 顺序下均零告警编译，且 Route B 生产函数输出 100% 通过 Route A `check_output` 校验 |
 | **RB-07** | `vouch-cli` 真实目标差分测试 | **CartOS `ui_dirty.vch` Route A × Route B 全量自洽对拍** | 对 `/Users/han/projects/cartos/verify/ui_dirty/specs/ui_dirty.vch`（含 `decisions/` 与 `domain.toml`，遵循既有 `VOUCH_REQUIRE_CARTOS=1` 环境约定，本地存在时自动执行）：① 生成 Route B 生产头 `ui_dirty_prod.h`（`--prefix ui_dirty`）；② 导出 `clip_rect`、`dirty_bounds`、`dirty_add` 三个 Route A 向量头（同 `--prefix ui_dirty`）；③ 在单一 `.c` 驱动中同时包含全部 4 个头文件（并验证两种 include 顺序），在 `-std=c11 -Wall -Wextra -Werror -Wshadow -Wconversion -Wpedantic` 及 `-O2 -Wframe-larger-than=512` 下零告警编译；④ 遍历全部导出用例（`DECISION_EXACT`、`DECISION_WHERE`、`SAMPLED_ORACLE`），逐条断言 Route B 生产实现（`ui_dirty_clip_rect_impl`、`ui_dirty_dirty_bounds_impl`、`ui_dirty_dirty_add_impl`）输出 100% 通过 Route A `*_check_output`！ |
+| **RB-08** | `vouch-codegen-c` 端到端陷阱与范围测试 | **Route B v1 Checked `Int`/`i64` 算术与全部 6 类有符号陷阱** | 覆盖 `BigInt` 与 `CheckedI64` 两种 VIR 表示、全部 6 类有符号陷阱（`INT64_MAX + 1` / `INT64_MIN + (-1)`、`INT64_MIN - 1` / `0 - INT64_MIN`、`INT64_MIN * -1` / `-1 * INT64_MIN` 及四象限溢出、`INT64_MIN / -1` 与除零、`INT64_MIN % -1` 与取模零、`-INT64_MIN`）、精确非陷阱边界值、向零截断 `/` `%` 语义、折叠字面量 `-9223372036854775808`、`IntLit`/`I64Lit` 模式匹配、默认 `abort()` `SIGABRT` 子进程验证、以及超出 `i64::MIN..=i64::MAX` 字面量与模式时的 `C11CodegenError::IntOutOfI64Range` fail-closed 编译期拒绝 |
+| **RB-09** | `vouch-codegen-c` + `vouch-cli` 端到端与差分测试 | **只读 `List<T>` 切片、有界循环与迷你 `ui_layout` Flex 1D 求解器** | 覆盖 `len`（含 64 位下 `len > INT64_MAX` 陷阱）、`is_empty`、`get`（界内/负下标/越界/NULL `data` 陷阱）、`contains`（标量 + 含 dirty padding 的 `LayoutItem` 结构体）、`sum`（含溢出陷阱）、空 `ListLit`（`[]`）、切片深等 `==`、`for x in xs` 含 `break`（含 `match` 内 `break`）/`continue`/嵌套循环/未使用绑定/`forall`/`exists` 量词、以及 `len > 0 && data == NULL` 全解引用点陷阱；并在 `vouch-cli` 中用迷你 `ui_layout` Flex 1D 求解器完成 **Route A × Route B 双向 `#include` 顺序对拍**（`-O2 -Wframe-larger-than=512` 零告警） |
+| **RB-10** | `vouch-codegen-c` 端到端与拒绝测试 | **固定值 `inout`（`InOutMut -> T *`）与 fail-closed 边界** | 覆盖标量（`Int`）、结构体（`Cursor`）、枚举（`Mode`）、`Checked<Int, P>` 的 `inout` 参数、`outer -> mid -> leaf` 嵌套 `inout` 转发、局部 `let mut` 传 `inout`、`match` 中安全修改 `inout`、后续参数含 `inout` 变更时的快照防别名保护、NULL `inout` 指针陷阱（`longjmp` 捕获），并断言 `inout List<T>`、`inout Checked<List<Int>, P>`、重复别名 `f(inout x, inout x)`、`DeltaMapMut`、`CowStageMut` 与 `@verify` 均 fail-closed 拒绝 |
+| **RB-11** | `vouch-cli` 真实仓库示例测试 | **真实 Vouch 示例 `examples/abs/strict.vch` 与 `examples/checked/v1.vch`** | ① 直接对 `examples/abs/strict.vch` 运行 `vouch codegen --target c`，严格告警编译运行并验证 `abs_ok(INT64_MIN)` 触发 `VOUCH_C11_TRAP()`；② 断言完整 `examples/checked/v1.vch` 因 `pair_sorted` 构造非空 `[a, b]` `ListLit` 而 fail-closed 拒绝（退出码 `2` 且不创建 `-o`）；③ 提取 `examples/checked/v1.vch` 的全部只读函数（`is_sorted`、`head_if_sorted` 含 `Checked<List<Int>, is_sorted>`、`nonzero_reciprocal_bound`、`safe_div`、`add_nonneg_impl`、`clamp_nonneg`），验证缺省 `--alethe` 被小核门禁拒绝、传入真实 `examples/checked/proofs/clamp_nonneg.alethe` 放行，并在严格告警与 `-Wframe-larger-than=512` 下完成 `head_sorted_contract` 的 **Route A × Route B 双向对拍**与全函数实测 |
+
+---
+
+## 7. Route B v1 增量设计规范（Checked `Int`/`i64`、只读 `List<T>` 切片与固定值 `inout`）
+
+Route B v1 在 **100% 保持 Route A 字节等价及 Route B v0 头文件字节等价**（纯 v0 模块仍发射 `Route B v0` 头部且不附加 `i64` 辅助块，确保 CartOS `ui_dirty_gen.h` 零字节漂移）的前提下，解锁嵌入式 UI 布局与状态微核（如 `ui_layout`、`ui_focus`）所需的三大零堆能力。
+
+### 7.1 调用约定与 `Int` 按值（`ByVal`）归一化决策
+
+在 `vouch-vir` 中，`VirType::Int(VirIntRepr::BigInt)` 的默认只读传参模式为 `VirPassMode::ByRef`（因为 Rust 后端将其降级为堆分配的 `vouch_rt::Int`），而 `VirType::Int(VirIntRepr::CheckedI64)` 为 `VirPassMode::ByVal`。在 ISO C11 零堆后端中，两者均映射到 `vouch-c11-abi-v1` 的 8 字节标量 `typedef int64_t <prefix>_int_t;`（且 Route A 同样将 `<prefix>_int_t` 视为值标量）。
+
+因此，Route B v1 定义统一的 C11 标量判定 `is_c11_scalar` 与有效传参模式 `effective_c11_param_mode`（在原型声明、函数定义、调用点、`Checked` 构造器与模式绑定 5 处 100% 一致）：
+
+| VIR 类型与传参模式 | Route B v1 C11 签名 | 入口防御与说明 |
+| --- | --- | --- |
+| `Unit`、`Bool`、`CheckedU64`、`Int`（`BigInt` \| `CheckedI64`）、`Checked<C11Scalar, P>`（只读 `ByVal` 或 `ByRef`） | `T _vouch_p_<name>`（**按值**） | 无指针间接开销（适配 32 位 ESP32 寄存器传递）；未读取时补 `(void)_vouch_p_<name>;` |
+| `Tuple`、`Option`、`Struct`、`Enum`、`List<T>`、`Checked<Composite, P>`（只读 `ByRef`） | `const T *_vouch_p_<name>`（非空常量指针） | 函数入口 `if (_vouch_p_<x> == NULL) { VOUCH_C11_TRAP(); return <zero>; }` |
+| 固定值类型（`Unit`/`Bool`/`u64`/`Int`/`i64`/`Tuple`/`Option`/`Struct`/`Enum`/`Checked<Fixed, P>`）的 `InOutMut` | `T *_vouch_p_<name>`（非空可变指针） | 函数入口 `NULL` 守卫；读为 `(*_vouch_p_<x>)` / `_vouch_p_<x>->f`，写为 `(*_vouch_p_<x>) = ...;` |
+| `InOutMut` 用于 `List<T>`、`Map<K, V>`、`Checked<List/Map, P>`，或 `DeltaMapMut` / `CowStageMut` | **fail-closed 拒绝** | `C11CodegenError::UnsupportedPassMode`（留待 v2 有界容器） |
+
+### 7.2 Checked 有符号 64 位整数（`Int` / `i64`）与有限位宽信任边界
+
+1. **字面量与范围检查**：
+   - `VirExpr::IntLit(s)` 与 `VirPattern::IntLit(s)` 经 `i64::from_str` 校验，超出 `i64::MIN..=i64::MAX` 时 fail-closed 返回 `C11CodegenError::IntOutOfI64Range`；
+   - 特别折叠前端解析 `-9223372036854775808` 产生的 `Unary::Neg(IntLit("9223372036854775808"))` 为合法的 `i64::MIN`；
+   - 为严格遵循 ISO C11 §7.20.4.1（`INT64_C` 参数必须为无符号十进制常量），发射规则为：`v == i64::MIN` -> `(-INT64_C(9223372036854775807) - INT64_C(1))`，`v < 0` -> `(-INT64_C(|v|))`，`v >= 0` -> `INT64_C(v)`。
+2. **零 UB 可移植检查算术（`#ifndef <PREFIX>_I64_CHECKED_ARITH_DEFINED`，仅当模块使用 `Int`/`i64` 时发射）**：
+   - `<p>_i64_checked_add(a, b)`：使用 `b > 0 && a > INT64_MAX - b` 与 `b < 0 && a < INT64_MIN - b`（绝不触发有符号溢出 UB）；
+   - `<p>_i64_checked_sub(a, b)`：使用 `b < 0 && a > INT64_MAX + b` 与 `b > 0 && a < INT64_MIN + b`；
+   - `<p>_i64_checked_mul(a, b)`：按四象限符号分派，显式处理 `0`、正正、正负、负正、负负（含 `INT64_MIN * -1` 与 `-1 * INT64_MIN` 陷阱）；
+   - `<p>_i64_checked_div(a, b)` / `<p>_i64_checked_rem(a, b)`：检查 `b == 0 || (a == INT64_MIN && b == (-INT64_C(1)))`（ISO C11 `/` `%` 向零截断，与 Vouch `Int` 一致）；
+   - `<p>_i64_checked_neg(a)`：检查 `a == INT64_MIN`。
+3. **显式有限位宽信任边界披露**：
+   - Vouch 核与前端 `Int` 为数学任意精度整数，而在零堆 Route B v1 中降级为有符号 64 位 `int64_t`；因此形式化证明的性质在运行期遵循 **soundness up to trap**（无静默回绕，任意 64 位溢出/下溢/除零/`-INT64_MIN` 必触发 `VOUCH_C11_TRAP()`）。
+   - 该边界在两处同时显式披露：① 生成头文件顶部注释块（当模块使用 `Int`/`i64` 时发射）；② `check_backend_boundary(&vir, VirBackendTarget::C11)` 的 `execution_dependencies` 与 `integer_representation_notes`。
+
+### 7.3 只读 `List<T>` 切片视图与有界循环（`ForList` / `Break` / `Continue`）
+
+1. **切片布局与空指针/空数据防御**：
+   - 直接复用 `vouch-c11-abi-v1` 的 `typedef struct { const T *data; size_t len; } <p>_slice_<elem>_t;`（零堆分配、与 Route A 测试向量数组零拷贝互通）；
+   - 合法空切片为 `{ .data = NULL, .len = (size_t)0u }`（空 `VirExpr::ListLit { items: [] }` 合法；任意非空 `ListLit` fail-closed 拒绝，避免动态或悬垂栈指针）；
+   - 所有切片解引用路径（`ForList`、界内 `ListGet`、`ListContains`、`ListSumInt`、`List` 相等 `==`/`!=`）均检查 `len > (size_t)0u && data == NULL` 并在违规时触发 `VOUCH_C11_TRAP()`（绝不解引用空指针）。
+2. **只读容器操作（5 项支持 / 14 项继续 fail-closed 拒绝）**：
+   - `ListLen(xs)`：通过 `(uint64_t)(len) > (uint64_t)INT64_MAX` 跨 32/64 位无告警防截断校验，越界触发 `VOUCH_C11_TRAP()`，否则返回 `(<p>_int_t)(len)`；
+   - `ListIsEmpty(xs)`：`(bool)(len == (size_t)0u)`；
+   - `ListGet { list, index }`：`idx < 0 || (uint64_t)idx >= (uint64_t)len` 返回 `None`；界内时检查 `data != NULL` 后返回 `Some(data[(size_t)idx])`；
+   - `ListContains { list, elem }`：有界 `for` 循环，标量直接 `==`，复合类型调用 `<p>_eq_*`（嵌套 `List` 先检 NULL `data`）；
+   - `ListSumInt(xs)`：有界 `for` 循环以 `<p>_i64_checked_add` 累加；
+   - `ListConcat`、`ListPush`、`ListMap`、`ListFilter`、`ListFold` 及全部 `Map*` 操作继续 fail-closed 拒绝。
+3. **有界循环 `ForList`、`Break`、`Continue`**：
+   - `ForList` 发射 `for (size_t _vouch_iN = (size_t)0u; _vouch_iN < len; ++_vouch_iN)`（循环变量 `_vouch_i0, _vouch_i1, ...` 函数内唯一，免疫 `-Wshadow`）；
+   - 标量元素按值绑定，复合元素按 `const T *_vouch_l_<var> = &data[_vouch_iN];` 零拷贝绑定；`_` 不发射变量，未读绑定补 `(void)`；
+   - `Break` / `Continue` 校验 `loop_depth > 0`（循环外 fail-closed 拒绝）；因 `Match` 降级采用 `if`/`else if`/`else`（从不使用 C `switch`），`match` 分支内的 `break` 可准确跳出内层 `ForList`（同时无缝支持前端 `forall`/`exists` 有界量词降级）。
+
+### 7.4 固定值 `inout`（`InOutMut`）降级与防别名规则
+
+1. **读写与转发**：
+   - `Assign` 写入 `InOutMut` 参数发射 `(*_vouch_p_<name>) = ...;`；
+   - `Call` 传递 `inout` 实参时，若实参为本函数的 `InOutMut` 参数则直接转发 `_vouch_p_<name>`，若为局部 `let mut` 则传 `&_vouch_l_<name>`；
+   - 禁止单次调用中将同一可变变量重复传入多个 `inout` 槽位（fail-closed 拒绝），并在后续实参含 `inout` 或 `Assign` 时对前置借用/标量实参执行快照保护，同时 `match` 对可变 scrutinee 先快照再匹配。
+2. **明确保持 v2 延后（fail-closed）**：
+   - `InOutMut` on `List`/`Map`/`Checked<List/Map>`、`DeltaMapMut`、`CowStageMut`、`@verify` 包装壳、`Map`、`ForMap`、`MapSet`/`MapRemove`、`ListPush`、非空 `ListLit`、`CheckedI128`、`OldBase`。
