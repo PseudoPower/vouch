@@ -167,7 +167,7 @@ fn extract_obligation_param_names(
                 .find(|l| l.target_contract == c.id && l.name == ob.id.law_name)
                 .map(|l| l.params.iter().map(|p| p.name.clone()).collect())
         }),
-        PropertyKind::UserTheorem => module
+        PropertyKind::UserTheorem | PropertyKind::CheckedConstruct => module
             .find_function(&ob.id.target_name)
             .map(|f| f.params.iter().map(|p| p.name.clone()).collect()),
     };
@@ -319,6 +319,10 @@ pub fn smt_sort_name(ty: &VclType, admitted: &AdmittedEnv) -> String {
             smt_sort_name(ret_ty, admitted),
             smt_sort_name(state_ty, admitted)
         ),
+        VclType::Checked { pred, .. } => admitted
+            .get(*pred)
+            .map(|d| format!("Checked_{}", d.def.name))
+            .unwrap_or_else(|| format!("Checked_{}", pred.0)),
     }
 }
 
@@ -441,6 +445,18 @@ impl<'a> TermEnv<'a> {
 
     pub fn admitted(&self) -> &'a AdmittedEnv {
         self.admitted
+    }
+
+    pub fn infer_type(&self, term: &VclTerm) -> Option<VclType> {
+        let mut vcl_scope = BTreeMap::new();
+        for scope in &self.scopes {
+            for binding in scope.values() {
+                if let VarBinding::Var(vid, ty) = binding {
+                    vcl_scope.insert(*vid, ty.clone());
+                }
+            }
+        }
+        infer_term_type(term, &vcl_scope, self.admitted)
     }
 
     pub fn alloc_fresh_var(&mut self) -> Result<VarId, AletheError> {
@@ -881,6 +897,9 @@ impl<'a> TermEnv<'a> {
             | "list_get" | "list_contains" | "list_push" | "list_concat" | "map_len"
             | "map_contains" | "map_get" | "map_set" | "map_remove" => {
                 self.translate_container_op(head, &items[1..], step_id)
+            }
+            other if other == "checked_value" || other.starts_with("checked_value$") => {
+                self.translate_checked_value(other, &items[1..], step_id)
             }
             other => self.translate_call_or_macro(other, &items[1..], step_id),
         }
@@ -1976,6 +1995,43 @@ impl<'a> TermEnv<'a> {
         Ok(wrap_term_expr(term, ret_ty))
     }
 
+    fn translate_checked_value(
+        &mut self,
+        head: &str,
+        args: &[SExpr],
+        step_id: Option<&str>,
+    ) -> Result<TranslatedExpr, AletheError> {
+        if args.len() != 1 {
+            return Err(AletheError::TypeMismatch {
+                step_id: step_id.map(str::to_string),
+                message: format!("`{head}` expects 1 argument, got {}", args.len()),
+            });
+        }
+        let (inner_term, inner_ty) = self.translate_term(&args[0], step_id)?;
+        let VclType::Checked { inner, .. } = &inner_ty else {
+            return Err(AletheError::TypeMismatch {
+                step_id: step_id.map(str::to_string),
+                message: format!("`{head}` expects Checked<T, P>, got {inner_ty}"),
+            });
+        };
+        if let Some(expected_sort) = head.strip_prefix("checked_value$") {
+            let actual_sort = smt_sort_name(&inner_ty, self.admitted);
+            if expected_sort != actual_sort {
+                return Err(AletheError::TypeMismatch {
+                    step_id: step_id.map(str::to_string),
+                    message: format!(
+                        "`{head}` expects sort '{expected_sort}', got '{actual_sort}'"
+                    ),
+                });
+            }
+        }
+        let term = VclTerm::CheckedValue {
+            expr: Box::new(inner_term),
+            origin: None,
+        };
+        Ok(wrap_term_expr(term, (**inner).clone()))
+    }
+
     fn translate_call_or_macro(
         &mut self,
         head: &str,
@@ -2251,6 +2307,17 @@ fn register_sort_recursive(
             register_sort_recursive(ret_ty, admitted, out);
             register_sort_recursive(state_ty, admitted, out);
         }
+        VclType::Checked { inner, pred } => {
+            let pred_tag = admitted
+                .get(*pred)
+                .map(|d| d.def.name.clone())
+                .unwrap_or_else(|| pred.0.to_string());
+            out.insert(
+                format!("Checked_{}_{}", smt_sort_name(inner, admitted), pred_tag),
+                ty.clone(),
+            );
+            register_sort_recursive(inner, admitted, out);
+        }
         _ => {}
     }
 }
@@ -2267,7 +2334,9 @@ fn collect_nominal_ids(
         VclType::Enum(id) => {
             enums.insert(*id);
         }
-        VclType::Option(t) | VclType::List(t) => collect_nominal_ids(t, structs, enums),
+        VclType::Option(t) | VclType::List(t) | VclType::Checked { inner: t, .. } => {
+            collect_nominal_ids(t, structs, enums);
+        }
         VclType::Map(k, v) => {
             collect_nominal_ids(k, structs, enums);
             collect_nominal_ids(v, structs, enums);
@@ -2338,7 +2407,10 @@ fn collect_vars_in_term(term: &VclTerm, max_var: &mut u32) {
             | VclTerm::SomeLit { value: expr, .. }
             | VclTerm::FieldProj { base: expr, .. }
             | VclTerm::StepContinue { state: expr, .. }
-            | VclTerm::StepReturn { value: expr, .. } => stack.push(expr),
+            | VclTerm::StepReturn { value: expr, .. }
+            | VclTerm::CheckedCheck { expr, .. }
+            | VclTerm::CheckedFromProved { expr, .. }
+            | VclTerm::CheckedValue { expr, .. } => stack.push(expr),
             VclTerm::Binary { lhs, rhs, .. }
             | VclTerm::ListCons {
                 head: lhs,
@@ -2587,6 +2659,22 @@ pub fn infer_term_type(
             };
             let v2 = admitted.get(*map_def)?.def.ret_ty.clone();
             Some(VclType::Map(k, Box::new(v2)))
+        }
+        VclTerm::CheckedCheck { inner_ty, pred, .. } => {
+            Some(VclType::Option(Box::new(VclType::Checked {
+                inner: Box::new(inner_ty.clone()),
+                pred: *pred,
+            })))
+        }
+        VclTerm::CheckedFromProved { inner_ty, pred, .. } => Some(VclType::Checked {
+            inner: Box::new(inner_ty.clone()),
+            pred: *pred,
+        }),
+        VclTerm::CheckedValue { expr, .. } => {
+            let VclType::Checked { inner, .. } = infer_term_type(expr, scope, admitted)? else {
+                return None;
+            };
+            Some(*inner)
         }
     }
 }

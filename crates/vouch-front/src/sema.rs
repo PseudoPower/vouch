@@ -10,8 +10,7 @@ use crate::span::{DiagCode, Diagnostic, SourceMap, Span};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ContractId(pub u32);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct FnId(pub u32);
+pub use crate::ast::FnId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct LawId(pub u32);
@@ -311,6 +310,24 @@ pub enum TypedExprKind {
         stmts: Vec<TypedStmt>,
         tail: Option<Box<TypedExpr>>,
     },
+    CheckedCheck {
+        inner_ty: ValType,
+        pred_id: FnId,
+        pred_name: String,
+        expr: Box<TypedExpr>,
+    },
+    CheckedFromProved {
+        inner_ty: ValType,
+        pred_id: FnId,
+        pred_name: String,
+        expr: Box<TypedExpr>,
+    },
+    CheckedValue {
+        inner_ty: ValType,
+        pred_id: FnId,
+        pred_name: String,
+        expr: Box<TypedExpr>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -424,6 +441,23 @@ pub struct TypedProgram {
 }
 
 #[derive(Debug, Clone)]
+struct PreContractInfo {
+    id: ContractId,
+    has_requires: bool,
+}
+
+#[derive(Debug, Clone)]
+struct PreFnInfo {
+    id: FnId,
+    flavor: FnFlavor,
+    params: Vec<ParamAst>,
+    ret_ty: TypeAst,
+    has_requires: bool,
+    implements_contract: Option<String>,
+    has_verify_attr: bool,
+}
+
+#[derive(Debug, Clone)]
 struct ContractSig {
     id: ContractId,
     name: String,
@@ -483,6 +517,7 @@ pub(crate) fn resolve_with_sources(
         return Err(checker.diags);
     }
     checker.check_bodies(files);
+    checker.check_checked_predicate_cycles();
     checker.check_verify_policies(files, sources);
     if !checker.diags.is_empty() {
         return Err(checker.diags);
@@ -511,6 +546,13 @@ struct Checker {
     /// Unqualified variant name -> `[(EnumId, variant_idx)]`
     variant_index: BTreeMap<String, Vec<(EnumId, usize)>>,
 
+    pre_contracts: BTreeMap<String, PreContractInfo>,
+    pre_fns: BTreeMap<String, PreFnInfo>,
+    other_top_kinds: BTreeMap<String, &'static str>,
+    checked_pred_uses: Vec<(FnId, String, Span)>,
+    reported_cyclic_spans: BTreeSet<Span>,
+    reported_cyclic_preds: BTreeSet<FnId>,
+
     top_names: BTreeMap<String, Span>,
     contract_sigs: BTreeMap<String, ContractSig>,
     contract_sigs_by_id: BTreeMap<ContractId, ContractSig>,
@@ -534,11 +576,15 @@ impl Checker {
         id
     }
 
-    fn register_type_name(&mut self, name: &str, span: Span) -> bool {
-        if matches!(
+    fn is_builtin_type_name(name: &str) -> bool {
+        matches!(
             name,
-            "Int" | "Bool" | "bool" | "u64" | "List" | "Map" | "Option"
-        ) {
+            "Int" | "Bool" | "bool" | "u64" | "List" | "Map" | "Option" | "Checked"
+        )
+    }
+
+    fn register_type_name(&mut self, name: &str, span: Span) -> bool {
+        if Self::is_builtin_type_name(name) {
             self.diags.push(Diagnostic::new(
                 DiagCode::E0201DuplicateSymbol,
                 format!("cannot shadow built-in type '{name}'"),
@@ -596,11 +642,16 @@ impl Checker {
             }
         }
 
+        // Pass 1a.2: pre-allocate deterministic ContractIds and FnIds for all top-level items
+        // so `Checked<T, P>` in type aliases, structs, and enums can resolve forward-declared `P`.
+        self.pre_register_items(files);
+
         // Pass 1b: resolve all type aliases with cycle detection.
         let alias_names: Vec<String> = self.raw_aliases.keys().cloned().collect();
         for name in alias_names {
             let mut visiting = BTreeSet::new();
-            let _ = self.resolve_alias(&name, &mut visiting);
+            let mut visiting_preds = BTreeSet::new();
+            let _ = self.resolve_alias(&name, &mut visiting, &mut visiting_preds);
         }
 
         // Pass 1c: resolve struct fields and enum variants.
@@ -680,7 +731,94 @@ impl Checker {
         }
     }
 
-    fn resolve_alias(&mut self, name: &str, visiting: &mut BTreeSet<String>) -> Option<ValType> {
+    fn pre_register_items(&mut self, files: &[FileAst]) {
+        let mut seen_top = BTreeSet::new();
+        for file in files {
+            for item in &file.items {
+                match item {
+                    ItemAst::TypeAlias(_) | ItemAst::Struct(_) | ItemAst::Enum(_) => {}
+                    ItemAst::Contract(c) => {
+                        if seen_top.insert(c.name.clone()) {
+                            let cid = ContractId(self.next_contract_id);
+                            self.next_contract_id += 1;
+                            self.pre_contracts.insert(
+                                c.name.clone(),
+                                PreContractInfo {
+                                    id: cid,
+                                    has_requires: !c.requires.is_empty(),
+                                },
+                            );
+                        }
+                    }
+                    ItemAst::Spec(s) => {
+                        if seen_top.insert(s.name.clone()) {
+                            let cid = ContractId(self.next_contract_id);
+                            self.next_contract_id += 1;
+                            let fid = FnId(self.next_fn_id);
+                            self.next_fn_id += 1;
+                            self.pre_contracts.insert(
+                                s.name.clone(),
+                                PreContractInfo {
+                                    id: cid,
+                                    has_requires: !s.requires.is_empty(),
+                                },
+                            );
+                            self.pre_fns.insert(
+                                s.name.clone(),
+                                PreFnInfo {
+                                    id: fid,
+                                    flavor: FnFlavor::Total,
+                                    params: s.params.clone(),
+                                    ret_ty: s.ret_ty.clone(),
+                                    has_requires: !s.requires.is_empty(),
+                                    implements_contract: None,
+                                    has_verify_attr: false,
+                                },
+                            );
+                        }
+                    }
+                    ItemAst::Function(f) => {
+                        if seen_top.insert(f.name.clone()) {
+                            let fid = FnId(self.next_fn_id);
+                            self.next_fn_id += 1;
+                            self.pre_fns.insert(
+                                f.name.clone(),
+                                PreFnInfo {
+                                    id: fid,
+                                    flavor: f.flavor,
+                                    params: f.params.clone(),
+                                    ret_ty: f.ret_ty.clone(),
+                                    has_requires: !f.requires.is_empty(),
+                                    implements_contract: f
+                                        .implements
+                                        .as_ref()
+                                        .map(|imp| imp.contract_name.clone()),
+                                    has_verify_attr: f.verify.is_some(),
+                                },
+                            );
+                        }
+                    }
+                    ItemAst::Law(l) => {
+                        if seen_top.insert(l.name.clone()) {
+                            self.other_top_kinds.insert(l.name.clone(), "law");
+                        }
+                    }
+                    ItemAst::Decision(d) => {
+                        if seen_top.insert(d.name.clone()) {
+                            self.other_top_kinds.insert(d.name.clone(), "decision");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn resolve_alias(
+        &mut self,
+        name: &str,
+        visiting: &mut BTreeSet<String>,
+        visiting_preds: &mut BTreeSet<FnId>,
+    ) -> Option<ValType> {
         if let Some(t) = self.resolved_aliases.get(name) {
             return Some(t.clone());
         }
@@ -693,7 +831,7 @@ impl Checker {
             ));
             return None;
         }
-        let resolved = self.resolve_type_inner(&target, visiting)?;
+        let resolved = self.resolve_type_inner(&target, visiting, visiting_preds)?;
         visiting.remove(name);
         self.resolved_aliases
             .insert(name.to_string(), resolved.clone());
@@ -702,19 +840,21 @@ impl Checker {
 
     fn resolve_type(&mut self, ty: &TypeAst) -> Option<ValType> {
         let mut visiting = BTreeSet::new();
-        self.resolve_type_inner(ty, &mut visiting)
+        let mut visiting_preds = BTreeSet::new();
+        self.resolve_type_inner(ty, &mut visiting, &mut visiting_preds)
     }
 
     fn resolve_type_inner(
         &mut self,
         ty: &TypeAst,
         visiting: &mut BTreeSet<String>,
+        visiting_preds: &mut BTreeSet<FnId>,
     ) -> Option<ValType> {
         match ty {
             TypeAst::Tuple { elems, .. } => {
                 let mut ts = Vec::with_capacity(elems.len());
                 for e in elems {
-                    ts.push(self.resolve_type_inner(e, visiting)?);
+                    ts.push(self.resolve_type_inner(e, visiting, visiting_preds)?);
                 }
                 Some(ValType::Tuple(ts))
             }
@@ -740,7 +880,7 @@ impl Checker {
                         ));
                         return None;
                     }
-                    let inner = self.resolve_type_inner(&args[0], visiting)?;
+                    let inner = self.resolve_type_inner(&args[0], visiting, visiting_preds)?;
                     Some(ValType::List(Box::new(inner)))
                 }
                 "Option" => {
@@ -752,7 +892,7 @@ impl Checker {
                         ));
                         return None;
                     }
-                    let inner = self.resolve_type_inner(&args[0], visiting)?;
+                    let inner = self.resolve_type_inner(&args[0], visiting, visiting_preds)?;
                     Some(ValType::Option(Box::new(inner)))
                 }
                 "Map" => {
@@ -764,7 +904,7 @@ impl Checker {
                         ));
                         return None;
                     }
-                    let k = self.resolve_type_inner(&args[0], visiting)?;
+                    let k = self.resolve_type_inner(&args[0], visiting, visiting_preds)?;
                     if !matches!(k, ValType::U64 | ValType::Int | ValType::Bool) {
                         self.diags.push(Diagnostic::new(
                             DiagCode::E0203TypeMismatch,
@@ -773,13 +913,223 @@ impl Checker {
                         ));
                         return None;
                     }
-                    let v = self.resolve_type_inner(&args[1], visiting)?;
+                    let v = self.resolve_type_inner(&args[1], visiting, visiting_preds)?;
                     Some(ValType::Map(Box::new(k), Box::new(v)))
+                }
+                "Checked" => {
+                    if args.len() != 2 {
+                        self.diags.push(Diagnostic::new(
+                            DiagCode::E0204ArityMismatch,
+                            format!(
+                                "`Checked<T, P>` expects 2 type arguments, got {}",
+                                args.len()
+                            ),
+                            Some(*span),
+                        ));
+                        return None;
+                    }
+                    let inner = self.resolve_type_inner(&args[0], visiting, visiting_preds)?;
+                    let TypeAst::Named {
+                        name: pred_name,
+                        args: p_args,
+                        span: pred_span,
+                    } = &args[1]
+                    else {
+                        self.diags.push(Diagnostic::new(
+                            DiagCode::E0217InvalidCheckedType,
+                            "second argument of `Checked<T, P>` must be a predicate function name, found tuple type",
+                            Some(args[1].span()),
+                        ));
+                        return None;
+                    };
+                    if !p_args.is_empty() {
+                        self.diags.push(Diagnostic::new(
+                            DiagCode::E0217InvalidCheckedType,
+                            format!(
+                                "predicate '{pred_name}' in `Checked<T, P>` cannot take generic type arguments"
+                            ),
+                            Some(*pred_span),
+                        ));
+                        return None;
+                    }
+                    let Some(pre_fn) = self.pre_fns.get(pred_name).cloned() else {
+                        if self.pre_contracts.contains_key(pred_name) {
+                            self.diags.push(Diagnostic::new(
+                                DiagCode::E0217InvalidCheckedType,
+                                format!(
+                                    "predicate '{pred_name}' in `Checked<T, P>` cannot be an abstract contract; expected a `total fn`"
+                                ),
+                                Some(*pred_span),
+                            ));
+                        } else if Self::is_builtin_type_name(pred_name)
+                            || self.type_names.contains_key(pred_name)
+                        {
+                            self.diags.push(Diagnostic::new(
+                                DiagCode::E0217InvalidCheckedType,
+                                format!(
+                                    "'{pred_name}' is a type, not a `total fn` predicate for `Checked<T, P>`"
+                                ),
+                                Some(*pred_span),
+                            ));
+                        } else if let Some(kind) = self.other_top_kinds.get(pred_name) {
+                            self.diags.push(Diagnostic::new(
+                                DiagCode::E0217InvalidCheckedType,
+                                format!(
+                                    "'{pred_name}' is a {kind}, not a `total fn` predicate for `Checked<T, P>`"
+                                ),
+                                Some(*pred_span),
+                            ));
+                        } else {
+                            self.diags.push(Diagnostic::new(
+                                DiagCode::E0202UnknownSymbol,
+                                format!(
+                                    "unknown predicate function '{pred_name}' in `Checked<T, P>`"
+                                ),
+                                Some(*pred_span),
+                            ));
+                        }
+                        return None;
+                    };
+
+                    if !visiting_preds.insert(pre_fn.id) {
+                        self.reported_cyclic_preds.insert(pre_fn.id);
+                        if self.reported_cyclic_spans.insert(*pred_span) {
+                            self.diags.push(Diagnostic::new(
+                                DiagCode::E0217InvalidCheckedType,
+                                format!(
+                                    "cyclic `Checked` predicate '{pred_name}': predicate signature depends on `Checked<_, {pred_name}>`"
+                                ),
+                                Some(*pred_span),
+                            ));
+                        }
+                        return None;
+                    }
+
+                    if pre_fn.flavor != FnFlavor::Total {
+                        visiting_preds.remove(&pre_fn.id);
+                        self.diags.push(Diagnostic::new(
+                            DiagCode::E0217InvalidCheckedType,
+                            format!(
+                                "predicate '{pred_name}' in `Checked<T, P>` must be a `total fn` (found {:?})",
+                                pre_fn.flavor
+                            ),
+                            Some(*pred_span),
+                        ));
+                        return None;
+                    }
+                    if pre_fn.has_verify_attr {
+                        visiting_preds.remove(&pre_fn.id);
+                        self.diags.push(Diagnostic::new(
+                            DiagCode::E0217InvalidCheckedType,
+                            format!(
+                                "predicate '{pred_name}' in `Checked<T, P>` cannot have a `@verify` policy"
+                            ),
+                            Some(*pred_span),
+                        ));
+                        return None;
+                    }
+                    if pre_fn.has_requires {
+                        visiting_preds.remove(&pre_fn.id);
+                        self.diags.push(Diagnostic::new(
+                            DiagCode::E0217InvalidCheckedType,
+                            format!(
+                                "predicate '{pred_name}' in `Checked<T, P>` cannot have a `requires` clause"
+                            ),
+                            Some(*pred_span),
+                        ));
+                        return None;
+                    }
+                    if let Some(cname) = &pre_fn.implements_contract
+                        && let Some(cinfo) = self.pre_contracts.get(cname)
+                        && cinfo.has_requires
+                    {
+                        visiting_preds.remove(&pre_fn.id);
+                        self.diags.push(Diagnostic::new(
+                            DiagCode::E0217InvalidCheckedType,
+                            format!(
+                                "predicate '{pred_name}' in `Checked<T, P>` implements contract '{cname}' which has a `requires` clause"
+                            ),
+                            Some(*pred_span),
+                        ));
+                        return None;
+                    }
+                    if pre_fn.params.len() != 1 {
+                        visiting_preds.remove(&pre_fn.id);
+                        self.diags.push(Diagnostic::new(
+                            DiagCode::E0217InvalidCheckedType,
+                            format!(
+                                "predicate '{pred_name}' in `Checked<T, P>` must take exactly 1 parameter, found {}",
+                                pre_fn.params.len()
+                            ),
+                            Some(*pred_span),
+                        ));
+                        return None;
+                    }
+                    if pre_fn.params[0].mode != ParamMode::In {
+                        visiting_preds.remove(&pre_fn.id);
+                        self.diags.push(Diagnostic::new(
+                            DiagCode::E0217InvalidCheckedType,
+                            format!(
+                                "predicate '{pred_name}' in `Checked<T, P>` cannot take an `inout` parameter"
+                            ),
+                            Some(*pred_span),
+                        ));
+                        return None;
+                    }
+
+                    let mut pred_alias_visiting = BTreeSet::new();
+                    let Some(param_ty) = self.resolve_type_inner(
+                        &pre_fn.params[0].ty,
+                        &mut pred_alias_visiting,
+                        visiting_preds,
+                    ) else {
+                        visiting_preds.remove(&pre_fn.id);
+                        return None;
+                    };
+                    let mut ret_alias_visiting = BTreeSet::new();
+                    let Some(ret_ty) = self.resolve_type_inner(
+                        &pre_fn.ret_ty,
+                        &mut ret_alias_visiting,
+                        visiting_preds,
+                    ) else {
+                        visiting_preds.remove(&pre_fn.id);
+                        return None;
+                    };
+                    visiting_preds.remove(&pre_fn.id);
+
+                    if param_ty != inner {
+                        self.diags.push(Diagnostic::new(
+                            DiagCode::E0217InvalidCheckedType,
+                            format!(
+                                "predicate '{pred_name}' parameter has type `{param_ty}`, expected `{inner}` in `Checked<{inner}, {pred_name}>`"
+                            ),
+                            Some(*pred_span),
+                        ));
+                        return None;
+                    }
+                    if ret_ty != ValType::Bool {
+                        self.diags.push(Diagnostic::new(
+                            DiagCode::E0217InvalidCheckedType,
+                            format!(
+                                "predicate '{pred_name}' in `Checked<T, P>` must return `Bool`, found `{ret_ty}`"
+                            ),
+                            Some(*pred_span),
+                        ));
+                        return None;
+                    }
+
+                    self.checked_pred_uses
+                        .push((pre_fn.id, pred_name.clone(), *pred_span));
+                    Some(ValType::Checked {
+                        inner: Box::new(inner),
+                        pred_id: pre_fn.id,
+                        pred_name: pred_name.clone(),
+                    })
                 }
                 other => {
                     if self.raw_aliases.contains_key(other) {
                         self.check_no_type_args(other, args, *span)?;
-                        return self.resolve_alias(other, visiting);
+                        return self.resolve_alias(other, visiting, visiting_preds);
                     }
                     if let Some(&sid) = self.struct_ids.get(other) {
                         self.check_no_type_args(other, args, *span)?;
@@ -829,8 +1179,7 @@ impl Checker {
                         let Some(ret_ty) = self.resolve_type(&c.ret_ty) else {
                             continue;
                         };
-                        let cid = ContractId(self.next_contract_id);
-                        self.next_contract_id += 1;
+                        let cid = self.pre_contracts[&c.name].id;
                         let sig = ContractSig {
                             id: cid,
                             name: c.name.clone(),
@@ -853,10 +1202,8 @@ impl Checker {
                         let Some(ret_ty) = self.resolve_type(&s.ret_ty) else {
                             continue;
                         };
-                        let cid = ContractId(self.next_contract_id);
-                        self.next_contract_id += 1;
-                        let fid = FnId(self.next_fn_id);
-                        self.next_fn_id += 1;
+                        let cid = self.pre_contracts[&s.name].id;
+                        let fid = self.pre_fns[&s.name].id;
                         let body_name = format!("{}$body", s.name);
                         let csig = ContractSig {
                             id: cid,
@@ -889,8 +1236,7 @@ impl Checker {
                             continue;
                         };
                         let param_modes = f.params.iter().map(|p| p.mode).collect();
-                        let fid = FnId(self.next_fn_id);
-                        self.next_fn_id += 1;
+                        let fid = self.pre_fns[&f.name].id;
                         self.fn_sigs.insert(
                             f.name.clone(),
                             FnSig {
@@ -909,6 +1255,72 @@ impl Checker {
                     ItemAst::Decision(d) => {
                         let _ = self.register_top_name(&d.name, d.name_span);
                     }
+                }
+            }
+        }
+        self.check_signature_predicate_cycles();
+    }
+
+    fn check_signature_predicate_cycles(&mut self) {
+        if self.checked_pred_uses.is_empty() {
+            return;
+        }
+        let mut sig_edges: BTreeMap<FnId, Vec<FnId>> = BTreeMap::new();
+        for fsig in self.fn_sigs.values() {
+            let entry = sig_edges.entry(fsig.id).or_default();
+            for pty in &fsig.param_tys {
+                crate::verify::collect_type_predicates_with_decls(
+                    pty,
+                    &self.program.structs,
+                    &self.program.enums,
+                    entry,
+                );
+            }
+            crate::verify::collect_type_predicates_with_decls(
+                &fsig.ret_ty,
+                &self.program.structs,
+                &self.program.enums,
+                entry,
+            );
+        }
+        for (pred_id, pred_name, pred_span) in self.checked_pred_uses.clone() {
+            if self.reported_cyclic_preds.contains(&pred_id) {
+                continue;
+            }
+            if has_cycle_from(pred_id, &sig_edges) {
+                self.reported_cyclic_preds.insert(pred_id);
+                if self.reported_cyclic_spans.insert(pred_span) {
+                    self.diags.push(Diagnostic::new(
+                        DiagCode::E0217InvalidCheckedType,
+                        format!(
+                            "cyclic `Checked` predicate '{pred_name}': predicate signature depends transitively on `Checked<_, {pred_name}>`"
+                        ),
+                        Some(pred_span),
+                    ));
+                }
+            }
+        }
+    }
+
+    fn check_checked_predicate_cycles(&mut self) {
+        if self.checked_pred_uses.is_empty() {
+            return;
+        }
+        let edges = crate::verify::build_program_fn_edges(&self.program);
+        for (pred_id, pred_name, pred_span) in self.checked_pred_uses.clone() {
+            if self.reported_cyclic_preds.contains(&pred_id) {
+                continue;
+            }
+            if has_cycle_from(pred_id, &edges) {
+                self.reported_cyclic_preds.insert(pred_id);
+                if self.reported_cyclic_spans.insert(pred_span) {
+                    self.diags.push(Diagnostic::new(
+                        DiagCode::E0217InvalidCheckedType,
+                        format!(
+                            "cyclic `Checked` predicate '{pred_name}': predicate depends transitively on itself"
+                        ),
+                        Some(pred_span),
+                    ));
                 }
             }
         }
@@ -3084,6 +3496,21 @@ impl Checker {
                 name,
                 span,
             } => {
+                if qualifier == "Checked"
+                    || matches!(
+                        self.resolved_aliases.get(qualifier),
+                        Some(ValType::Checked { .. })
+                    )
+                {
+                    self.diags.push(Diagnostic::new(
+                        DiagCode::E0217InvalidCheckedType,
+                        format!(
+                            "`{qualifier}::{name}` is not a unit value; use `{qualifier}::check(x)` or `{qualifier}::from_proved(x)`"
+                        ),
+                        Some(*span),
+                    ));
+                    return None;
+                }
                 if qualifier == "Option" && name == "None" {
                     let Some(ValType::Option(inner)) = expected else {
                         self.diags.push(Diagnostic::new(
@@ -3126,12 +3553,14 @@ impl Checker {
             }
             ExprAst::PathCall {
                 qualifier,
+                type_args,
                 name,
                 name_span,
                 args,
                 span,
             } => self.check_path_call(
                 qualifier.as_deref(),
+                type_args,
                 name,
                 *name_span,
                 args,
@@ -3882,14 +4311,40 @@ impl Checker {
                     span: sspan,
                 } => {
                     // Desugar MVS in-place mutations (`m.set(k, v);`, `m.remove(k);`, `xs.push(v);`)
-                    // on a mutable local (`let mut` or `inout`) into `TypedStmt::Assign`.
-                    if let ExprAst::MethodCall {
-                        receiver,
-                        method,
-                        args,
-                        span: mspan,
-                        ..
+                    // on a mutable local (`let mut` or `inout`) into `TypedStmt::Assign`,
+                    // unless the receiver is a `Checked<T, P>` value (which forbids direct mutation).
+                    let recv_is_checked = if let ExprAst::MethodCall {
+                        receiver, method, ..
                     } = e
+                        && matches!(method.as_str(), "set" | "remove" | "push")
+                    {
+                        if let ExprAst::Var { name: rname, .. } = receiver.as_ref() {
+                            local_scope
+                                .get(rname)
+                                .is_some_and(|b| matches!(b.ty, ValType::Checked { .. }))
+                        } else {
+                            let saved_len = self.diags.len();
+                            let saved_local = self.next_local_id;
+                            let saved_event = self.next_call_event_id;
+                            let probe = self.check_expr(receiver, &local_scope, ctx, None);
+                            self.diags.truncate(saved_len);
+                            self.next_local_id = saved_local;
+                            self.next_call_event_id = saved_event;
+                            probe
+                                .and_then(|te| te.ty)
+                                .is_some_and(|t| matches!(t, ValType::Checked { .. }))
+                        }
+                    } else {
+                        false
+                    };
+                    if !recv_is_checked
+                        && let ExprAst::MethodCall {
+                            receiver,
+                            method,
+                            args,
+                            span: mspan,
+                            ..
+                        } = e
                         && matches!(method.as_str(), "set" | "remove" | "push")
                     {
                         let op_label = match method.as_str() {
@@ -4078,6 +4533,7 @@ impl Checker {
     fn check_path_call(
         &mut self,
         qualifier: Option<&str>,
+        type_args: &[TypeAst],
         name: &str,
         name_span: Span,
         args: &[CallArgAst],
@@ -4100,6 +4556,202 @@ impl Checker {
             }
             ok
         };
+
+        // 0. Built-in `Checked::<T, P>::check(x)` / `Checked::check(x)` / `<CheckedAlias>::check(x)`
+        //    and `Checked::<T, P>::from_proved(x)` / `Checked::from_proved(x)` / `<CheckedAlias>::from_proved(x)`
+        if qualifier == Some("Checked") {
+            if name != "check" && name != "from_proved" {
+                self.diags.push(Diagnostic::new(
+                    DiagCode::E0217InvalidCheckedType,
+                    format!(
+                        "unknown associated function `Checked::{name}`; expected `Checked::check` or `Checked::from_proved`"
+                    ),
+                    Some(name_span),
+                ));
+                return None;
+            }
+            let (inner_ty, pred_id, pred_name) = if !type_args.is_empty() {
+                let synth = TypeAst::Named {
+                    name: "Checked".to_string(),
+                    args: type_args.to_vec(),
+                    span,
+                };
+                let ValType::Checked {
+                    inner,
+                    pred_id,
+                    pred_name,
+                } = self.resolve_type(&synth)?
+                else {
+                    unreachable!()
+                };
+                (*inner, pred_id, pred_name)
+            } else if name == "check" {
+                let Some(ValType::Option(opt_inner)) = expected else {
+                    self.diags.push(Diagnostic::new(
+                        DiagCode::E0217InvalidCheckedType,
+                        "cannot infer `Checked<T, P>` target type for `Checked::check(...)`; specify `Checked::<T, P>::check(...)` or add a type annotation",
+                        Some(span),
+                    ));
+                    return None;
+                };
+                let ValType::Checked {
+                    inner,
+                    pred_id,
+                    pred_name,
+                } = opt_inner.as_ref()
+                else {
+                    self.diags.push(Diagnostic::new(
+                        DiagCode::E0217InvalidCheckedType,
+                        format!(
+                            "`Checked::check(...)` requires expected type `Option<Checked<T, P>>`, found `Option<{opt_inner}>`"
+                        ),
+                        Some(span),
+                    ));
+                    return None;
+                };
+                ((**inner).clone(), *pred_id, pred_name.clone())
+            } else {
+                let Some(ValType::Checked {
+                    inner,
+                    pred_id,
+                    pred_name,
+                }) = expected
+                else {
+                    self.diags.push(Diagnostic::new(
+                        DiagCode::E0217InvalidCheckedType,
+                        "cannot infer `Checked<T, P>` target type for `Checked::from_proved(...)`; specify `Checked::<T, P>::from_proved(...)` or add a type annotation",
+                        Some(span),
+                    ));
+                    return None;
+                };
+                ((**inner).clone(), *pred_id, pred_name.clone())
+            };
+
+            if !reject_inout_args(&mut self.diags, "Checked constructor") {
+                return None;
+            }
+            if args.len() != 1 {
+                self.diags.push(Diagnostic::new(
+                    DiagCode::E0204ArityMismatch,
+                    format!("`Checked::{name}` expects 1 argument, got {}", args.len()),
+                    Some(span),
+                ));
+                return None;
+            }
+            let targ = self.check_expr_expect(&args[0].expr, scope, ctx, &inner_ty)?;
+            let checked_ty = ValType::Checked {
+                inner: Box::new(inner_ty.clone()),
+                pred_id,
+                pred_name: pred_name.clone(),
+            };
+            return if name == "check" {
+                Some(TypedExpr {
+                    kind: TypedExprKind::CheckedCheck {
+                        inner_ty,
+                        pred_id,
+                        pred_name,
+                        expr: Box::new(targ),
+                    },
+                    ty: Some(ValType::Option(Box::new(checked_ty))),
+                    diverges: false,
+                    span,
+                })
+            } else {
+                Some(TypedExpr {
+                    kind: TypedExprKind::CheckedFromProved {
+                        inner_ty,
+                        pred_id,
+                        pred_name,
+                        expr: Box::new(targ),
+                    },
+                    ty: Some(checked_ty),
+                    diverges: false,
+                    span,
+                })
+            };
+        }
+
+        if let Some(q) = qualifier
+            && let Some(ValType::Checked {
+                inner,
+                pred_id,
+                pred_name,
+            }) = self.resolved_aliases.get(q).cloned()
+        {
+            if !type_args.is_empty() {
+                self.diags.push(Diagnostic::new(
+                    DiagCode::E0217InvalidCheckedType,
+                    format!(
+                        "type alias '{q}' already binds `Checked` type arguments and cannot take turbofish `::<...>`"
+                    ),
+                    Some(span),
+                ));
+                return None;
+            }
+            if name != "check" && name != "from_proved" {
+                self.diags.push(Diagnostic::new(
+                    DiagCode::E0217InvalidCheckedType,
+                    format!(
+                        "unknown associated function `{q}::{name}`; expected `{q}::check` or `{q}::from_proved`"
+                    ),
+                    Some(name_span),
+                ));
+                return None;
+            }
+            if !reject_inout_args(&mut self.diags, "Checked constructor") {
+                return None;
+            }
+            if args.len() != 1 {
+                self.diags.push(Diagnostic::new(
+                    DiagCode::E0204ArityMismatch,
+                    format!("`{q}::{name}` expects 1 argument, got {}", args.len()),
+                    Some(span),
+                ));
+                return None;
+            }
+            let inner_ty = *inner;
+            let targ = self.check_expr_expect(&args[0].expr, scope, ctx, &inner_ty)?;
+            let checked_ty = ValType::Checked {
+                inner: Box::new(inner_ty.clone()),
+                pred_id,
+                pred_name: pred_name.clone(),
+            };
+            return if name == "check" {
+                Some(TypedExpr {
+                    kind: TypedExprKind::CheckedCheck {
+                        inner_ty,
+                        pred_id,
+                        pred_name,
+                        expr: Box::new(targ),
+                    },
+                    ty: Some(ValType::Option(Box::new(checked_ty))),
+                    diverges: false,
+                    span,
+                })
+            } else {
+                Some(TypedExpr {
+                    kind: TypedExprKind::CheckedFromProved {
+                        inner_ty,
+                        pred_id,
+                        pred_name,
+                        expr: Box::new(targ),
+                    },
+                    ty: Some(checked_ty),
+                    diverges: false,
+                    span,
+                })
+            };
+        }
+
+        if !type_args.is_empty() {
+            let q_disp = qualifier.unwrap_or(name);
+            self.diags.push(Diagnostic::new(
+                DiagCode::E0204ArityMismatch,
+                format!("'{q_disp}::{name}' does not accept turbofish type arguments"),
+                Some(span),
+            ));
+            return None;
+        }
 
         // 1. Built-in `Some(v)` / `Option::Some(v)`
         if (qualifier == Some("Option") || qualifier.is_none()) && name == "Some" {
@@ -4438,6 +5090,22 @@ impl Checker {
         ctx: CheckCtx<'_>,
         expected: Option<&ValType>,
     ) -> Option<TypedExpr> {
+        if type_name == "Checked"
+            || matches!(
+                self.resolved_aliases.get(type_name),
+                Some(ValType::Checked { .. })
+            )
+        {
+            self.diags.push(Diagnostic::new(
+                DiagCode::E0217InvalidCheckedType,
+                format!(
+                    "cannot construct `{type_name}` with brace literal; use `{type_name}::check(...)` or `{type_name}::from_proved(...)`"
+                ),
+                Some(span),
+            ));
+            return None;
+        }
+
         // Case 1: `StructName { field: val, ... }` (or alias to a struct)
         let struct_id_opt = self.struct_ids.get(type_name).copied().or_else(|| {
             if let Some(ValType::Struct(sid, _)) = self.resolved_aliases.get(type_name) {
@@ -4889,6 +5557,42 @@ impl Checker {
                     }
                 }
             }
+            ValType::Checked {
+                inner,
+                pred_id,
+                pred_name,
+            } => {
+                if method == "value" && args.is_empty() {
+                    let inner_ty = (**inner).clone();
+                    Some(TypedExpr {
+                        kind: TypedExprKind::CheckedValue {
+                            inner_ty: inner_ty.clone(),
+                            pred_id: *pred_id,
+                            pred_name: pred_name.clone(),
+                            expr: Box::new(trecv),
+                        },
+                        ty: Some(inner_ty),
+                        diverges: false,
+                        span,
+                    })
+                } else if method == "value" {
+                    self.diags.push(Diagnostic::new(
+                        DiagCode::E0217InvalidCheckedType,
+                        format!("`Checked::value()` takes 0 arguments, got {}", args.len()),
+                        Some(method_span),
+                    ));
+                    None
+                } else {
+                    self.diags.push(Diagnostic::new(
+                        DiagCode::E0217InvalidCheckedType,
+                        format!(
+                            "cannot call method '.{method}' directly on `{rty}`; call '.value()' first"
+                        ),
+                        Some(method_span),
+                    ));
+                    None
+                }
+            }
             other => {
                 self.diags.push(Diagnostic::new(
                     DiagCode::E0202UnknownSymbol,
@@ -5097,7 +5801,10 @@ fn find_any_local_in_expr(
         | TypedExprKind::OptionSome { value: inner, .. }
         | TypedExprKind::FieldProj { base: inner, .. }
         | TypedExprKind::Unary { expr: inner, .. }
-        | TypedExprKind::Return { value: inner } => find_any_local_in_expr(inner, targets),
+        | TypedExprKind::Return { value: inner }
+        | TypedExprKind::CheckedCheck { expr: inner, .. }
+        | TypedExprKind::CheckedFromProved { expr: inner, .. }
+        | TypedExprKind::CheckedValue { expr: inner, .. } => find_any_local_in_expr(inner, targets),
         TypedExprKind::EnumLit { payload, .. } => payload
             .as_ref()
             .and_then(|p| find_any_local_in_expr(p, targets)),
@@ -5191,7 +5898,10 @@ fn find_inout_call_in_expr(expr: &TypedExpr) -> Option<Span> {
         | TypedExprKind::OptionSome { value: inner, .. }
         | TypedExprKind::FieldProj { base: inner, .. }
         | TypedExprKind::Unary { expr: inner, .. }
-        | TypedExprKind::Return { value: inner } => find_inout_call_in_expr(inner),
+        | TypedExprKind::Return { value: inner }
+        | TypedExprKind::CheckedCheck { expr: inner, .. }
+        | TypedExprKind::CheckedFromProved { expr: inner, .. }
+        | TypedExprKind::CheckedValue { expr: inner, .. } => find_inout_call_in_expr(inner),
         TypedExprKind::EnumLit { payload, .. } => {
             payload.as_deref().and_then(find_inout_call_in_expr)
         }
@@ -5296,4 +6006,23 @@ fn find_any_local_in_stmts(
         }
         TypedStmt::Expr { expr, .. } => find_any_local_in_expr(expr, targets),
     })
+}
+
+fn has_cycle_from(start: FnId, edges: &BTreeMap<FnId, Vec<FnId>>) -> bool {
+    let Some(initial) = edges.get(&start) else {
+        return false;
+    };
+    let mut work: Vec<FnId> = initial.clone();
+    let mut seen = BTreeSet::new();
+    while let Some(next) = work.pop() {
+        if next == start {
+            return true;
+        }
+        if seen.insert(next)
+            && let Some(next_edges) = edges.get(&next)
+        {
+            work.extend(next_edges);
+        }
+    }
+    false
 }

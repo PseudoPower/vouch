@@ -263,7 +263,7 @@ fn t53_settle_batch_guarded_delta_overlay_and_bare_no_rollback() {
         "rust",
     ]);
     assert_eq!(code, 0, "codegen failed: {j}");
-    assert_eq!(j["vir_version"], "vir-s2-v0");
+    assert_eq!(j["vir_version"], "vir-s2-v1");
     assert_eq!(j["wrappers"], serde_json::json!(["settle_batch_guarded"]));
     let generated_src = j["source"].as_str().unwrap();
 
@@ -606,7 +606,7 @@ fn t57_t59_checker_soundness_proof_runtime_checked_grading_and_anti_spoofing() {
         "RuntimeChecked (UnprovedChecker)"
     );
 
-    // 2. Prove CheckerSoundness -> vcl-k2-v1 certificate.
+    // 2. Prove CheckerSoundness -> vcl-k2-v2 certificate.
     let (cp, jp) = run_json(&[
         "prove",
         v1.to_str().unwrap(),
@@ -617,7 +617,7 @@ fn t57_t59_checker_soundness_proof_runtime_checked_grading_and_anti_spoofing() {
         &cert_path,
     ]);
     assert_eq!(cp, 0, "prove failed: {jp}");
-    assert_eq!(jp["certificates"][0]["vcl_version"], "vcl-k2-v1");
+    assert_eq!(jp["certificates"][0]["vcl_version"], "vcl-k2-v2");
     assert_eq!(jp["certificates"][0]["property_kind"], "CheckerSoundness");
     assert_eq!(
         jp["certificates"][0]["obligation_id"]["property_kind"],
@@ -787,7 +787,7 @@ fn t60_legacy_vcl_k1_v2_cert_rejected_without_silent_upgrade() {
     let cons_vpf = root.join("examples/settlement/proofs/conservation.vpf");
     let cert_path = tmp.path("k20_cons.vcert");
 
-    // 1. Fresh prove emits `vcl-k2-v1` and passes `audit --no-cache --cert`.
+    // 1. Fresh prove emits `vcl-k2-v2` and passes `audit --no-cache --cert`.
     let (cp, jp) = run_json(&[
         "prove",
         v1.to_str().unwrap(),
@@ -797,7 +797,7 @@ fn t60_legacy_vcl_k1_v2_cert_rejected_without_silent_upgrade() {
         &cert_path,
     ]);
     assert_eq!(cp, 0, "{jp}");
-    assert_eq!(jp["certificates"][0]["vcl_version"], "vcl-k2-v1");
+    assert_eq!(jp["certificates"][0]["vcl_version"], "vcl-k2-v2");
 
     let (ca, ja) = run_json(&[
         "audit",
@@ -810,27 +810,29 @@ fn t60_legacy_vcl_k1_v2_cert_rejected_without_silent_upgrade() {
     ]);
     assert_eq!(ca, 0, "{ja}");
 
-    // 2. Downgrading the cert's `vcl_version` to legacy `vcl-k1-v2` MUST exit 4!
+    // 2. Downgrading the cert's `vcl_version` to legacy `vcl-k1-v2` or `vcl-k2-v1` MUST exit 4!
     let cert_raw = fs::read_to_string(&cert_path).unwrap();
-    let legacy_v2_raw = cert_raw.replace("vcl-k2-v1", "vcl-k1-v2");
-    assert_ne!(legacy_v2_raw, cert_raw);
-    let legacy_v2_path = tmp.write("legacy_k1_v2.vcert", &legacy_v2_raw);
+    for legacy_ver in ["vcl-k1-v2", "vcl-k2-v1"] {
+        let legacy_raw = cert_raw.replace("vcl-k2-v2", legacy_ver);
+        assert_ne!(legacy_raw, cert_raw);
+        let legacy_path = tmp.write(&format!("legacy_{legacy_ver}.vcert"), &legacy_raw);
 
-    let (cl, jl) = run_json(&[
-        "audit",
-        "--no-cache",
-        "--proof",
-        cons_vpf.to_str().unwrap(),
-        "--cert",
-        &legacy_v2_path,
-        v1.to_str().unwrap(),
-    ]);
-    assert_eq!(cl, 4, "legacy vcl-k1-v2 cert must exit 4: {jl}");
-    let reason = jl["reason"].as_str().unwrap_or("");
-    assert!(
-        reason.contains("vcl-k1-v2") && reason.contains("vcl-k2-v1"),
-        "expected version mismatch message, got: {reason}"
-    );
+        let (cl, jl) = run_json(&[
+            "audit",
+            "--no-cache",
+            "--proof",
+            cons_vpf.to_str().unwrap(),
+            "--cert",
+            &legacy_path,
+            v1.to_str().unwrap(),
+        ]);
+        assert_eq!(cl, 4, "legacy {legacy_ver} cert must exit 4: {jl}");
+        let reason = jl["reason"].as_str().unwrap_or("");
+        assert!(
+            reason.contains(legacy_ver) && reason.contains("vcl-k2-v2"),
+            "expected version mismatch message for {legacy_ver}, got: {reason}"
+        );
+    }
 }
 
 #[test]

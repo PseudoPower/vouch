@@ -1,0 +1,99 @@
+// Cross-function value-level Witness `Checked<T, P>` showcase (S2.3 / K2.2, vcl-k2-v2).
+
+pub type SortedInts = Checked<List<Int>, is_sorted>
+pub type NonNegInt = Checked<Int, is_nonneg>
+pub type NonZeroInt = Checked<Int, is_nonzero>
+
+pub total fn is_nonneg(x: Int) -> bool {
+    x >= 0
+}
+
+pub total fn is_nonzero(x: Int) -> bool {
+    x != 0
+}
+
+pub total fn is_sorted(xs: List<Int>) -> bool {
+    let mut prev_opt: Option<Int> = None;
+    for x in xs {
+        match prev_opt {
+            None => {
+                prev_opt = Some(x);
+            }
+            Some(prev) => {
+                if prev <= x {
+                    prev_opt = Some(x);
+                } else {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+// 1. Runtime one-shot check (`Checked::check`): downstream consumes `.value()` without re-checking.
+contract head_sorted_contract(xs: List<Int>) -> Option<Int>
+
+pub total fn head_if_sorted(xs: List<Int>) -> Option<Int> implements head_sorted_contract {
+    match SortedInts::check(xs) {
+        Some(s) => s.value().get(0),
+        None => None,
+    }
+}
+
+decision DEC_HEAD_SORTED_OK for head_sorted_contract@v1 {
+    input: ([4, 7, 9]),
+    expect: Some(4),
+    rationale: "sorted non-empty list passes Checked::check and returns head",
+}
+
+decision DEC_HEAD_SORTED_UNSORTED for head_sorted_contract@v1 {
+    input: ([9, 4, 7]),
+    expect: None,
+    rationale: "unsorted list fails Checked::check and returns None",
+}
+
+decision DEC_HEAD_SORTED_EMPTY for head_sorted_contract@v1 {
+    input: ([]),
+    expect: None,
+    rationale: "empty list passes Checked::check and .get(0) returns None",
+}
+
+// 2. Intra-procedural PathFacts auto-discharges `Checked::from_proved` with zero proof script.
+pub total fn nonzero_reciprocal_bound(x: Int) -> Option<NonZeroInt> {
+    if x == 0 {
+        None
+    } else {
+        Some(Checked::<Int, is_nonzero>::from_proved(x))
+    }
+}
+
+//    Downstream consumer: PathFacts extracts `nz.value() != 0` directly from `nz: NonZeroInt`,
+//    discharging integer division domain checking without any redundant `if nz.value() == 0`.
+pub total fn safe_div(a: Int, nz: NonZeroInt) -> Int {
+    a / nz.value()
+}
+
+// 3. Multi-step semantic proof: `.vpf` discharges `pair_sorted::checked::checked_0` and uses
+//    `checked_pred` + `CheckedValueFromProved` to prove postconditions.
+contract sorted_pair(a: Int, b: Int) -> SortedInts
+    ensures |r| is_sorted(r.value())
+    ensures |r| r.value() == (if a <= b { [a, b] } else { [b, a] })
+
+pub total fn pair_sorted(a: Int, b: Int) -> SortedInts implements sorted_pair {
+    SortedInts::from_proved(if a <= b { [a, b] } else { [b, a] })
+}
+
+// 4. Cross-function consumer contract over `Checked`-typed parameters (`checked_pred` / Alethe `CheckedPred`).
+contract add_nonneg_contract(a: NonNegInt, b: NonNegInt) -> Int
+    ensures |r| r >= 0
+    ensures |r| r == a.value() + b.value()
+
+pub total fn add_nonneg_impl(a: NonNegInt, b: NonNegInt) -> Int implements add_nonneg_contract {
+    a.value() + b.value()
+}
+
+// 5. External Alethe 2.0 proof reconstruction discharges `checked:clamp_nonneg/checked_0@clamp_nonneg`.
+pub total fn clamp_nonneg(x: Int) -> NonNegInt {
+    NonNegInt::from_proved(if x >= 0 { x } else { 0 })
+}

@@ -1,0 +1,24 @@
+// Cross-function consumer proof for `add_nonneg_impl` in `examples/checked/v1.vch` (`vcl-k2-v2`).
+// Extracts `is_nonneg(a.value())` and `is_nonneg(b.value())` via `checked_pred` without re-checking.
+
+proof_module add_nonneg for add_nonneg_impl {
+    type NonNegInt = Checked<Int, is_nonneg>;
+
+    theorem add_nonneg_ensures_0 for add_nonneg_impl::ensures::ensures_0(a: NonNegInt, b: NonNegInt):
+        add_nonneg_impl(a, b) >= 0
+    by {
+        checked_pred a as ha;
+        checked_pred b as hb;
+        unfold is_nonneg(a.value()) in ha;
+        unfold is_nonneg(b.value()) in hb;
+        unfold add_nonneg_impl(a, b);
+        lia;
+    }
+
+    theorem add_nonneg_ensures_1 for add_nonneg_impl::ensures::ensures_1(a: NonNegInt, b: NonNegInt):
+        add_nonneg_impl(a, b) == a.value() + b.value()
+    by {
+        unfold add_nonneg_impl(a, b);
+        refl;
+    }
+}

@@ -13,7 +13,7 @@ use std::path::Path;
 use vouch_front::span::SourceMap;
 use vouch_kernel::{
     AdmittedEnv, DefId, KernelError, ProofModule, ProofObligation, PropertyKind,
-    UniversalCertificate, VCL_VERSION, admit_env, check_proof_against_obligations,
+    UniversalCertificate, VCL_VERSION, admit_env_with_proof_module, admit_prefix_for_obligations,
     compute_obligation_digest,
 };
 use vouch_lower::{
@@ -186,10 +186,42 @@ pub fn proof_module_from_json(json: &str) -> Result<ProofModule, VpfError> {
         .map_err(|e| VpfError::new(format!("failed to deserialize ProofModule JSON: {e}")))
 }
 
+/// Compile and verify a `.vpf` proof script against an already-lowered target environment
+/// and its obligations using two-stage topological admission (`admit_prefix_for_obligations`
+/// + `admit_env_with_proof_module`), supporting modules with pending `CheckedConstruct` sites.
+pub fn prove_vpf_lowered(
+    vpf_src: &str,
+    module: &SirModule,
+    lowered: &LoweredEnv,
+    obligations: &[ProofObligation],
+    max_eval_steps: u64,
+) -> Result<(AdmittedEnv, Vec<UniversalCertificate>, CompiledVpf), ProveError> {
+    let prefix_admitted = admit_prefix_for_obligations(&lowered.env).map_err(ProveError::Admit)?;
+    let compiled =
+        compile_vpf_with_obligations(vpf_src, module, lowered, &prefix_admitted, obligations)?;
+    if compiled.proof_module.theorems.is_empty() {
+        return Err(ProveError::Vpf(VpfError::new(
+            "proof module contains no `theorem` declarations; at least one theorem is required for universal proof verification",
+        )));
+    }
+    let (admitted, certs) = admit_env_with_proof_module(
+        &lowered.env,
+        obligations,
+        &compiled.proof_module,
+        max_eval_steps,
+        "vpf",
+    )
+    .map_err(|ke| match ke {
+        KernelError::UnresolvedCheckedConstruct { .. } => ProveError::Admit(ke),
+        other => ProveError::Kernel(other),
+    })?;
+    Ok((admitted, certs, compiled))
+}
+
 /// End-to-end proof pipeline with independent source obligation lowering:
-/// extract target, lower target + source obligations to VCL, admit in `vouch-kernel`,
-/// compile `.vpf` into primitive `ProofStep` trees (rejecting zero-theorem modules),
-/// and independently verify via `vouch_kernel::check_proof_against_obligations`.
+/// extract target, lower target + source obligations to VCL, compile `.vpf` into primitive
+/// `ProofStep` trees (rejecting zero-theorem modules), and independently verify via two-stage
+/// `vouch_kernel::admit_env_with_proof_module`.
 pub fn prove_vpf_with_obligations(
     vpf_src: &str,
     module: &SirModule,
@@ -203,26 +235,13 @@ pub fn prove_vpf_with_obligations(
         })?;
     let lowered_with_ob =
         lower_function_env_with_obligations(module, sm, target_fn_id).map_err(ProveError::Lower)?;
-    let admitted = admit_env(&lowered_with_ob.lowered.env).map_err(ProveError::Admit)?;
-    let compiled = compile_vpf_with_obligations(
+    let (admitted, certs, compiled) = prove_vpf_lowered(
         vpf_src,
         module,
         &lowered_with_ob.lowered,
-        &admitted,
         &lowered_with_ob.obligations,
-    )?;
-    if compiled.proof_module.theorems.is_empty() {
-        return Err(ProveError::Vpf(VpfError::new(
-            "proof module contains no `theorem` declarations; at least one theorem is required for universal proof verification",
-        )));
-    }
-    let certs = check_proof_against_obligations(
-        &admitted,
-        &lowered_with_ob.obligations,
-        &compiled.proof_module,
         max_eval_steps,
-    )
-    .map_err(ProveError::Kernel)?;
+    )?;
     Ok(ProveOutput {
         compiled,
         lowered: lowered_with_ob.lowered,
@@ -362,16 +381,21 @@ pub fn verify_universal_cert_binding_with_source(
             cert.scope
         ));
     }
-    if cert.target_def != expected_target_def {
+    let allow_helper_checked_def = cert.property_kind == PropertyKind::CheckedConstruct
+        && obligations.iter().any(|o| {
+            o.target_def == cert.target_def && o.id.property_kind == PropertyKind::CheckedConstruct
+        });
+    if cert.target_def != expected_target_def && !allow_helper_checked_def {
         return Err(format!(
             "certificate target_def mismatch: cert has DefId({}), expected DefId({})",
             cert.target_def.0, expected_target_def.0
         ));
     }
-    let adef = admitted.get(expected_target_def).ok_or_else(|| {
+    let bound_def_id = cert.target_def;
+    let adef = admitted.get(bound_def_id).ok_or_else(|| {
         format!(
             "expected target DefId({}) not found in admitted environment",
-            expected_target_def.0
+            bound_def_id.0
         )
     })?;
     if cert.target_name != adef.def.name {
@@ -403,7 +427,8 @@ pub fn verify_universal_cert_binding_with_source(
         PropertyKind::ContractLaw
         | PropertyKind::ContractEnsures
         | PropertyKind::AdapterOk
-        | PropertyKind::CheckerSoundness => {
+        | PropertyKind::CheckerSoundness
+        | PropertyKind::CheckedConstruct => {
             let ob_id = cert.obligation_id.as_ref().ok_or_else(|| {
                 format!(
                     "{} certificate '{}' is missing required obligation_id",
@@ -424,7 +449,7 @@ pub fn verify_universal_cert_binding_with_source(
             }
             let ob = obligations
                 .iter()
-                .find(|o| o.id == *ob_id && o.target_def == expected_target_def)
+                .find(|o| o.id == *ob_id && o.target_def == bound_def_id)
                 .ok_or_else(|| {
                     format!(
                         "stale certificate: {} obligation '{}' does not match any current obligation for '{}'",
@@ -485,7 +510,10 @@ pub fn verify_universal_cert_binding_with_source(
 mod tests {
     use super::*;
     use std::path::PathBuf;
-    use vouch_kernel::{ProofStep, ReduceRule, check_proof, compute_proof_digest};
+    use vouch_kernel::{
+        ProofStep, ReduceRule, admit_env, check_proof, check_proof_against_obligations,
+        compute_proof_digest,
+    };
     use vouch_lower::lower_function_env;
     use vouch_sir::compile_single;
 
@@ -1426,5 +1454,361 @@ mod tests {
                 "law:settle/split_two@settle_batch",
             ]
         );
+    }
+
+    #[test]
+    fn k2_2_vpf_checked_pred_value_reduce_two_stage_and_anti_circularity() {
+        let src = r#"
+            pub total fn is_nonneg(x: Int) -> bool { x >= 0 }
+            pub total fn is_ordered_pair(p: (Int, Int)) -> bool {
+                p.0 <= p.1
+            }
+
+            pub type NonNegInt = Checked<Int, is_nonneg>
+            pub type OrderedPair = Checked<(Int, Int), is_ordered_pair>
+
+            pub total fn pair_sorted(a: Int, b: Int) -> OrderedPair {
+                if a <= b {
+                    OrderedPair::from_proved((a, b))
+                } else {
+                    OrderedPair::from_proved((b, a))
+                }
+            }
+
+            contract add_nonneg_spec(a: NonNegInt, b: NonNegInt) -> NonNegInt
+                ensures |r| r.value() == a.value() + b.value()
+                ensures |r| r.value() >= 0
+
+            pub total fn add_nonneg_impl(a: NonNegInt, b: NonNegInt) -> NonNegInt implements add_nonneg_spec {
+                NonNegInt::from_proved(a.value() + b.value())
+            }
+
+            pub total fn bad_self(x: Int) -> NonNegInt {
+                NonNegInt::from_proved(x)
+            }
+        "#;
+
+        let (sm, res) = compile_single("checked_vpf.vch", src);
+        let module = res.unwrap_or_else(|d| panic!("compile failed: {d:?}"));
+
+        // 1. Two-stage proving of `add_nonneg_impl`:
+        //    proves `add_nonneg_impl::checked::checked_0` (using `checked_pred`) AND
+        //    `add_nonneg_impl::ensures::ensures_0` (using `unfold add_nonneg_impl`, `.value()`, and `CheckedValueFromProved` in `reduce;`)!
+        let add_vpf = r#"
+            proof_module add_nonneg_proof for add_nonneg_impl {
+                type NonNegInt = Checked<Int, is_nonneg>;
+
+                theorem add_site_0 for add_nonneg_impl::checked::checked_0(a: NonNegInt, b: NonNegInt):
+                    is_nonneg(a.value() + b.value())
+                by {
+                    checked_pred a as ha;
+                    checked_pred b as hb;
+                    unfold is_nonneg(a.value()) in ha;
+                    unfold is_nonneg(b.value()) in hb;
+                    unfold is_nonneg(a.value() + b.value());
+                    lia;
+                }
+
+                theorem add_ensures_0 for add_nonneg_impl::ensures::ensures_0(a: NonNegInt, b: NonNegInt):
+                    add_nonneg_impl(a, b).value() == a.value() + b.value()
+                by {
+                    unfold add_nonneg_impl(a, b);
+                    reduce;
+                    refl;
+                }
+
+                theorem add_ensures_1 for add_nonneg_impl::ensures::ensures_1(a: NonNegInt, b: NonNegInt):
+                    add_nonneg_impl(a, b).value() >= 0
+                by {
+                    checked_pred a as ha;
+                    checked_pred b as hb;
+                    unfold is_nonneg(a.value()) in ha;
+                    unfold is_nonneg(b.value()) in hb;
+                    unfold add_nonneg_impl(a, b);
+                    reduce;
+                    lia;
+                }
+            }
+        "#;
+
+        let out_add = prove_vpf_with_obligations(add_vpf, &module, &sm, 10_000)
+            .expect("two-stage add_nonneg_impl .vpf proof must verify");
+        assert_eq!(out_add.certs.len(), 3);
+        assert_eq!(out_add.certs[0].vcl_version, VCL_VERSION);
+        assert_eq!(
+            out_add.certs[0].property_kind,
+            PropertyKind::CheckedConstruct
+        );
+        assert_eq!(
+            out_add.certs[0]
+                .obligation_id
+                .as_ref()
+                .map(|o| o.display_id()),
+            Some("checked:add_nonneg_impl/checked_0@add_nonneg_impl".to_string())
+        );
+        assert!(
+            out_add.certs[0]
+                .rules_used
+                .iter()
+                .any(|r| r == "CheckedPred")
+        );
+        assert_eq!(
+            out_add.certs[1].property_kind,
+            PropertyKind::ContractEnsures
+        );
+        assert_eq!(
+            out_add.certs[2].property_kind,
+            PropertyKind::ContractEnsures
+        );
+        assert!(
+            out_add.certs[1]
+                .rules_used
+                .iter()
+                .any(|r| r == "StepReduce::CheckedValueFromProved")
+        );
+        assert!(
+            out_add.certs[2]
+                .rules_used
+                .iter()
+                .any(|r| r == "CheckedPred")
+        );
+
+        let expected_pd = compute_proof_digest(&out_add.compiled.proof_module);
+        for cert in &out_add.certs {
+            verify_universal_cert_binding_with_source(
+                cert,
+                &out_add.admitted,
+                &out_add.obligations,
+                out_add.lowered.target_def,
+                Some(&expected_pd),
+                Some("vpf"),
+            )
+            .expect("CheckedConstruct + ContractEnsures cert binding must verify");
+        }
+
+        // 2. Multi-site `pair_sorted` using both `pair_sorted::checked::checked_0` and
+        //    full display_id `checked:pair_sorted/checked_1@pair_sorted`, plus turbofish / alias terms:
+        let pair_vpf = r#"
+            proof_module pair_sorted_proof for pair_sorted {
+                type OrderedPair = Checked<(Int, Int), is_ordered_pair>;
+
+                lemma unbox_from_proved():
+                    Checked::<(Int, Int), is_ordered_pair>::from_proved((3, 5)).value() == (3, 5)
+                by {
+                    reduce;
+                    refl;
+                }
+
+                theorem site_0 for pair_sorted::checked::checked_0(a: Int, b: Int):
+                    if a <= b then is_ordered_pair((a, b)) else true
+                by {
+                    case_split (a <= b) as (h_le, h_gt) {
+                        true => {
+                            rewrite h_le;
+                            reduce;
+                            unfold is_ordered_pair((a, b));
+                            reduce;
+                            lia;
+                        }
+                        false => {
+                            rewrite h_gt;
+                            reduce;
+                            refl;
+                        }
+                    }
+                }
+
+                theorem site_1 for checked:pair_sorted/checked_1@pair_sorted(a: Int, b: Int):
+                    if a <= b then true else is_ordered_pair((b, a))
+                by {
+                    case_split (a <= b) as (h_le, h_gt) {
+                        true => {
+                            rewrite h_le;
+                            reduce;
+                            refl;
+                        }
+                        false => {
+                            rewrite h_gt;
+                            reduce;
+                            unfold is_ordered_pair((b, a));
+                            reduce;
+                            lia;
+                        }
+                    }
+                }
+            }
+        "#;
+        let out_pair = prove_vpf_with_obligations(pair_vpf, &module, &sm, 10_000)
+            .expect("multi-site pair_sorted .vpf proof must verify");
+        assert_eq!(out_pair.certs.len(), 2);
+        assert_eq!(
+            out_pair.certs[0].property_kind,
+            PropertyKind::CheckedConstruct
+        );
+        assert_eq!(
+            out_pair.certs[1].property_kind,
+            PropertyKind::CheckedConstruct
+        );
+
+        // 3. Anti-circularity: attempting to unfold `bad_self` inside its own `CheckedConstruct`
+        //    proof (either directly or indirectly through a lemma) MUST be rejected by `vouch-kernel`!
+        let circular_direct_vpf = r#"
+            proof_module circular_direct for bad_self {
+                theorem site_0 for bad_self::checked::checked_0(x: Int):
+                    is_nonneg(x)
+                by {
+                    checked_pred bad_self(x) as h_circ;
+                    unfold bad_self(x) in h_circ;
+                    reduce_hyp h_circ;
+                    assume h_circ;
+                }
+            }
+        "#;
+        assert!(matches!(
+            prove_vpf_with_obligations(circular_direct_vpf, &module, &sm, 10_000),
+            Err(ProveError::Kernel(KernelError::ProofRejected { .. }))
+        ));
+
+        let circular_lemma_vpf = r#"
+            proof_module circular_lemma for bad_self {
+                lemma sneaky(x: Int):
+                    is_nonneg(x)
+                by {
+                    checked_pred bad_self(x) as h_circ;
+                    unfold bad_self(x) in h_circ;
+                    reduce_hyp h_circ;
+                    assume h_circ;
+                }
+
+                theorem site_0 for bad_self::checked::checked_0(x: Int):
+                    is_nonneg(x)
+                by {
+                    apply_lemma sneaky(x);
+                }
+            }
+        "#;
+        assert!(matches!(
+            prove_vpf_with_obligations(circular_lemma_vpf, &module, &sm, 10_000),
+            Err(ProveError::Kernel(KernelError::ProofRejected { .. }))
+        ));
+    }
+
+    #[test]
+    fn k2_2_settlement_all_laws_vpf_end_to_end() {
+        let (vch_src, vpf_src, sm, module) = load_example(
+            "examples/settlement/v1.vch",
+            "examples/settlement/proofs/all_laws.vpf",
+        );
+        assert_eq!(parse_vpf_target(&vpf_src).unwrap(), "settle_model");
+
+        let out = prove_vpf_with_obligations(&vpf_src, &module, &sm, 10_000)
+            .expect("examples/settlement/proofs/all_laws.vpf must verify all 4 laws end-to-end");
+        assert_eq!(out.compiled.target_name, "settle_model");
+        assert!(out.unsupported_obligations.is_empty());
+        assert_eq!(out.obligations.len(), 4);
+        assert_eq!(out.certs.len(), 4);
+        assert_eq!(VCL_VERSION, "vcl-k2-v2");
+
+        let expected_pd = compute_proof_digest(&out.compiled.proof_module);
+        for cert in &out.certs {
+            assert_eq!(cert.vcl_version, VCL_VERSION);
+            assert_eq!(cert.property_kind, PropertyKind::ContractLaw);
+            assert_eq!(cert.scope, "UniversalProved");
+            assert_eq!(cert.target_name, "settle_model");
+            assert_eq!(cert.proof_source.as_deref(), Some("vpf"));
+            assert!(cert.obligation_digest.is_some());
+            assert_eq!(
+                cert.assumptions.len(),
+                2,
+                "zero ad-hoc business axioms allowed; got assumptions: {:?}",
+                cert.assumptions
+            );
+            assert!(
+                cert.proved_proposition.contains("nonnegative"),
+                "proved_proposition must include contract precondition: {}",
+                cert.proved_proposition
+            );
+            verify_universal_cert_binding_with_source(
+                cert,
+                &out.admitted,
+                &out.obligations,
+                out.lowered.target_def,
+                Some(&expected_pd),
+                Some("vpf"),
+            )
+            .expect("ContractLaw cert binding must verify");
+        }
+
+        let mut cert_ob_ids: Vec<String> = out
+            .certs
+            .iter()
+            .map(|c| {
+                c.obligation_id
+                    .as_ref()
+                    .expect("ContractLaw cert carries obligation_id")
+                    .display_id()
+            })
+            .collect();
+        cert_ob_ids.sort();
+        let mut expected_ob_ids: Vec<String> =
+            out.obligations.iter().map(|o| o.id.display_id()).collect();
+        expected_ob_ids.sort();
+        assert_eq!(
+            cert_ob_ids,
+            vec![
+                "law:settle/conservation@settle_model",
+                "law:settle/empty_batch@settle_model",
+                "law:settle/split_two@settle_model",
+                "law:settle/swap_neighbors@settle_model",
+            ]
+        );
+        assert_eq!(cert_ob_ids, expected_ob_ids);
+
+        // JSON round-trip + kernel re-verification + byte-determinism
+        let json = compile_vpf_json_with_obligations(
+            &vpf_src,
+            &module,
+            &out.lowered,
+            &out.admitted,
+            &out.obligations,
+        )
+        .expect("compile_vpf_json_with_obligations succeeds");
+        let roundtripped = proof_module_from_json(&json).expect("proof_module_from_json succeeds");
+        assert_eq!(roundtripped, out.compiled.proof_module);
+        let certs_rt =
+            check_proof_against_obligations(&out.admitted, &out.obligations, &roundtripped, 10_000)
+                .expect("round-tripped ProofModule re-verifies in vouch-kernel");
+        assert_eq!(certs_rt, out.certs);
+
+        let out2 = prove_vpf_with_obligations(&vpf_src, &module, &sm, 10_000)
+            .expect("second prove_vpf_with_obligations run succeeds");
+        assert_eq!(
+            proof_module_to_json(&out.compiled.proof_module).unwrap(),
+            proof_module_to_json(&out2.compiled.proof_module).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_string_pretty(&out.certs).unwrap(),
+            serde_json::to_string_pretty(&out2.certs).unwrap()
+        );
+
+        // Certificate file write/read round-trip
+        let tmp_cert = std::env::temp_dir().join("vouch_proof_test_settlement_all_laws.vcert");
+        write_universal_certs(&tmp_cert, &out.certs).expect("write_universal_certs succeeds");
+        let read_back = read_universal_certs(&tmp_cert).expect("read_universal_certs succeeds");
+        let _ = fs::remove_file(&tmp_cert);
+        assert_eq!(read_back, out.certs);
+
+        // Multi-file settlement package (`v1.vch` + `fast.vch`) also verifies all 4 laws cleanly
+        let fast_src =
+            fs::read_to_string(workspace_root().join("examples/settlement/fast.vch")).unwrap();
+        let (sm_multi, res_multi) = vouch_sir::compile(&[
+            ("v1.vch".to_string(), vch_src),
+            ("fast.vch".to_string(), fast_src),
+        ]);
+        let mod_multi = res_multi.expect("multi-file settlement package compiles");
+        let out_multi = prove_vpf_with_obligations(&vpf_src, &mod_multi, &sm_multi, 10_000)
+            .expect("all_laws.vpf verifies cleanly across multi-file settlement package");
+        assert_eq!(out_multi.obligations.len(), 4);
+        assert_eq!(out_multi.certs.len(), 4);
     }
 }

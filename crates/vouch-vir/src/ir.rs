@@ -4,7 +4,7 @@ use num_bigint::BigInt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub const VIR_VERSION: &str = "vir-s2-v0";
+pub const VIR_VERSION: &str = "vir-s2-v1";
 
 /// Explicit runtime integer representation chosen during SIR → VIR lowering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -27,6 +27,10 @@ pub enum VirType {
     Map(Box<VirType>, Box<VirType>),
     Struct(String),
     Enum(String),
+    Checked {
+        inner: Box<VirType>,
+        pred_fn: String,
+    },
 }
 
 impl VirType {
@@ -48,14 +52,15 @@ impl VirType {
 
     /// Whether values of this type are cheap `Copy` scalars in generated Rust.
     pub fn is_copy_scalar(&self) -> bool {
-        matches!(
-            self,
+        match self {
             Self::Unit
-                | Self::Bool
-                | Self::Int(
-                    VirIntRepr::CheckedU64 | VirIntRepr::CheckedI64 | VirIntRepr::CheckedI128
-                )
-        )
+            | Self::Bool
+            | Self::Int(
+                VirIntRepr::CheckedU64 | VirIntRepr::CheckedI64 | VirIntRepr::CheckedI128,
+            ) => true,
+            Self::Checked { inner, .. } => inner.is_copy_scalar(),
+            _ => false,
+        }
     }
 
     /// Default read-only parameter passing mode for this type.
@@ -538,6 +543,21 @@ pub enum VirExpr {
         tail: Option<Box<VirExpr>>,
     },
     ContainerOp(VirContainerOp),
+    CheckedCheck {
+        inner_ty: VirType,
+        pred_fn: String,
+        expr: Box<VirExpr>,
+    },
+    CheckedFromProved {
+        inner_ty: VirType,
+        pred_fn: String,
+        expr: Box<VirExpr>,
+    },
+    CheckedValue {
+        inner_ty: VirType,
+        pred_fn: String,
+        expr: Box<VirExpr>,
+    },
 }
 
 impl VirExpr {
@@ -646,6 +666,11 @@ fn hash_ty(ty: &VirType, h: &mut CanonicalHasher) {
         VirType::Enum(name) => {
             h.tag("TyEnum");
             h.str(name);
+        }
+        VirType::Checked { inner, pred_fn } => {
+            h.tag("TyChecked");
+            hash_ty(inner, h);
+            h.str(pred_fn);
         }
     }
 }
@@ -1274,6 +1299,36 @@ fn hash_expr(expr: &VirExpr, h: &mut CanonicalHasher) {
             h.tag("ExprContainerOp");
             hash_container_op(op, h);
         }
+        VirExpr::CheckedCheck {
+            inner_ty,
+            pred_fn,
+            expr,
+        } => {
+            h.tag("ExprCheckedCheck");
+            hash_ty(inner_ty, h);
+            h.str(pred_fn);
+            hash_expr(expr, h);
+        }
+        VirExpr::CheckedFromProved {
+            inner_ty,
+            pred_fn,
+            expr,
+        } => {
+            h.tag("ExprCheckedFromProved");
+            hash_ty(inner_ty, h);
+            h.str(pred_fn);
+            hash_expr(expr, h);
+        }
+        VirExpr::CheckedValue {
+            inner_ty,
+            pred_fn,
+            expr,
+        } => {
+            h.tag("ExprCheckedValue");
+            hash_ty(inner_ty, h);
+            h.str(pred_fn);
+            hash_expr(expr, h);
+        }
     }
 }
 
@@ -1349,7 +1404,7 @@ mod tests {
 
     #[test]
     fn vir_version_and_wrapper_digest_sensitivity() {
-        assert_eq!(VIR_VERSION, "vir-s2-v0");
+        assert_eq!(VIR_VERSION, "vir-s2-v1");
 
         let base_wrapper = || VirWitnessWrapper {
             is_pub: true,
@@ -1427,5 +1482,93 @@ mod tests {
         });
         let m_var = VirModule::with_wrappers(vec![], vec![], vec![], vec![w_var]);
         assert_ne!(m_wrapped.digest(), m_var.digest());
+    }
+
+    #[test]
+    fn checked_type_copy_scalar_and_digest_sensitivity() {
+        let checked_u64 = VirType::Checked {
+            inner: Box::new(VirType::u64()),
+            pred_fn: "is_pos_u64".to_string(),
+        };
+        let checked_bool = VirType::Checked {
+            inner: Box::new(VirType::Bool),
+            pred_fn: "is_true".to_string(),
+        };
+        let checked_int = VirType::Checked {
+            inner: Box::new(VirType::big_int()),
+            pred_fn: "is_nonneg".to_string(),
+        };
+        let checked_list = VirType::Checked {
+            inner: Box::new(VirType::List(Box::new(VirType::big_int()))),
+            pred_fn: "is_sorted".to_string(),
+        };
+
+        assert!(checked_u64.is_copy_scalar());
+        assert_eq!(checked_u64.default_read_pass_mode(), VirPassMode::ByVal);
+        assert!(checked_bool.is_copy_scalar());
+        assert_eq!(checked_bool.default_read_pass_mode(), VirPassMode::ByVal);
+
+        assert!(!checked_int.is_copy_scalar());
+        assert_eq!(checked_int.default_read_pass_mode(), VirPassMode::ByRef);
+        assert!(!checked_list.is_copy_scalar());
+        assert_eq!(checked_list.default_read_pass_mode(), VirPassMode::ByRef);
+
+        let mk_fn_mod = |ret_ty: VirType, body: VirExpr| {
+            VirModule::new(
+                vec![],
+                vec![],
+                vec![VirFn {
+                    is_pub: true,
+                    name: "f".to_string(),
+                    params: vec![],
+                    ret_ty,
+                    body,
+                }],
+            )
+        };
+
+        let m_check_a = mk_fn_mod(
+            VirType::Option(Box::new(checked_int.clone())),
+            VirExpr::CheckedCheck {
+                inner_ty: VirType::big_int(),
+                pred_fn: "is_nonneg".to_string(),
+                expr: Box::new(VirExpr::IntLit("5".to_string())),
+            },
+        );
+        let m_check_b = mk_fn_mod(
+            VirType::Option(Box::new(VirType::Checked {
+                inner: Box::new(VirType::big_int()),
+                pred_fn: "is_pos".to_string(),
+            })),
+            VirExpr::CheckedCheck {
+                inner_ty: VirType::big_int(),
+                pred_fn: "is_pos".to_string(),
+                expr: Box::new(VirExpr::IntLit("5".to_string())),
+            },
+        );
+        let m_from_proved = mk_fn_mod(
+            checked_int.clone(),
+            VirExpr::CheckedFromProved {
+                inner_ty: VirType::big_int(),
+                pred_fn: "is_nonneg".to_string(),
+                expr: Box::new(VirExpr::IntLit("5".to_string())),
+            },
+        );
+        let m_val = mk_fn_mod(
+            VirType::big_int(),
+            VirExpr::CheckedValue {
+                inner_ty: VirType::big_int(),
+                pred_fn: "is_nonneg".to_string(),
+                expr: Box::new(VirExpr::CheckedFromProved {
+                    inner_ty: VirType::big_int(),
+                    pred_fn: "is_nonneg".to_string(),
+                    expr: Box::new(VirExpr::IntLit("5".to_string())),
+                }),
+            },
+        );
+
+        assert_ne!(m_check_a.digest(), m_check_b.digest());
+        assert_ne!(m_check_a.digest(), m_from_proved.digest());
+        assert_ne!(m_from_proved.digest(), m_val.digest());
     }
 }

@@ -28,6 +28,7 @@ pub fn emit_obligation_smt2(
     let mut emitter = Smt2Emitter {
         admitted,
         custom_sorts: BTreeSet::new(),
+        checked_value_decls: BTreeMap::new(),
         container_decls: BTreeMap::new(),
         referenced_defs: BTreeSet::new(),
         needs_all_logic: false,
@@ -66,6 +67,14 @@ pub fn emit_obligation_smt2(
 
     for sort in &emitter.custom_sorts {
         out.push_str(&format!("(declare-sort {} 0)\n", smt_symbol(sort)));
+    }
+
+    for (sort, (fn_name, inner_sort)) in &emitter.checked_value_decls {
+        out.push_str(&format!(
+            "(declare-fun |{fn_name}| ({}) {})\n",
+            smt_symbol(sort),
+            smt_symbol(inner_sort)
+        ));
     }
 
     for (fn_name, (arg_sorts, ret_sort)) in &emitter.container_decls {
@@ -130,6 +139,19 @@ pub fn emit_obligation_smt2(
             smt_symbol(name),
             smt_symbol(&smt_sort_name(ty, admitted))
         ));
+    }
+
+    for (_, name, ty) in &peeled.forall_params {
+        if let VclType::Checked { pred, .. } = ty
+            && let Some(adef) = admitted.get(*pred)
+        {
+            let sort = smt_sort_name(ty, admitted);
+            out.push_str(&format!(
+                "(assert ({} (|checked_value${sort}| {})))\n",
+                smt_symbol(&adef.def.name),
+                smt_symbol(name)
+            ));
+        }
     }
 
     for ant in ant_strs {
@@ -215,6 +237,7 @@ pub fn run_cvc5_alethe(
 struct Smt2Emitter<'a> {
     admitted: &'a AdmittedEnv,
     custom_sorts: BTreeSet<String>,
+    checked_value_decls: BTreeMap<String, (String, String)>,
     container_decls: BTreeMap<String, (Vec<String>, String)>,
     referenced_defs: BTreeSet<DefId>,
     needs_all_logic: bool,
@@ -224,6 +247,31 @@ impl<'a> Smt2Emitter<'a> {
     fn record_type(&mut self, ty: &VclType) {
         if !matches!(ty, VclType::Bool | VclType::Int) {
             self.custom_sorts.insert(smt_sort_name(ty, self.admitted));
+        }
+        match ty {
+            VclType::Option(inner) | VclType::List(inner) => self.record_type(inner),
+            VclType::Map(k, v) => {
+                self.record_type(k);
+                self.record_type(v);
+            }
+            VclType::Tuple(ts) => {
+                for t in ts {
+                    self.record_type(t);
+                }
+            }
+            VclType::Step { ret_ty, state_ty } => {
+                self.record_type(ret_ty);
+                self.record_type(state_ty);
+            }
+            VclType::Checked { inner, pred } => {
+                self.record_type(inner);
+                let sort = smt_sort_name(ty, self.admitted);
+                let inner_sort = smt_sort_name(inner, self.admitted);
+                self.checked_value_decls
+                    .insert(sort.clone(), (format!("checked_value${sort}"), inner_sort));
+                self.referenced_defs.insert(*pred);
+            }
+            _ => {}
         }
     }
 
@@ -261,6 +309,7 @@ impl<'a> Smt2Emitter<'a> {
 
         let prev_refs = self.referenced_defs.clone();
         let prev_sorts = self.custom_sorts.clone();
+        let prev_checked = self.checked_value_decls.clone();
         let prev_containers = self.container_decls.clone();
         let prev_all = self.needs_all_logic;
 
@@ -281,6 +330,7 @@ impl<'a> Smt2Emitter<'a> {
                 // as uninterpreted functions rather than failing the whole obligation export.
                 self.referenced_defs = prev_refs;
                 self.custom_sorts = prev_sorts;
+                self.checked_value_decls = prev_checked;
                 self.container_decls = prev_containers;
                 self.needs_all_logic = prev_all;
                 bodies.insert(did, None);
@@ -418,6 +468,23 @@ impl<'a> Smt2Emitter<'a> {
                 }
             }
             VclTerm::Container { op, .. } => self.format_container_op(op, scope, names),
+            VclTerm::CheckedValue { expr, .. } => {
+                let expr_ty = infer_term_type(expr, scope, self.admitted).ok_or_else(|| {
+                    AletheError::UnsupportedObligation {
+                        reason: "cannot infer Checked<T, P> operand type for CheckedValue"
+                            .to_string(),
+                    }
+                })?;
+                if !matches!(expr_ty, VclType::Checked { .. }) {
+                    return Err(AletheError::UnsupportedObligation {
+                        reason: format!("CheckedValue operand has non-Checked type '{expr_ty}'"),
+                    });
+                }
+                self.record_type(&expr_ty);
+                let sort = smt_sort_name(&expr_ty, self.admitted);
+                let inner = self.format_term(expr, scope, names)?;
+                Ok(format!("(|checked_value${sort}| {inner})"))
+            }
             other => Err(AletheError::UnsupportedObligation {
                 reason: format!(
                     "VCL term variant '{}' is outside the QF_UF/QF_LIA SMT-LIB2 export fragment",
@@ -541,6 +608,9 @@ fn term_variant_name(term: &VclTerm) -> &'static str {
         VclTerm::ListMap { .. } => "ListMap",
         VclTerm::ListFilter { .. } => "ListFilter",
         VclTerm::MapMapValues { .. } => "MapMapValues",
+        VclTerm::CheckedCheck { .. } => "CheckedCheck",
+        VclTerm::CheckedFromProved { .. } => "CheckedFromProved",
+        VclTerm::CheckedValue { .. } => "CheckedValue",
         _ => "Other",
     }
 }

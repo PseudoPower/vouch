@@ -411,6 +411,34 @@ pub fn format_term(term: &VclTerm, env: &VclEnv, var_names: &BTreeMap<VarId, Str
                     work.push(FmtWork::Owned(format!(", {}, [", def_name(*map_def))));
                     work.push(FmtWork::Term(list));
                 }
+                VclTerm::CheckedCheck {
+                    inner_ty,
+                    pred,
+                    expr,
+                    ..
+                } => {
+                    out.push_str(&format!("checked_check<{inner_ty}, {}>(", def_name(*pred)));
+                    work.push(FmtWork::Str(")"));
+                    work.push(FmtWork::Term(expr));
+                }
+                VclTerm::CheckedFromProved {
+                    inner_ty,
+                    pred,
+                    expr,
+                    ..
+                } => {
+                    out.push_str(&format!(
+                        "checked_from_proved<{inner_ty}, {}>(",
+                        def_name(*pred)
+                    ));
+                    work.push(FmtWork::Str(")"));
+                    work.push(FmtWork::Term(expr));
+                }
+                VclTerm::CheckedValue { expr, .. } => {
+                    out.push_str("checked_value(");
+                    work.push(FmtWork::Str(")"));
+                    work.push(FmtWork::Term(expr));
+                }
             },
         }
     }

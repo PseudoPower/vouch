@@ -1,0 +1,74 @@
+// Two-stage `.vpf` proof for `pair_sorted` in `examples/checked/v1.vch` (`vcl-k2-v2`):
+// 1. Discharges static `CheckedConstruct` obligation `pair_sorted::checked::checked_0` prior to
+//    admitting `pair_sorted` (no circular self-unfolding).
+// 2. Proves `pair_sorted::ensures::ensures_0` directly via `checked_pred` and
+//    `pair_sorted::ensures::ensures_1` via `CheckedValueFromProved` reduction.
+
+proof_module checked_sorted for pair_sorted {
+    type SortedInts = Checked<List<Int>, is_sorted>;
+
+    lemma two_elems_sorted(x: Int, y: Int):
+        (x <= y) == true ==> is_sorted([x, y])
+    by {
+        intro h_le;
+        unfold is_sorted([x, y]);
+        reduce;
+        unfold @lifted(for_step, 0)(None, x);
+        reduce;
+        unfold @lifted(for_step, 0)(Some(x), y);
+        reduce;
+        rewrite h_le;
+        reduce;
+        refl;
+    }
+
+    lemma pair_list_is_sorted(a: Int, b: Int):
+        is_sorted(if a <= b then [a, b] else [b, a])
+    by {
+        case_split (a <= b) as (h_le, h_gt) {
+            true => {
+                rewrite h_le;
+                reduce;
+                use_lemma two_elems_sorted(a, b) as h_imp;
+                mp h_imp h_le as h_ok;
+                assume h_ok;
+            }
+            false => {
+                rewrite h_gt;
+                reduce;
+                case_split (b <= a) as (h_ba, h_nba) {
+                    true => {
+                        use_lemma two_elems_sorted(b, a) as h_imp;
+                        mp h_imp h_ba as h_ok;
+                        assume h_ok;
+                    }
+                    false => {
+                        lia;
+                    }
+                }
+            }
+        }
+    }
+
+    theorem pair_sorted_site_0 for pair_sorted::checked::checked_0(a: Int, b: Int):
+        is_sorted(if a <= b then [a, b] else [b, a])
+    by {
+        apply_lemma pair_list_is_sorted(a, b);
+    }
+
+    theorem pair_sorted_ensures_0 for pair_sorted::ensures::ensures_0(a: Int, b: Int):
+        is_sorted(pair_sorted(a, b).value())
+    by {
+        checked_pred pair_sorted(a, b) as hp;
+        assume hp;
+    }
+
+    theorem pair_sorted_ensures_1 for pair_sorted::ensures::ensures_1(a: Int, b: Int):
+        pair_sorted(a, b).value() == (if a <= b then [a, b] else [b, a])
+    by {
+        use_lemma pair_list_is_sorted(a, b) as _h_ok;
+        unfold pair_sorted(a, b);
+        reduce;
+        refl;
+    }
+}

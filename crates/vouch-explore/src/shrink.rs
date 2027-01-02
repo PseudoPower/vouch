@@ -6,6 +6,7 @@ use num_bigint::BigInt;
 use num_traits::{Signed, ToPrimitive, Zero};
 use serde::{Deserialize, Serialize};
 
+use vouch_front::ast::ValType;
 use vouch_front::sema::{ContractId, FnRole, LawId};
 use vouch_sir::{
     DecisionCase, DecisionExpect, SirContract, SirFunction, SirLaw, SirModule, SirParam,
@@ -13,8 +14,9 @@ use vouch_sir::{
 
 use crate::{
     CheckFinding, CheckReport, FailureDetail, InputDomainSpec, SamplingProfile, SearchBudget,
-    SirEvalError, SirValue, check_candidate_with_corpus, eval_pointwise_law,
-    evaluate_candidate_via, evaluate_expr_with_locals, remap_sir_value_for_module,
+    SirEvalError, SirValue, check_candidate_with_corpus, eval_checked_predicate,
+    eval_pointwise_law, evaluate_candidate_via, evaluate_expr_with_locals,
+    remap_sir_value_for_module,
 };
 
 /// Canonical description of the deterministic lexicographic shrinking order.
@@ -87,6 +89,10 @@ pub enum TypedCorpusValue {
         variant_name: String,
         payload: Option<Box<TypedCorpusValue>>,
     },
+    Checked {
+        pred_name: String,
+        value: Box<TypedCorpusValue>,
+    },
 }
 
 impl TypedCorpusValue {
@@ -126,6 +132,12 @@ impl TypedCorpusValue {
                 enum_name: enum_name.clone(),
                 variant_name: variant_name.clone(),
                 payload: payload.as_ref().map(|p| Box::new(Self::from_sir_value(p))),
+            },
+            SirValue::Checked {
+                pred_name, value, ..
+            } => TypedCorpusValue::Checked {
+                pred_name: pred_name.clone(),
+                value: Box::new(Self::from_sir_value(value)),
             },
         }
     }
@@ -236,6 +248,28 @@ impl TypedCorpusValue {
                     variant_idx,
                     variant_name: variant_name.clone(),
                     payload: resolved_payload,
+                })
+            }
+            TypedCorpusValue::Checked { pred_name, value } => {
+                let pred_fn = module
+                    .find_function(pred_name)
+                    .ok_or_else(|| format!("unknown Checked predicate '{pred_name}' in corpus"))?;
+                let inner_val = value.to_sir_value(module)?;
+                if !eval_checked_predicate(
+                    module,
+                    pred_fn.id,
+                    pred_name,
+                    &inner_val,
+                    ShrinkBudget::default().fuel_per_eval,
+                ) {
+                    return Err(format!(
+                        "Checked<{pred_name}> value '{inner_val}' in corpus violates predicate '{pred_name}'"
+                    ));
+                }
+                Ok(SirValue::Checked {
+                    pred_id: pred_fn.id,
+                    pred_name: pred_name.clone(),
+                    value: Box::new(inner_val),
                 })
             }
         }
@@ -611,7 +645,8 @@ pub fn shrink_counterexample(
         let mut improved = false;
 
         for p_idx in 0..best_vals.len() {
-            let param_candidates = shrink_value_candidates(&best_vals[p_idx]);
+            let param_candidates =
+                shrink_value_candidates(module, &best_vals[p_idx], budget.fuel_per_eval);
             for cand_val in param_candidates {
                 if candidates_tested >= budget.max_steps {
                     budget_exhausted = true;
@@ -652,7 +687,8 @@ pub fn shrink_counterexample(
         // Greedy neighborhood converged! If this is a single-parameter small scalar (`|v| <= 32`),
         // verify exhaustively across all strictly smaller values in the shrink order.
         if best_vals.len() == 1
-            && let Some(smaller_domain) = strictly_smaller_scalar_domain(&best_vals[0])
+            && let Some(smaller_domain) =
+                strictly_smaller_scalar_domain(module, &best_vals[0], budget.fuel_per_eval)
         {
             let untested: Vec<SirValue> = smaller_domain
                 .into_iter()
@@ -716,8 +752,16 @@ pub fn shrink_counterexample(
     }
 }
 
+/// Maximum number of secondary 2-hop inner candidates probed when a 1-hop shrink candidate
+/// violates a `Checked<T, P>` predicate (e.g., skipping odd intermediates under `is_even`).
+const MAX_CHECKED_SECOND_HOP_PROBES: usize = 32;
+
 /// Strictly ordered, well-founded single-step shrink candidates for a `SirValue`.
-pub(crate) fn shrink_value_candidates(val: &SirValue) -> Vec<SirValue> {
+pub(crate) fn shrink_value_candidates(
+    module: &SirModule,
+    val: &SirValue,
+    fuel_per_eval: u64,
+) -> Vec<SirValue> {
     match val {
         SirValue::Bool(true) => vec![SirValue::Bool(false)],
         SirValue::Bool(false) => vec![],
@@ -732,7 +776,7 @@ pub(crate) fn shrink_value_candidates(val: &SirValue) -> Vec<SirValue> {
         SirValue::Option(None) => vec![],
         SirValue::Option(Some(inner)) => {
             let mut out = vec![SirValue::Option(None)];
-            for c in shrink_value_candidates(inner) {
+            for c in shrink_value_candidates(module, inner, fuel_per_eval) {
                 out.push(SirValue::Option(Some(Box::new(c))));
             }
             out
@@ -770,7 +814,7 @@ pub(crate) fn shrink_value_candidates(val: &SirValue) -> Vec<SirValue> {
 
             // 4. Shrink each element left-to-right.
             for i in 0..n {
-                for shrunk_elem in shrink_value_candidates(&items[i]) {
+                for shrunk_elem in shrink_value_candidates(module, &items[i], fuel_per_eval) {
                     let mut replaced = items.clone();
                     replaced[i] = shrunk_elem;
                     push_unique(SirValue::List(replaced));
@@ -794,7 +838,7 @@ pub(crate) fn shrink_value_candidates(val: &SirValue) -> Vec<SirValue> {
 
             // 2. In ascending key order, shrink each value toward `0`.
             for (k, v) in entries {
-                for shrunk_v in shrink_value_candidates(v) {
+                for shrunk_v in shrink_value_candidates(module, v, fuel_per_eval) {
                     let mut updated = entries.clone();
                     updated.insert(k.clone(), shrunk_v);
                     out.push(SirValue::Map(updated));
@@ -806,7 +850,7 @@ pub(crate) fn shrink_value_candidates(val: &SirValue) -> Vec<SirValue> {
         SirValue::Tuple(vs) => {
             let mut out = Vec::new();
             for i in 0..vs.len() {
-                for shrunk in shrink_value_candidates(&vs[i]) {
+                for shrunk in shrink_value_candidates(module, &vs[i], fuel_per_eval) {
                     let mut next = vs.clone();
                     next[i] = shrunk;
                     out.push(SirValue::Tuple(next));
@@ -817,7 +861,7 @@ pub(crate) fn shrink_value_candidates(val: &SirValue) -> Vec<SirValue> {
         SirValue::Struct { id, name, fields } => {
             let mut out = Vec::new();
             for i in 0..fields.len() {
-                for shrunk in shrink_value_candidates(&fields[i].1) {
+                for shrunk in shrink_value_candidates(module, &fields[i].1, fuel_per_eval) {
                     let mut next_fields = fields.clone();
                     next_fields[i].1 = shrunk;
                     out.push(SirValue::Struct {
@@ -839,7 +883,7 @@ pub(crate) fn shrink_value_candidates(val: &SirValue) -> Vec<SirValue> {
             let Some(p) = payload else {
                 return vec![];
             };
-            shrink_value_candidates(p)
+            shrink_value_candidates(module, p, fuel_per_eval)
                 .into_iter()
                 .map(|shrunk_p| SirValue::Enum {
                     id: *id,
@@ -849,6 +893,63 @@ pub(crate) fn shrink_value_candidates(val: &SirValue) -> Vec<SirValue> {
                     payload: Some(Box::new(shrunk_p)),
                 })
                 .collect()
+        }
+        SirValue::Checked {
+            pred_id,
+            pred_name,
+            value,
+        } => {
+            let resolved_pred_id = module
+                .function(*pred_id)
+                .or_else(|| module.find_function(pred_name))
+                .map_or(*pred_id, |f| f.id);
+            let mut out: Vec<SirValue> = Vec::new();
+            let mut seen_inner: BTreeSet<SirValue> = BTreeSet::new();
+            let mut rejected_first_hop: Vec<SirValue> = Vec::new();
+
+            for cand in shrink_value_candidates(module, value, fuel_per_eval) {
+                if !seen_inner.insert(cand.clone()) {
+                    continue;
+                }
+                if eval_checked_predicate(module, resolved_pred_id, pred_name, &cand, fuel_per_eval)
+                {
+                    out.push(SirValue::Checked {
+                        pred_id: resolved_pred_id,
+                        pred_name: pred_name.clone(),
+                        value: Box::new(cand),
+                    });
+                } else {
+                    rejected_first_hop.push(cand);
+                }
+            }
+
+            let mut probes = 0usize;
+            'second_hop: for rejected in &rejected_first_hop {
+                for cand2 in shrink_value_candidates(module, rejected, fuel_per_eval) {
+                    if !seen_inner.insert(cand2.clone()) {
+                        continue;
+                    }
+                    probes += 1;
+                    if eval_checked_predicate(
+                        module,
+                        resolved_pred_id,
+                        pred_name,
+                        &cand2,
+                        fuel_per_eval,
+                    ) {
+                        out.push(SirValue::Checked {
+                            pred_id: resolved_pred_id,
+                            pred_name: pred_name.clone(),
+                            value: Box::new(cand2),
+                        });
+                    }
+                    if probes >= MAX_CHECKED_SECOND_HOP_PROBES {
+                        break 'second_hop;
+                    }
+                }
+            }
+
+            out
         }
     }
 }
@@ -907,8 +1008,12 @@ fn shrink_int_candidates(n: &BigInt) -> Vec<BigInt> {
 }
 
 /// Returns all strictly smaller scalar values in the shrink order when `val` is a single-parameter
-/// `Bool`, `U64`, or `Int` with magnitude `<= EXHAUSTIVE_SCALAR_MAGNITUDE_LIMIT`.
-fn strictly_smaller_scalar_domain(val: &SirValue) -> Option<Vec<SirValue>> {
+/// `Bool`, `U64`, `Int` (or `Checked` wrapper around one) with magnitude `<= EXHAUSTIVE_SCALAR_MAGNITUDE_LIMIT`.
+fn strictly_smaller_scalar_domain(
+    module: &SirModule,
+    val: &SirValue,
+    fuel_per_eval: u64,
+) -> Option<Vec<SirValue>> {
     match val {
         SirValue::Bool(false) => Some(vec![]),
         SirValue::Bool(true) => Some(vec![SirValue::Bool(false)]),
@@ -932,7 +1037,97 @@ fn strictly_smaller_scalar_domain(val: &SirValue) -> Option<Vec<SirValue>> {
             }
             Some(vals)
         }
+        SirValue::Checked {
+            pred_id,
+            pred_name,
+            value,
+        } => {
+            let resolved_pred_id = module
+                .function(*pred_id)
+                .or_else(|| module.find_function(pred_name))
+                .map_or(*pred_id, |f| f.id);
+            let inner_smaller = strictly_smaller_scalar_domain(module, value, fuel_per_eval)?;
+            let filtered = inner_smaller
+                .into_iter()
+                .filter(|cand| {
+                    eval_checked_predicate(module, resolved_pred_id, pred_name, cand, fuel_per_eval)
+                })
+                .map(|cand| SirValue::Checked {
+                    pred_id: resolved_pred_id,
+                    pred_name: pred_name.clone(),
+                    value: Box::new(cand),
+                })
+                .collect();
+            Some(filtered)
+        }
         _ => None,
+    }
+}
+
+fn value_satisfies_checked_invariants(
+    module: &SirModule,
+    ty: &ValType,
+    val: &SirValue,
+    fuel_per_eval: u64,
+) -> bool {
+    match (ty, val) {
+        (
+            ValType::Checked {
+                inner,
+                pred_id,
+                pred_name,
+            },
+            SirValue::Checked { value, .. },
+        ) => {
+            value_satisfies_checked_invariants(module, inner, value, fuel_per_eval)
+                && eval_checked_predicate(module, *pred_id, pred_name, value, fuel_per_eval)
+        }
+        (ValType::Checked { .. }, _) => false,
+        (ValType::Option(inner_ty), SirValue::Option(Some(v))) => {
+            value_satisfies_checked_invariants(module, inner_ty, v, fuel_per_eval)
+        }
+        (ValType::List(elem_ty), SirValue::List(items)) => items
+            .iter()
+            .all(|it| value_satisfies_checked_invariants(module, elem_ty, it, fuel_per_eval)),
+        (ValType::Map(k_ty, v_ty), SirValue::Map(entries)) => entries.iter().all(|(k, v)| {
+            value_satisfies_checked_invariants(module, k_ty, k, fuel_per_eval)
+                && value_satisfies_checked_invariants(module, v_ty, v, fuel_per_eval)
+        }),
+        (ValType::Tuple(tys), SirValue::Tuple(vs)) => {
+            tys.len() == vs.len()
+                && tys
+                    .iter()
+                    .zip(vs)
+                    .all(|(t, v)| value_satisfies_checked_invariants(module, t, v, fuel_per_eval))
+        }
+        (ValType::Struct(sid, _), SirValue::Struct { fields, .. }) => {
+            let Some(sdecl) = module.struct_decl(*sid) else {
+                return true;
+            };
+            sdecl.fields.len() == fields.len()
+                && sdecl.fields.iter().zip(fields).all(|((_, fty), (_, fv))| {
+                    value_satisfies_checked_invariants(module, fty, fv, fuel_per_eval)
+                })
+        }
+        (
+            ValType::Enum(eid, _),
+            SirValue::Enum {
+                variant_idx,
+                payload: Some(p),
+                ..
+            },
+        ) => {
+            let Some(edecl) = module.enum_decl(*eid) else {
+                return true;
+            };
+            match edecl.variants.get(*variant_idx) {
+                Some((_, Some(pty))) => {
+                    value_satisfies_checked_invariants(module, pty, p, fuel_per_eval)
+                }
+                _ => true,
+            }
+        }
+        _ => true,
     }
 }
 
@@ -944,6 +1139,18 @@ fn test_candidate_reproduction(
     initial_failure: &FailureDetail,
     fuel_per_eval: u64,
 ) -> Option<FailureDetail> {
+    let params = match mode {
+        ShrinkMode::ContractOrFn { params, .. } | ShrinkMode::CrossLaw { params, .. } => params,
+    };
+    if params.len() != trial_vals.len()
+        || !params
+            .iter()
+            .zip(trial_vals)
+            .all(|(p, v)| value_satisfies_checked_invariants(module, &p.ty, v, fuel_per_eval))
+    {
+        return None;
+    }
+
     match mode {
         ShrinkMode::ContractOrFn {
             params,

@@ -7,7 +7,7 @@ use vouch_front::ast::{
     BinOp, Determinism, EnumId as FrontEnumId, FnFlavor, ParamMode, QuantifierKind,
     StructId as FrontStructId, UnaryOp, ValType,
 };
-use vouch_front::collect_fn_callees;
+use vouch_front::collect_type_predicates_with_decls;
 use vouch_front::sema::{
     CallTarget, FnId, FnRole, LocalId, TypedCallArg, TypedContainerOp, TypedExprKind,
     TypedMatchArm, TypedParam, TypedPattern, TypedStmt,
@@ -17,7 +17,7 @@ use vouch_kernel::{
     DefId, EnumId, ObligationId, ProofObligation, PropertyKind, SourceOrigin, StructId, VarId,
     VclBinOp, VclContainerOp, VclDef, VclEnumDecl, VclEnv, VclGoal, VclMatchArm, VclPattern,
     VclPredGoal, VclProp, VclStructDecl, VclTerm, VclType, VclUnaryOp, VclValue, props_alpha_eq,
-    try_subst_term,
+    try_subst_term, unproved_checked_sites_in_env,
 };
 use vouch_sir::{
     DecisionCase, DecisionExpect, NormalizedLawKind, SirContract, SirEnsures, SirExpr, SirFunction,
@@ -164,6 +164,292 @@ pub fn lower_val_type(ty: &ValType) -> VclType {
         }
         ValType::Struct(FrontStructId(id), _) => VclType::Struct(StructId(*id)),
         ValType::Enum(FrontEnumId(id), _) => VclType::Enum(EnumId(*id)),
+        ValType::Checked { inner, pred_id, .. } => VclType::Checked {
+            inner: Box::new(lower_val_type(inner)),
+            pred: DefId(pred_id.0),
+        },
+    }
+}
+
+fn collect_type_preds_in_module(ty: &ValType, module: &SirModule, out: &mut Vec<FnId>) {
+    collect_type_predicates_with_decls(ty, &module.structs, &module.enums, out);
+}
+
+fn collect_pattern_preds_in_module(pat: &TypedPattern, module: &SirModule, out: &mut Vec<FnId>) {
+    match pat {
+        TypedPattern::Wildcard(_)
+        | TypedPattern::BoolLit(_, _)
+        | TypedPattern::IntLit(_, _)
+        | TypedPattern::U64Lit(_, _)
+        | TypedPattern::OptionNone(_) => {}
+        TypedPattern::Bind { ty, .. } => collect_type_preds_in_module(ty, module, out),
+        TypedPattern::Tuple(ps, _) => {
+            for p in ps {
+                collect_pattern_preds_in_module(p, module, out);
+            }
+        }
+        TypedPattern::OptionSome(p, _) => collect_pattern_preds_in_module(p, module, out),
+        TypedPattern::EnumVariant { payload, .. } => {
+            if let Some(p) = payload {
+                collect_pattern_preds_in_module(p, module, out);
+            }
+        }
+    }
+}
+
+fn collect_stmts_deps_in_module(stmts: &[TypedStmt], module: &SirModule, out: &mut Vec<FnId>) {
+    for s in stmts {
+        match s {
+            TypedStmt::Let { ty, value, .. } => {
+                collect_type_preds_in_module(ty, module, out);
+                collect_expr_deps_in_module(value, module, out);
+            }
+            TypedStmt::Assign { value, .. } => collect_expr_deps_in_module(value, module, out),
+            TypedStmt::For {
+                pattern,
+                elem_ty,
+                iter,
+                body,
+                ..
+            } => {
+                collect_type_preds_in_module(elem_ty, module, out);
+                collect_pattern_preds_in_module(pattern, module, out);
+                collect_expr_deps_in_module(iter, module, out);
+                collect_stmts_deps_in_module(body, module, out);
+            }
+            TypedStmt::Expr { expr, .. } => collect_expr_deps_in_module(expr, module, out),
+        }
+    }
+}
+
+fn collect_expr_deps_in_module(expr: &SirExpr, module: &SirModule, out: &mut Vec<FnId>) {
+    if let Some(ty) = &expr.ty {
+        collect_type_preds_in_module(ty, module, out);
+    }
+    match &expr.kind {
+        TypedExprKind::IntLit(_)
+        | TypedExprKind::U64Lit(_)
+        | TypedExprKind::BoolLit(_)
+        | TypedExprKind::Local { .. } => {}
+        TypedExprKind::OptionNone { elem_ty } => {
+            collect_type_preds_in_module(elem_ty, module, out);
+        }
+        TypedExprKind::OptionSome { elem_ty, value } => {
+            collect_type_preds_in_module(elem_ty, module, out);
+            collect_expr_deps_in_module(value, module, out);
+        }
+        TypedExprKind::ListLit { elem_ty, items } => {
+            collect_type_preds_in_module(elem_ty, module, out);
+            for x in items {
+                collect_expr_deps_in_module(x, module, out);
+            }
+        }
+        TypedExprKind::TupleLit(xs) | TypedExprKind::StructLit { fields: xs, .. } => {
+            for x in xs {
+                collect_expr_deps_in_module(x, module, out);
+            }
+        }
+        TypedExprKind::MapLit {
+            key_ty,
+            val_ty,
+            entries,
+        } => {
+            collect_type_preds_in_module(key_ty, module, out);
+            collect_type_preds_in_module(val_ty, module, out);
+            for (k, v) in entries {
+                collect_expr_deps_in_module(k, module, out);
+                collect_expr_deps_in_module(v, module, out);
+            }
+        }
+        TypedExprKind::TupleProj { tuple: inner, .. }
+        | TypedExprKind::FieldProj { base: inner, .. }
+        | TypedExprKind::Unary { expr: inner, .. }
+        | TypedExprKind::Return { value: inner } => {
+            collect_expr_deps_in_module(inner, module, out);
+        }
+        TypedExprKind::CheckedCheck {
+            inner_ty,
+            pred_id,
+            expr: inner,
+            ..
+        }
+        | TypedExprKind::CheckedFromProved {
+            inner_ty,
+            pred_id,
+            expr: inner,
+            ..
+        }
+        | TypedExprKind::CheckedValue {
+            inner_ty,
+            pred_id,
+            expr: inner,
+            ..
+        } => {
+            out.push(*pred_id);
+            collect_type_preds_in_module(inner_ty, module, out);
+            collect_expr_deps_in_module(inner, module, out);
+        }
+        TypedExprKind::EnumLit { payload, .. } => {
+            if let Some(p) = payload {
+                collect_expr_deps_in_module(p, module, out);
+            }
+        }
+        TypedExprKind::Binary { lhs, rhs, .. } => {
+            collect_expr_deps_in_module(lhs, module, out);
+            collect_expr_deps_in_module(rhs, module, out);
+        }
+        TypedExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            collect_expr_deps_in_module(cond, module, out);
+            collect_expr_deps_in_module(then_branch, module, out);
+            if let Some(eb) = else_branch {
+                collect_expr_deps_in_module(eb, module, out);
+            }
+        }
+        TypedExprKind::Match { scrutinee, arms } => {
+            collect_expr_deps_in_module(scrutinee, module, out);
+            for a in arms {
+                collect_pattern_preds_in_module(&a.pattern, module, out);
+                if let Some(g) = &a.guard {
+                    collect_expr_deps_in_module(g, module, out);
+                }
+                collect_expr_deps_in_module(&a.body, module, out);
+            }
+        }
+        TypedExprKind::Call { target, args, .. } => {
+            if let CallTarget::Function(fid) = target {
+                out.push(*fid);
+            }
+            for a in args {
+                collect_expr_deps_in_module(&a.expr, module, out);
+            }
+        }
+        TypedExprKind::ContainerOp(cop) => match cop {
+            TypedContainerOp::ListLen(a)
+            | TypedContainerOp::ListIsEmpty(a)
+            | TypedContainerOp::ListSumInt(a)
+            | TypedContainerOp::MapLen(a)
+            | TypedContainerOp::MapKeys(a)
+            | TypedContainerOp::MapValues(a) => collect_expr_deps_in_module(a, module, out),
+            TypedContainerOp::ListGet { list: a, index: b }
+            | TypedContainerOp::ListContains { list: a, elem: b }
+            | TypedContainerOp::ListPush { list: a, elem: b }
+            | TypedContainerOp::MapContains { map: a, key: b }
+            | TypedContainerOp::MapGet { map: a, key: b }
+            | TypedContainerOp::MapRemove { map: a, key: b } => {
+                collect_expr_deps_in_module(a, module, out);
+                collect_expr_deps_in_module(b, module, out);
+            }
+            TypedContainerOp::MapInsert { map, key, val } => {
+                collect_expr_deps_in_module(map, module, out);
+                collect_expr_deps_in_module(key, module, out);
+                collect_expr_deps_in_module(val, module, out);
+            }
+            TypedContainerOp::ListMap { list, param, body }
+            | TypedContainerOp::ListFilter { list, param, body } => {
+                collect_type_preds_in_module(&param.ty, module, out);
+                collect_expr_deps_in_module(list, module, out);
+                collect_expr_deps_in_module(body, module, out);
+            }
+            TypedContainerOp::ListFold {
+                list,
+                init,
+                acc_param,
+                elem_param,
+                body,
+            } => {
+                collect_type_preds_in_module(&acc_param.ty, module, out);
+                collect_type_preds_in_module(&elem_param.ty, module, out);
+                collect_expr_deps_in_module(list, module, out);
+                collect_expr_deps_in_module(init, module, out);
+                collect_expr_deps_in_module(body, module, out);
+            }
+            TypedContainerOp::MapMapValues {
+                map,
+                key_param,
+                val_param,
+                body,
+            } => {
+                collect_type_preds_in_module(&key_param.ty, module, out);
+                collect_type_preds_in_module(&val_param.ty, module, out);
+                collect_expr_deps_in_module(map, module, out);
+                collect_expr_deps_in_module(body, module, out);
+            }
+        },
+        TypedExprKind::Quantifier {
+            pattern,
+            elem_ty,
+            coll,
+            body,
+            ..
+        } => {
+            collect_type_preds_in_module(elem_ty, module, out);
+            collect_pattern_preds_in_module(pattern, module, out);
+            collect_expr_deps_in_module(coll, module, out);
+            collect_expr_deps_in_module(body, module, out);
+        }
+        TypedExprKind::Block { stmts, tail } => {
+            collect_stmts_deps_in_module(stmts, module, out);
+            if let Some(t) = tail {
+                collect_expr_deps_in_module(t, module, out);
+            }
+        }
+    }
+}
+
+fn collect_fn_deps_in_module(
+    func: &SirFunction,
+    include_via: bool,
+    module: &SirModule,
+    out: &mut Vec<FnId>,
+) {
+    for p in &func.params {
+        collect_type_preds_in_module(&p.ty, module, out);
+    }
+    collect_type_preds_in_module(&func.ret_ty, module, out);
+    for r in &func.requires {
+        collect_expr_deps_in_module(&r.expr, module, out);
+    }
+    collect_expr_deps_in_module(&func.body, module, out);
+    if include_via && let Some(via) = &func.via {
+        if let Some(c) = module.contract(via.contract_id) {
+            for cp in &c.params {
+                collect_type_preds_in_module(&cp.ty, module, out);
+            }
+            collect_type_preds_in_module(&c.ret_ty, module, out);
+        }
+        for arm in &via.arms {
+            collect_pattern_preds_in_module(&arm.pattern, module, out);
+            if let Some(g) = &arm.guard {
+                collect_expr_deps_in_module(g, module, out);
+            }
+            collect_expr_deps_in_module(&arm.body, module, out);
+        }
+    }
+}
+
+fn collect_contract_sig_preds(contract: &SirContract, module: &SirModule, out: &mut Vec<FnId>) {
+    for p in &contract.params {
+        collect_type_preds_in_module(&p.ty, module, out);
+    }
+    collect_type_preds_in_module(&contract.ret_ty, module, out);
+}
+
+fn collect_module_decl_preds(module: &SirModule, out: &mut Vec<FnId>) {
+    for s in &module.structs {
+        for (_, fty) in &s.fields {
+            collect_type_preds_in_module(fty, module, out);
+        }
+    }
+    for e in &module.enums {
+        for (_, vty) in &e.variants {
+            if let Some(t) = vty {
+                collect_type_preds_in_module(t, module, out);
+            }
+        }
     }
 }
 
@@ -198,20 +484,7 @@ fn lower_function_env_inner(
             continue;
         }
         if let Some(func) = module.function(fid) {
-            for r in &func.requires {
-                collect_fn_callees(&r.expr, &mut queue);
-            }
-            collect_fn_callees(&func.body, &mut queue);
-            if fid == target_fn_id
-                && let Some(via) = &func.via
-            {
-                for arm in &via.arms {
-                    if let Some(g) = &arm.guard {
-                        collect_fn_callees(g, &mut queue);
-                    }
-                    collect_fn_callees(&arm.body, &mut queue);
-                }
-            }
+            collect_fn_deps_in_module(func, fid == target_fn_id, module, &mut queue);
         }
     }
 
@@ -286,13 +559,34 @@ fn lower_function_env_inner(
         ),
         lifted_prefix: "lifted",
         lifted_defs: Vec::new(),
+        next_checked_site_id: 0,
     };
 
     let mut user_defs = Vec::with_capacity(reachable.len());
-    for fid in reachable {
+    for &fid in &reachable {
         let func = module
             .function(fid)
             .expect("reachable FnId must exist in SirModule");
+        user_defs.push(ctx.lower_single_fn(func)?);
+    }
+
+    // Ensure any `Checked<T, P>` predicates referenced by other `module.structs` / `module.enums`
+    // declarations in `VclEnv` are lowered AFTER `reachable` (preserving target `@lifted` indices).
+    let mut decl_queue = Vec::new();
+    collect_module_decl_preds(module, &mut decl_queue);
+    let mut extra_decl_fns = BTreeSet::new();
+    while let Some(fid) = decl_queue.pop() {
+        if reachable.contains(&fid) || !extra_decl_fns.insert(fid) {
+            continue;
+        }
+        if let Some(func) = module.function(fid) {
+            collect_fn_deps_in_module(func, false, module, &mut decl_queue);
+        }
+    }
+    for fid in extra_decl_fns {
+        let func = module
+            .function(fid)
+            .expect("type-declaration predicate FnId must exist in SirModule");
         user_defs.push(ctx.lower_single_fn(func)?);
     }
 
@@ -361,20 +655,7 @@ fn lower_function_env_with_obligations_inner(
             continue;
         }
         if let Some(func) = module.function(fid) {
-            for r in &func.requires {
-                collect_fn_callees(&r.expr, &mut queue);
-            }
-            collect_fn_callees(&func.body, &mut queue);
-            if fid == target_fn_id
-                && let Some(via) = &func.via
-            {
-                for arm in &via.arms {
-                    if let Some(g) = &arm.guard {
-                        collect_fn_callees(g, &mut queue);
-                    }
-                    collect_fn_callees(&arm.body, &mut queue);
-                }
-            }
+            collect_fn_deps_in_module(func, fid == target_fn_id, module, &mut queue);
         }
     }
 
@@ -449,9 +730,10 @@ fn lower_function_env_with_obligations_inner(
         ),
         lifted_prefix: "lifted",
         lifted_defs: Vec::new(),
+        next_checked_site_id: 0,
     };
 
-    // Lower `target_fn` and its reachable callees FIRST to preserve exact lifted-def indices.
+    // Lower `target_fn` and its reachable callees/predicates FIRST to preserve exact lifted-def indices.
     let mut user_defs = Vec::with_capacity(target_reachable.len());
     for &fid in &target_reachable {
         let func = module
@@ -483,6 +765,30 @@ fn lower_function_env_with_obligations_inner(
     // `target_digest` never change.
     let mut lowered_fn_ids = target_reachable;
     let mut extra_user_defs: Vec<VclDef> = Vec::new();
+
+    // Ensure any `Checked<T, P>` predicates referenced by other `module.structs` / `module.enums`
+    // declarations in `VclEnv` are lowered strictly after target + via definitions.
+    {
+        let mut decl_queue = Vec::new();
+        collect_module_decl_preds(module, &mut decl_queue);
+        let mut extra_decl_fns = BTreeSet::new();
+        while let Some(fid) = decl_queue.pop() {
+            if lowered_fn_ids.contains(&fid) || !extra_decl_fns.insert(fid) {
+                continue;
+            }
+            if let Some(func) = module.function(fid) {
+                collect_fn_deps_in_module(func, false, module, &mut decl_queue);
+            }
+        }
+        for fid in extra_decl_fns {
+            let func = module
+                .function(fid)
+                .expect("type-declaration predicate FnId must exist in SirModule");
+            extra_user_defs.push(ctx.lower_single_fn(func)?);
+            lowered_fn_ids.insert(fid);
+        }
+    }
+
     let mut obligations: Vec<ProofObligation> = Vec::new();
     let mut unsupported_obligations: Vec<UnsupportedObligation> = Vec::new();
 
@@ -524,10 +830,7 @@ fn lower_function_env_with_obligations_inner(
                     continue;
                 }
                 if let Some(func) = module.function(fid) {
-                    for r in &func.requires {
-                        collect_fn_callees(&r.expr, &mut fn_queue);
-                    }
-                    collect_fn_callees(&func.body, &mut fn_queue);
+                    collect_fn_deps_in_module(func, false, module, &mut fn_queue);
                 }
             }
             for fid in new_reachable {
@@ -557,14 +860,17 @@ fn lower_function_env_with_obligations_inner(
             let lifted_checkpoint = ctx.lifted_defs.len();
             let extra_defs_checkpoint = extra_user_defs.len();
             let fn_ids_checkpoint = lowered_fn_ids.clone();
+            let site_checkpoint = ctx.next_checked_site_id;
 
             let lower_result: Result<ProofObligation, LowerError> = (|| {
                 let mut roots = Vec::new();
+                collect_contract_sig_preds(contract, module, &mut roots);
                 for r in &contract.requires {
-                    collect_fn_callees(&r.expr, &mut roots);
+                    collect_expr_deps_in_module(&r.expr, module, &mut roots);
                 }
-                collect_fn_callees(&ens.expr, &mut roots);
+                collect_expr_deps_in_module(&ens.expr, module, &mut roots);
                 lower_missing_helpers(&mut ctx, roots, &mut lowered_fn_ids, &mut extra_user_defs)?;
+                ctx.next_checked_site_id = 0;
                 ctx.lower_contract_ensures_obligation(
                     contract,
                     idx,
@@ -581,6 +887,7 @@ fn lower_function_env_with_obligations_inner(
                     ctx.lifted_defs.truncate(lifted_checkpoint);
                     extra_user_defs.truncate(extra_defs_checkpoint);
                     lowered_fn_ids = fn_ids_checkpoint;
+                    ctx.next_checked_site_id = site_checkpoint;
                     ctx.contract_call_subst = None;
                     push_unsupported(
                         &mut unsupported_obligations,
@@ -596,13 +903,16 @@ fn lower_function_env_with_obligations_inner(
             let lifted_checkpoint = ctx.lifted_defs.len();
             let extra_defs_checkpoint = extra_user_defs.len();
             let fn_ids_checkpoint = lowered_fn_ids.clone();
+            let site_checkpoint = ctx.next_checked_site_id;
 
             let lower_result: Result<ProofObligation, LowerError> = (|| {
                 let mut roots = Vec::new();
+                collect_contract_sig_preds(contract, module, &mut roots);
                 for r in &contract.requires {
-                    collect_fn_callees(&r.expr, &mut roots);
+                    collect_expr_deps_in_module(&r.expr, module, &mut roots);
                 }
                 lower_missing_helpers(&mut ctx, roots, &mut lowered_fn_ids, &mut extra_user_defs)?;
+                ctx.next_checked_site_id = 0;
                 ctx.lower_adapter_ok_obligation(contract, target_fn, dec_eval_def)
             })();
 
@@ -613,6 +923,7 @@ fn lower_function_env_with_obligations_inner(
                     ctx.lifted_defs.truncate(lifted_checkpoint);
                     extra_user_defs.truncate(extra_defs_checkpoint);
                     lowered_fn_ids = fn_ids_checkpoint;
+                    ctx.next_checked_site_id = site_checkpoint;
                     ctx.contract_call_subst = None;
                     push_unsupported(
                         &mut unsupported_obligations,
@@ -632,19 +943,22 @@ fn lower_function_env_with_obligations_inner(
                 let lifted_checkpoint = ctx.lifted_defs.len();
                 let extra_defs_checkpoint = extra_user_defs.len();
                 let fn_ids_checkpoint = lowered_fn_ids.clone();
+                let site_checkpoint = ctx.next_checked_site_id;
 
                 let lower_result: Result<ProofObligation, LowerError> = (|| {
                     let mut roots = vec![policy.witness_fn];
+                    collect_contract_sig_preds(contract, module, &mut roots);
                     for r in &contract.requires {
-                        collect_fn_callees(&r.expr, &mut roots);
+                        collect_expr_deps_in_module(&r.expr, module, &mut roots);
                     }
-                    collect_fn_callees(&ens.expr, &mut roots);
+                    collect_expr_deps_in_module(&ens.expr, module, &mut roots);
                     lower_missing_helpers(
                         &mut ctx,
                         roots,
                         &mut lowered_fn_ids,
                         &mut extra_user_defs,
                     )?;
+                    ctx.next_checked_site_id = 0;
                     ctx.lower_checker_soundness_ensures_obligation(
                         contract,
                         idx,
@@ -662,6 +976,7 @@ fn lower_function_env_with_obligations_inner(
                         ctx.lifted_defs.truncate(lifted_checkpoint);
                         extra_user_defs.truncate(extra_defs_checkpoint);
                         lowered_fn_ids = fn_ids_checkpoint;
+                        ctx.next_checked_site_id = site_checkpoint;
                         ctx.contract_call_subst = None;
                         push_unsupported(
                             &mut unsupported_obligations,
@@ -696,19 +1011,24 @@ fn lower_function_env_with_obligations_inner(
                 let lifted_checkpoint = ctx.lifted_defs.len();
                 let extra_defs_checkpoint = extra_user_defs.len();
                 let fn_ids_checkpoint = lowered_fn_ids.clone();
+                let site_checkpoint = ctx.next_checked_site_id;
 
                 let lower_result: Result<ProofObligation, LowerError> = (|| {
                     let mut roots = vec![policy.witness_fn];
+                    collect_contract_sig_preds(contract, module, &mut roots);
+                    for lp in &law.params {
+                        collect_type_preds_in_module(&lp.ty, module, &mut roots);
+                    }
                     for r in &contract.requires {
-                        collect_fn_callees(&r.expr, &mut roots);
+                        collect_expr_deps_in_module(&r.expr, module, &mut roots);
                     }
                     for r in law_reqs {
-                        collect_fn_callees(&r.expr, &mut roots);
+                        collect_expr_deps_in_module(&r.expr, module, &mut roots);
                     }
-                    collect_fn_callees(predicate, &mut roots);
+                    collect_expr_deps_in_module(predicate, module, &mut roots);
                     for slot in slot_bindings {
                         if let SlotPattern::ClosedConst(e) = slot {
-                            collect_fn_callees(e, &mut roots);
+                            collect_expr_deps_in_module(e, module, &mut roots);
                         }
                     }
                     lower_missing_helpers(
@@ -717,6 +1037,7 @@ fn lower_function_env_with_obligations_inner(
                         &mut lowered_fn_ids,
                         &mut extra_user_defs,
                     )?;
+                    ctx.next_checked_site_id = 0;
                     ctx.lower_checker_soundness_pointwise_law_obligation(
                         contract,
                         law,
@@ -737,6 +1058,7 @@ fn lower_function_env_with_obligations_inner(
                         ctx.lifted_defs.truncate(lifted_checkpoint);
                         extra_user_defs.truncate(extra_defs_checkpoint);
                         lowered_fn_ids = fn_ids_checkpoint;
+                        ctx.next_checked_site_id = site_checkpoint;
                         ctx.contract_call_subst = None;
                         push_unsupported(
                             &mut unsupported_obligations,
@@ -832,24 +1154,30 @@ fn lower_function_env_with_obligations_inner(
             let lifted_checkpoint = ctx.lifted_defs.len();
             let extra_defs_checkpoint = extra_user_defs.len();
             let fn_ids_checkpoint = lowered_fn_ids.clone();
+            let site_checkpoint = ctx.next_checked_site_id;
 
             let lower_result: Result<ProofObligation, LowerError> = (|| {
                 let mut roots = Vec::new();
+                collect_contract_sig_preds(contract, module, &mut roots);
+                for lp in &law.params {
+                    collect_type_preds_in_module(&lp.ty, module, &mut roots);
+                }
                 for r in &contract.requires {
-                    collect_fn_callees(&r.expr, &mut roots);
+                    collect_expr_deps_in_module(&r.expr, module, &mut roots);
                 }
                 for r in &law.requires {
-                    collect_fn_callees(&r.expr, &mut roots);
+                    collect_expr_deps_in_module(&r.expr, module, &mut roots);
                 }
-                collect_fn_callees(&law.raw_body, &mut roots);
+                collect_expr_deps_in_module(&law.raw_body, module, &mut roots);
                 if let LawLowerMode::Pointwise(slot_bindings) = mode {
                     for slot in slot_bindings {
                         if let SlotPattern::ClosedConst(e) = slot {
-                            collect_fn_callees(e, &mut roots);
+                            collect_expr_deps_in_module(e, module, &mut roots);
                         }
                     }
                 }
                 lower_missing_helpers(&mut ctx, roots, &mut lowered_fn_ids, &mut extra_user_defs)?;
+                ctx.next_checked_site_id = 0;
 
                 match mode {
                     LawLowerMode::Pointwise(slot_bindings) => ctx.lower_pointwise_law_obligation(
@@ -877,6 +1205,7 @@ fn lower_function_env_with_obligations_inner(
                     ctx.lifted_defs.truncate(lifted_checkpoint);
                     extra_user_defs.truncate(extra_defs_checkpoint);
                     lowered_fn_ids = fn_ids_checkpoint;
+                    ctx.next_checked_site_id = site_checkpoint;
                     ctx.contract_call_subst = None;
                     push_unsupported(
                         &mut unsupported_obligations,
@@ -894,17 +1223,47 @@ fn lower_function_env_with_obligations_inner(
     all_defs.extend(extra_user_defs);
     all_defs.extend(via_defs);
 
+    let vcl_env = VclEnv {
+        source_policy_digest: target_fn
+            .verify_policy
+            .as_ref()
+            .map(|_| target_fn.semantic_digest.clone()),
+        structs,
+        enums,
+        defs: all_defs,
+    };
+
+    if let Ok(unproved_sites) = unproved_checked_sites_in_env(&vcl_env)
+        && !unproved_sites.is_empty()
+    {
+        let def_versions: BTreeMap<DefId, Option<String>> = vcl_env
+            .defs
+            .iter()
+            .map(|d| (d.id, d.version.clone()))
+            .collect();
+        let mut checked_obs = Vec::with_capacity(unproved_sites.len() + obligations.len());
+        for (def_id, def_name, site_id, _pred_id, vc_prop) in unproved_sites {
+            let target_version = def_versions.get(&def_id).cloned().flatten();
+            checked_obs.push(ProofObligation {
+                id: ObligationId {
+                    property_kind: PropertyKind::CheckedConstruct,
+                    target_name: def_name.clone(),
+                    target_version,
+                    contract_name: def_name,
+                    contract_version: None,
+                    law_name: format!("checked_{site_id}"),
+                },
+                target_def: def_id,
+                goal: vc_prop,
+            });
+        }
+        checked_obs.append(&mut obligations);
+        obligations = checked_obs;
+    }
+
     Ok(LoweredTargetWithObligations {
         lowered: LoweredEnv {
-            env: VclEnv {
-                source_policy_digest: target_fn
-                    .verify_policy
-                    .as_ref()
-                    .map(|_| target_fn.semantic_digest.clone()),
-                structs,
-                enums,
-                defs: all_defs,
-            },
+            env: vcl_env,
             target_def: DefId(target_fn_id.0),
             lifted_by_kind,
             via_adapter_ok_def,
@@ -1108,18 +1467,27 @@ fn lower_decision_goal_any_inner(
         // shift target/law `@lifted(kind, index)` proof indices.
         lifted_prefix: "dec_lifted",
         lifted_defs: Vec::new(),
+        next_checked_site_id: 0,
     };
 
-    // Recursively collect and lower any helper functions (and their `requires`/body callees)
+    // Recursively collect and lower any helper functions (and their `requires`/body callees & type predicates)
     // referenced by `decision.inputs` or `decision.expect` that are not yet present in `env.defs`.
     let existing_def_ids: BTreeSet<DefId> = env.defs.iter().map(|d| d.id).collect();
     let mut queue = Vec::new();
+    collect_type_preds_in_module(&target_fn.ret_ty, module, &mut queue);
+    if let Some(c) = module.contract(decision.target_contract) {
+        collect_contract_sig_preds(c, module, &mut queue);
+    }
     for inp in &decision.inputs {
-        collect_fn_callees(inp, &mut queue);
+        collect_expr_deps_in_module(inp, module, &mut queue);
     }
     match &decision.expect {
-        DecisionExpect::Exact(exp_expr) => collect_fn_callees(exp_expr, &mut queue),
-        DecisionExpect::Where { predicate, .. } => collect_fn_callees(predicate, &mut queue),
+        DecisionExpect::Exact(exp_expr) => {
+            collect_expr_deps_in_module(exp_expr, module, &mut queue);
+        }
+        DecisionExpect::Where { predicate, .. } => {
+            collect_expr_deps_in_module(predicate, module, &mut queue);
+        }
     }
 
     let mut missing_fns = BTreeSet::new();
@@ -1137,10 +1505,7 @@ fn lower_decision_goal_any_inner(
                     ),
                     span: decision.span,
                 })?;
-        for r in &func.requires {
-            collect_fn_callees(&r.expr, &mut queue);
-        }
-        collect_fn_callees(&func.body, &mut queue);
+        collect_fn_deps_in_module(func, false, module, &mut queue);
     }
 
     let mut extra_defs = Vec::with_capacity(missing_fns.len());
@@ -1150,6 +1515,8 @@ fn lower_decision_goal_any_inner(
             .expect("collected decision helper FnId must exist in SirModule");
         extra_defs.push(ctx.lower_single_fn(func)?);
     }
+
+    ctx.next_checked_site_id = 0;
 
     let empty_map = BTreeMap::new();
     let empty_muts = BTreeSet::new();
@@ -1531,6 +1898,7 @@ struct LowerBuilder<'a> {
     synth_local_alloc: IdAllocator,
     lifted_prefix: &'static str,
     lifted_defs: Vec<VclDef>,
+    next_checked_site_id: u32,
 }
 
 impl<'a> LowerBuilder<'a> {
@@ -1544,6 +1912,15 @@ impl<'a> LowerBuilder<'a> {
 
     fn alloc_synth_local(&mut self, span: Span) -> Result<LocalId, LowerError> {
         self.synth_local_alloc.alloc(span).map(LocalId)
+    }
+
+    fn alloc_checked_site_id(&mut self, span: Span) -> Result<u32, LowerError> {
+        let id = self.next_checked_site_id;
+        self.next_checked_site_id = id.checked_add(1).ok_or(LowerError::IdSpaceExhausted {
+            kind: "CheckedSiteId",
+            span,
+        })?;
+        Ok(id)
     }
 
     /// Discard a non-Unit expression result while preserving strict evaluation of `term`.
@@ -1641,19 +2018,24 @@ impl<'a> LowerBuilder<'a> {
             inout_pack_locals,
         };
 
-        let requires = self.lower_requires_clauses(&func.requires, &var_map)?;
-        let body = self.lower_expr_fn_tail(&func.body, &var_map, &mut_locals, &ret_ctx)?;
+        let prev_site_id = std::mem::replace(&mut self.next_checked_site_id, 0);
+        let res = (|| {
+            let requires = self.lower_requires_clauses(&func.requires, &var_map)?;
+            let body = self.lower_expr_fn_tail(&func.body, &var_map, &mut_locals, &ret_ctx)?;
 
-        Ok(VclDef {
-            id: DefId(func.id.0),
-            name: func.name.clone(),
-            version: func.version.clone(),
-            params,
-            ret_ty: fn_ret_ty,
-            requires,
-            body,
-            origin: span_to_origin(self.sm, func.span),
-        })
+            Ok(VclDef {
+                id: DefId(func.id.0),
+                name: func.name.clone(),
+                version: func.version.clone(),
+                params,
+                ret_ty: fn_ret_ty,
+                requires,
+                body,
+                origin: span_to_origin(self.sm, func.span),
+            })
+        })();
+        self.next_checked_site_id = prev_site_id;
+        res
     }
 
     fn lower_requires_clauses(
@@ -2443,210 +2825,218 @@ impl<'a> LowerBuilder<'a> {
             .expect("via target contract must exist in SirModule");
         let contract_ret_ty = lower_val_type(&contract.ret_ty);
 
-        // 1. Emit `f$adapter_ok(p_0, ..., p_{n-1}, z: z_ty) -> Bool`
-        let adapter_ok = {
-            let (params, base_var_map, z_lets, ret_var) = self.build_via_helper_preamble(
-                func,
-                via,
-                &z_ty,
-                &raw_ret_ty,
-                has_inout,
-                &via_origin,
-            )?;
-            let empty_muts = BTreeSet::new();
-            let mut varms = Vec::with_capacity(via.arms.len());
-            for arm in &via.arms {
-                let arm_origin = span_to_origin(self.sm, arm.span);
-                let mut arm_map = base_var_map.clone();
-                let vpat = self.lower_pattern(&arm.pattern, &mut arm_map)?;
-                let mut conds = Vec::new();
+        let prev_site_id = std::mem::replace(&mut self.next_checked_site_id, 0);
+        let res = (|| {
+            // 1. Emit `f$adapter_ok(p_0, ..., p_{n-1}, z: z_ty) -> Bool`
+            self.next_checked_site_id = 0;
+            let adapter_ok = {
+                let (params, base_var_map, z_lets, ret_var) = self.build_via_helper_preamble(
+                    func,
+                    via,
+                    &z_ty,
+                    &raw_ret_ty,
+                    has_inout,
+                    &via_origin,
+                )?;
+                let empty_muts = BTreeSet::new();
+                let mut varms = Vec::with_capacity(via.arms.len());
+                for arm in &via.arms {
+                    let arm_origin = span_to_origin(self.sm, arm.span);
+                    let mut arm_map = base_var_map.clone();
+                    let vpat = self.lower_pattern(&arm.pattern, &mut arm_map)?;
+                    let mut conds = Vec::new();
 
-                if self.fault != LowerFault::DropViaFramePreserve {
-                    for s_id in &arm.auto_preserve_inouts {
-                        let (post_vid, _) = base_var_map[s_id];
-                        let old_lid = via
-                            .old_param_locals
-                            .iter()
-                            .find(|(pid, _)| pid == s_id)
-                            .map(|(_, oid)| *oid)
-                            .expect("auto_preserve inout must have old_param_local");
-                        let (old_vid, _) = base_var_map[&old_lid];
-                        conds.push(VclTerm::Binary {
-                            op: VclBinOp::Eq,
-                            lhs: Box::new(VclTerm::Var {
-                                id: post_vid,
+                    if self.fault != LowerFault::DropViaFramePreserve {
+                        for s_id in &arm.auto_preserve_inouts {
+                            let (post_vid, _) = base_var_map[s_id];
+                            let old_lid = via
+                                .old_param_locals
+                                .iter()
+                                .find(|(pid, _)| pid == s_id)
+                                .map(|(_, oid)| *oid)
+                                .expect("auto_preserve inout must have old_param_local");
+                            let (old_vid, _) = base_var_map[&old_lid];
+                            conds.push(VclTerm::Binary {
+                                op: VclBinOp::Eq,
+                                lhs: Box::new(VclTerm::Var {
+                                    id: post_vid,
+                                    origin: arm_origin.clone(),
+                                }),
+                                rhs: Box::new(VclTerm::Var {
+                                    id: old_vid,
+                                    origin: arm_origin.clone(),
+                                }),
                                 origin: arm_origin.clone(),
-                            }),
-                            rhs: Box::new(VclTerm::Var {
-                                id: old_vid,
-                                origin: arm_origin.clone(),
-                            }),
-                            origin: arm_origin.clone(),
-                        });
+                            });
+                        }
                     }
+
+                    if let Some(g) = &arm.guard {
+                        conds.push(self.lower_match_guard(g, &arm_map, &empty_muts, None)?);
+                    }
+
+                    let arm_body = conjoin_terms(conds, arm_origin);
+                    varms.push(VclMatchArm {
+                        pattern: vpat,
+                        guard: None,
+                        body: arm_body,
+                    });
                 }
 
-                if let Some(g) = &arm.guard {
-                    conds.push(self.lower_match_guard(g, &arm_map, &empty_muts, None)?);
+                let match_term = VclTerm::Match {
+                    scrutinee: Box::new(VclTerm::var(ret_var)),
+                    arms: varms,
+                    origin: via_origin.clone(),
+                };
+                VclDef {
+                    id: self.alloc_def(via.span)?,
+                    name: format!("{}$adapter_ok", func.name),
+                    version: func.version.clone(),
+                    params,
+                    ret_ty: VclType::Bool,
+                    requires: None,
+                    body: wrap_lets(z_lets, match_term),
+                    origin: via_origin.clone(),
+                }
+            };
+
+            // 2. Emit `f$obs(p_0, ..., p_{n-1}, z: z_ty) -> ContractRet`
+            self.next_checked_site_id = 0;
+            let obs = {
+                let (params, base_var_map, z_lets, ret_var) = self.build_via_helper_preamble(
+                    func,
+                    via,
+                    &z_ty,
+                    &raw_ret_ty,
+                    has_inout,
+                    &via_origin,
+                )?;
+                let empty_muts = BTreeSet::new();
+                let mut varms = Vec::with_capacity(via.arms.len());
+                for arm in &via.arms {
+                    let mut arm_map = base_var_map.clone();
+                    let vpat = self.lower_pattern(&arm.pattern, &mut arm_map)?;
+                    let (b_lets, b_term) =
+                        self.lower_expr_effects(&arm.body, &mut arm_map, &empty_muts, None)?;
+                    varms.push(VclMatchArm {
+                        pattern: vpat,
+                        guard: None,
+                        body: wrap_lets(b_lets, b_term),
+                    });
+                }
+                let match_term = VclTerm::Match {
+                    scrutinee: Box::new(VclTerm::var(ret_var)),
+                    arms: varms,
+                    origin: via_origin.clone(),
+                };
+                VclDef {
+                    id: self.alloc_def(via.span)?,
+                    name: format!("{}$obs", func.name),
+                    version: func.version.clone(),
+                    params,
+                    ret_ty: contract_ret_ty.clone(),
+                    requires: None,
+                    body: wrap_lets(z_lets, match_term),
+                    origin: via_origin.clone(),
+                }
+            };
+
+            // 3. Emit `f$dec_eval(c_0, ..., c_{m-1}) -> (Bool, ContractRet)` in contract parameter order.
+            self.next_checked_site_id = 0;
+            let dec_eval = {
+                let mut c_params = Vec::with_capacity(via.contract_param_map.len());
+                let mut c_param_vids = Vec::with_capacity(via.contract_param_map.len());
+                for (c_idx, &p_idx) in via.contract_param_map.iter().enumerate() {
+                    let p = &func.params[p_idx];
+                    let vid = self.alloc_var(p.span)?;
+                    let cname = contract
+                        .params
+                        .get(c_idx)
+                        .map(|cp| cp.name.clone())
+                        .unwrap_or_else(|| p.name.clone());
+                    c_params.push((vid, cname, lower_val_type(&p.ty)));
+                    c_param_vids.push(vid);
                 }
 
-                let arm_body = conjoin_terms(conds, arm_origin);
-                varms.push(VclMatchArm {
-                    pattern: vpat,
-                    guard: None,
-                    body: arm_body,
-                });
-            }
+                // Invert `contract_param_map` (`c_idx -> p_idx`) to build candidate argument order.
+                let mut cand_arg_vids = vec![VarId(0); func.params.len()];
+                for (c_idx, &p_idx) in via.contract_param_map.iter().enumerate() {
+                    cand_arg_vids[p_idx] = c_param_vids[c_idx];
+                }
 
-            let match_term = VclTerm::Match {
-                scrutinee: Box::new(VclTerm::var(ret_var)),
-                arms: varms,
-                origin: via_origin.clone(),
-            };
-            VclDef {
-                id: self.alloc_def(via.span)?,
-                name: format!("{}$adapter_ok", func.name),
-                version: func.version.clone(),
-                params,
-                ret_ty: VclType::Bool,
-                requires: None,
-                body: wrap_lets(z_lets, match_term),
-                origin: via_origin.clone(),
-            }
-        };
+                let mut req_var_map = BTreeMap::new();
+                for (p_idx, p) in func.params.iter().enumerate() {
+                    req_var_map.insert(p.id, (cand_arg_vids[p_idx], lower_val_type(&p.ty)));
+                }
+                let dec_requires = self.lower_requires_clauses(&func.requires, &req_var_map)?;
 
-        // 2. Emit `f$obs(p_0, ..., p_{n-1}, z: z_ty) -> ContractRet`
-        let obs = {
-            let (params, base_var_map, z_lets, ret_var) = self.build_via_helper_preamble(
-                func,
-                via,
-                &z_ty,
-                &raw_ret_ty,
-                has_inout,
-                &via_origin,
-            )?;
-            let empty_muts = BTreeSet::new();
-            let mut varms = Vec::with_capacity(via.arms.len());
-            for arm in &via.arms {
-                let mut arm_map = base_var_map.clone();
-                let vpat = self.lower_pattern(&arm.pattern, &mut arm_map)?;
-                let (b_lets, b_term) =
-                    self.lower_expr_effects(&arm.body, &mut arm_map, &empty_muts, None)?;
-                varms.push(VclMatchArm {
-                    pattern: vpat,
-                    guard: None,
-                    body: wrap_lets(b_lets, b_term),
-                });
-            }
-            let match_term = VclTerm::Match {
-                scrutinee: Box::new(VclTerm::var(ret_var)),
-                arms: varms,
-                origin: via_origin.clone(),
-            };
-            VclDef {
-                id: self.alloc_def(via.span)?,
-                name: format!("{}$obs", func.name),
-                version: func.version.clone(),
-                params,
-                ret_ty: contract_ret_ty.clone(),
-                requires: None,
-                body: wrap_lets(z_lets, match_term),
-                origin: via_origin.clone(),
-            }
-        };
+                let cand_args: Vec<VclTerm> = cand_arg_vids
+                    .iter()
+                    .map(|&vid| VclTerm::Var {
+                        id: vid,
+                        origin: via_origin.clone(),
+                    })
+                    .collect();
 
-        // 3. Emit `f$dec_eval(c_0, ..., c_{m-1}) -> (Bool, ContractRet)` in contract parameter order.
-        let dec_eval = {
-            let mut c_params = Vec::with_capacity(via.contract_param_map.len());
-            let mut c_param_vids = Vec::with_capacity(via.contract_param_map.len());
-            for (c_idx, &p_idx) in via.contract_param_map.iter().enumerate() {
-                let p = &func.params[p_idx];
-                let vid = self.alloc_var(p.span)?;
-                let cname = contract
-                    .params
-                    .get(c_idx)
-                    .map(|cp| cp.name.clone())
-                    .unwrap_or_else(|| p.name.clone());
-                c_params.push((vid, cname, lower_val_type(&p.ty)));
-                c_param_vids.push(vid);
-            }
-
-            // Invert `contract_param_map` (`c_idx -> p_idx`) to build candidate argument order.
-            let mut cand_arg_vids = vec![VarId(0); func.params.len()];
-            for (c_idx, &p_idx) in via.contract_param_map.iter().enumerate() {
-                cand_arg_vids[p_idx] = c_param_vids[c_idx];
-            }
-
-            let mut req_var_map = BTreeMap::new();
-            for (p_idx, p) in func.params.iter().enumerate() {
-                req_var_map.insert(p.id, (cand_arg_vids[p_idx], lower_val_type(&p.ty)));
-            }
-            let dec_requires = self.lower_requires_clauses(&func.requires, &req_var_map)?;
-
-            let cand_args: Vec<VclTerm> = cand_arg_vids
-                .iter()
-                .map(|&vid| VclTerm::Var {
-                    id: vid,
+                let z_vid = self.alloc_var(via.span)?;
+                let mut adapter_args = cand_args.clone();
+                adapter_args.push(VclTerm::Var {
+                    id: z_vid,
                     origin: via_origin.clone(),
-                })
-                .collect();
-
-            let z_vid = self.alloc_var(via.span)?;
-            let mut adapter_args = cand_args.clone();
-            adapter_args.push(VclTerm::Var {
-                id: z_vid,
-                origin: via_origin.clone(),
-            });
-            let mut obs_args = cand_args.clone();
-            obs_args.push(VclTerm::Var {
-                id: z_vid,
-                origin: via_origin.clone(),
-            });
-
-            let call_f = VclTerm::Call {
-                callee: DefId(func.id.0),
-                args: cand_args,
-                origin: via_origin.clone(),
-            };
-            let call_adapter = VclTerm::Call {
-                callee: adapter_ok.id,
-                args: adapter_args,
-                origin: via_origin.clone(),
-            };
-            let call_obs = VclTerm::Call {
-                callee: obs.id,
-                args: obs_args,
-                origin: via_origin.clone(),
-            };
-
-            let body = VclTerm::Let {
-                var: z_vid,
-                ty: z_ty,
-                val: Box::new(call_f),
-                body: Box::new(VclTerm::TupleLit {
-                    items: vec![call_adapter, call_obs],
+                });
+                let mut obs_args = cand_args.clone();
+                obs_args.push(VclTerm::Var {
+                    id: z_vid,
                     origin: via_origin.clone(),
-                }),
-                origin: via_origin.clone(),
+                });
+
+                let call_f = VclTerm::Call {
+                    callee: DefId(func.id.0),
+                    args: cand_args,
+                    origin: via_origin.clone(),
+                };
+                let call_adapter = VclTerm::Call {
+                    callee: adapter_ok.id,
+                    args: adapter_args,
+                    origin: via_origin.clone(),
+                };
+                let call_obs = VclTerm::Call {
+                    callee: obs.id,
+                    args: obs_args,
+                    origin: via_origin.clone(),
+                };
+
+                let body = VclTerm::Let {
+                    var: z_vid,
+                    ty: z_ty,
+                    val: Box::new(call_f),
+                    body: Box::new(VclTerm::TupleLit {
+                        items: vec![call_adapter, call_obs],
+                        origin: via_origin.clone(),
+                    }),
+                    origin: via_origin.clone(),
+                };
+
+                VclDef {
+                    id: self.alloc_def(via.span)?,
+                    name: format!("{}$dec_eval", func.name),
+                    version: func.version.clone(),
+                    params: c_params,
+                    ret_ty: VclType::Tuple(vec![VclType::Bool, contract_ret_ty]),
+                    requires: dec_requires,
+                    body,
+                    origin: via_origin,
+                }
             };
 
-            VclDef {
-                id: self.alloc_def(via.span)?,
-                name: format!("{}$dec_eval", func.name),
-                version: func.version.clone(),
-                params: c_params,
-                ret_ty: VclType::Tuple(vec![VclType::Bool, contract_ret_ty]),
-                requires: dec_requires,
-                body,
-                origin: via_origin,
-            }
-        };
-
-        Ok(LoweredViaDefs {
-            adapter_ok,
-            obs,
-            dec_eval,
-        })
+            Ok(LoweredViaDefs {
+                adapter_ok,
+                obs,
+                dec_eval,
+            })
+        })();
+        self.next_checked_site_id = prev_site_id;
+        res
     }
 
     #[allow(clippy::type_complexity)]
@@ -2849,7 +3239,10 @@ impl<'a> LowerBuilder<'a> {
         let ret_ty = lower_val_type(body.ty.as_ref().expect("typed closure body has value type"));
         let empty_muts = BTreeSet::new();
         let mut body_map = inner_var_map.clone();
-        let (b_lets, b_term) = self.lower_expr_effects(body, &mut body_map, &empty_muts, None)?;
+        let prev_site_id = std::mem::replace(&mut self.next_checked_site_id, 0);
+        let body_res = self.lower_expr_effects(body, &mut body_map, &empty_muts, None);
+        self.next_checked_site_id = prev_site_id;
+        let (b_lets, b_term) = body_res?;
         let mut lowered_body = wrap_lets(b_lets, b_term);
 
         if self.fault == LowerFault::FreezeMapValuesKeyToOne
@@ -3206,6 +3599,52 @@ impl<'a> LowerBuilder<'a> {
                     lets,
                     VclTerm::Unary {
                         op: vop,
+                        expr: Box::new(v),
+                        origin,
+                    },
+                ))
+            }
+            TypedExprKind::CheckedCheck {
+                inner_ty,
+                pred_id,
+                expr: inner,
+                ..
+            } => {
+                let (lets, v) = self.lower_expr_effects(inner, var_map, mut_locals, ret_ctx)?;
+                Ok((
+                    lets,
+                    VclTerm::CheckedCheck {
+                        inner_ty: lower_val_type(inner_ty),
+                        pred: DefId(pred_id.0),
+                        expr: Box::new(v),
+                        origin,
+                    },
+                ))
+            }
+            TypedExprKind::CheckedFromProved {
+                inner_ty,
+                pred_id,
+                expr: inner,
+                ..
+            } => {
+                let (lets, v) = self.lower_expr_effects(inner, var_map, mut_locals, ret_ctx)?;
+                let site_id = self.alloc_checked_site_id(expr.span)?;
+                Ok((
+                    lets,
+                    VclTerm::CheckedFromProved {
+                        site_id,
+                        inner_ty: lower_val_type(inner_ty),
+                        pred: DefId(pred_id.0),
+                        expr: Box::new(v),
+                        origin,
+                    },
+                ))
+            }
+            TypedExprKind::CheckedValue { expr: inner, .. } => {
+                let (lets, v) = self.lower_expr_effects(inner, var_map, mut_locals, ret_ctx)?;
+                Ok((
+                    lets,
+                    VclTerm::CheckedValue {
                         expr: Box::new(v),
                         origin,
                     },
@@ -4074,7 +4513,10 @@ impl<'a> LowerBuilder<'a> {
 
         let vpat = self.lower_pattern(pattern, &mut inner_map)?;
         let empty_muts = BTreeSet::new();
-        let (p_lets, p_term) = self.lower_expr_effects(body, &mut inner_map, &empty_muts, None)?;
+        let prev_site_id = std::mem::replace(&mut self.next_checked_site_id, 0);
+        let pred_res = self.lower_expr_effects(body, &mut inner_map, &empty_muts, None);
+        self.next_checked_site_id = prev_site_id;
+        let (p_lets, p_term) = pred_res?;
         let vpred = wrap_lets(p_lets, p_term);
         let unpacked_pred = VclTerm::Match {
             scrutinee: Box::new(VclTerm::var(elem_vid)),
@@ -5541,6 +5983,88 @@ impl<'a> LowerBuilder<'a> {
                     )
                 },
             ),
+            TypedExprKind::CheckedCheck {
+                inner_ty,
+                pred_id,
+                expr: inner,
+                ..
+            } => self.eval_subexpr_and_then(
+                inner,
+                var_map,
+                mut_locals,
+                ret_ctx,
+                StepTarget::Step(&payload_ty),
+                |this, v, next_map| {
+                    let term = VclTerm::CheckedCheck {
+                        inner_ty: lower_val_type(inner_ty),
+                        pred: DefId(pred_id.0),
+                        expr: Box::new(v),
+                        origin: origin.clone(),
+                    };
+                    this.finish_step_value(
+                        expr,
+                        val_ty,
+                        term,
+                        state_vars,
+                        &payload_ty,
+                        next_map,
+                        ret_ctx,
+                    )
+                },
+            ),
+            TypedExprKind::CheckedFromProved {
+                inner_ty,
+                pred_id,
+                expr: inner,
+                ..
+            } => self.eval_subexpr_and_then(
+                inner,
+                var_map,
+                mut_locals,
+                ret_ctx,
+                StepTarget::Step(&payload_ty),
+                |this, v, next_map| {
+                    let site_id = this.alloc_checked_site_id(expr.span)?;
+                    let term = VclTerm::CheckedFromProved {
+                        site_id,
+                        inner_ty: lower_val_type(inner_ty),
+                        pred: DefId(pred_id.0),
+                        expr: Box::new(v),
+                        origin: origin.clone(),
+                    };
+                    this.finish_step_value(
+                        expr,
+                        val_ty,
+                        term,
+                        state_vars,
+                        &payload_ty,
+                        next_map,
+                        ret_ctx,
+                    )
+                },
+            ),
+            TypedExprKind::CheckedValue { expr: inner, .. } => self.eval_subexpr_and_then(
+                inner,
+                var_map,
+                mut_locals,
+                ret_ctx,
+                StepTarget::Step(&payload_ty),
+                |this, v, next_map| {
+                    let term = VclTerm::CheckedValue {
+                        expr: Box::new(v),
+                        origin: origin.clone(),
+                    };
+                    this.finish_step_value(
+                        expr,
+                        val_ty,
+                        term,
+                        state_vars,
+                        &payload_ty,
+                        next_map,
+                        ret_ctx,
+                    )
+                },
+            ),
             TypedExprKind::IntLit(_)
             | TypedExprKind::U64Lit(_)
             | TypedExprKind::BoolLit(_)
@@ -6203,7 +6727,8 @@ impl<'a> LowerBuilder<'a> {
         let inner_muts: BTreeSet<LocalId> = state_vars.iter().copied().collect();
 
         // Unpack `state_param_vid` into `step_var_map` for `state_vars`, then lower `loop_body` in Step mode.
-        let step_body_inner = self.with_unpacked_state(
+        let prev_site_id = std::mem::replace(&mut self.next_checked_site_id, 0);
+        let step_body_res = self.with_unpacked_state(
             state_param_vid,
             &state_vars,
             var_map,
@@ -6221,7 +6746,9 @@ impl<'a> LowerBuilder<'a> {
                     loop_span,
                 )
             },
-        )?;
+        );
+        self.next_checked_site_id = prev_site_id;
+        let step_body_inner = step_body_res?;
 
         let step_body = VclTerm::Match {
             scrutinee: Box::new(VclTerm::var(elem_param_vid)),
@@ -6989,7 +7516,10 @@ fn expr_may_return(expr: &SirExpr) -> bool {
         TypedExprKind::TupleProj { tuple: inner, .. }
         | TypedExprKind::OptionSome { value: inner, .. }
         | TypedExprKind::FieldProj { base: inner, .. }
-        | TypedExprKind::Unary { expr: inner, .. } => expr_may_return(inner),
+        | TypedExprKind::Unary { expr: inner, .. }
+        | TypedExprKind::CheckedCheck { expr: inner, .. }
+        | TypedExprKind::CheckedFromProved { expr: inner, .. }
+        | TypedExprKind::CheckedValue { expr: inner, .. } => expr_may_return(inner),
         TypedExprKind::EnumLit { payload, .. } => payload.as_deref().is_some_and(expr_may_return),
         TypedExprKind::Binary { lhs, rhs, .. } => expr_may_return(lhs) || expr_may_return(rhs),
         TypedExprKind::If {
@@ -7170,6 +7700,9 @@ fn collect_all_locals_in_expr(expr: &SirExpr, out: &mut BTreeSet<u32>) {
         | TypedExprKind::OptionSome { value: inner, .. }
         | TypedExprKind::FieldProj { base: inner, .. }
         | TypedExprKind::Unary { expr: inner, .. }
+        | TypedExprKind::CheckedCheck { expr: inner, .. }
+        | TypedExprKind::CheckedFromProved { expr: inner, .. }
+        | TypedExprKind::CheckedValue { expr: inner, .. }
         | TypedExprKind::Return { value: inner } => {
             collect_all_locals_in_expr(inner, out);
         }
@@ -7333,7 +7866,10 @@ fn collect_vcl_vars_in_term(root: &VclTerm, out: &mut BTreeSet<u32>) {
             | VclTerm::FieldProj { base: expr, .. }
             | VclTerm::SomeLit { value: expr, .. }
             | VclTerm::StepReturn { value: expr, .. }
-            | VclTerm::StepContinue { state: expr, .. } => stack.push(expr),
+            | VclTerm::StepContinue { state: expr, .. }
+            | VclTerm::CheckedCheck { expr, .. }
+            | VclTerm::CheckedFromProved { expr, .. }
+            | VclTerm::CheckedValue { expr, .. } => stack.push(expr),
             VclTerm::Binary { lhs, rhs, .. }
             | VclTerm::ListCons {
                 head: lhs,
@@ -7612,6 +8148,9 @@ fn collect_assigned_locals_expr(
         | TypedExprKind::OptionSome { value: inner, .. }
         | TypedExprKind::FieldProj { base: inner, .. }
         | TypedExprKind::Unary { expr: inner, .. }
+        | TypedExprKind::CheckedCheck { expr: inner, .. }
+        | TypedExprKind::CheckedFromProved { expr: inner, .. }
+        | TypedExprKind::CheckedValue { expr: inner, .. }
         | TypedExprKind::Return { value: inner } => {
             collect_assigned_locals_expr(inner, candidate_muts, out);
         }
@@ -7733,7 +8272,10 @@ fn collect_free_in_expr(
         TypedExprKind::TupleProj { tuple: inner, .. }
         | TypedExprKind::OptionSome { value: inner, .. }
         | TypedExprKind::FieldProj { base: inner, .. }
-        | TypedExprKind::Unary { expr: inner, .. } => {
+        | TypedExprKind::Unary { expr: inner, .. }
+        | TypedExprKind::CheckedCheck { expr: inner, .. }
+        | TypedExprKind::CheckedFromProved { expr: inner, .. }
+        | TypedExprKind::CheckedValue { expr: inner, .. } => {
             collect_free_in_expr(inner, bound, inout_pack_locals, free_out);
         }
         TypedExprKind::Return { value: inner } => {
@@ -7928,7 +8470,10 @@ fn count_free_var_uses_in_vcl_term(root: &VclTerm, target: VarId) -> usize {
             | VclTerm::SomeLit { value: expr, .. }
             | VclTerm::FieldProj { base: expr, .. }
             | VclTerm::StepContinue { state: expr, .. }
-            | VclTerm::StepReturn { value: expr, .. } => stack.push(expr),
+            | VclTerm::StepReturn { value: expr, .. }
+            | VclTerm::CheckedCheck { expr, .. }
+            | VclTerm::CheckedFromProved { expr, .. }
+            | VclTerm::CheckedValue { expr, .. } => stack.push(expr),
             VclTerm::Binary { lhs, rhs, .. }
             | VclTerm::ListCons {
                 head: lhs,
@@ -10121,5 +10666,177 @@ pub total fn tail_inout_call(inout a: Int, delta: Int) -> Bool {
 
         check_proof_against_obligations(&adm_g, &out_g.obligations, &empty_pm, 1000)
             .expect("all guarded via + CheckerSoundness obligations must pass kernel validation");
+    }
+
+    #[test]
+    fn k2_2_checked_site_numbering_obligations_auto_discharge_and_reachability() {
+        let src = r#"
+            pub total fn is_nonneg(x: Int) -> bool { x >= 0 }
+            pub total fn is_nonzero(x: Int) -> bool { x != 0 }
+            pub total fn is_pair_sorted(xs: List<Int>) -> bool {
+                match xs.get(0) {
+                    Some(a) => match xs.get(1) {
+                        Some(b) => a <= b,
+                        None => true,
+                    },
+                    None => true,
+                }
+            }
+
+            pub type NonNegInt = Checked<Int, is_nonneg>
+            pub type NonZeroInt = Checked<Int, is_nonzero>
+            pub type SortedPair = Checked<List<Int>, is_pair_sorted>
+
+            pub struct BoxedNonNeg {
+                pub item: NonNegInt,
+            }
+
+            // 1. Auto-discharged by PathFacts (`x != 0`) and closed constant (`0`):
+            pub total fn nonzero_or_none(x: Int) -> Option<NonZeroInt> {
+                if x == 0 {
+                    None
+                } else {
+                    Some(Checked::<Int, is_nonzero>::from_proved(x))
+                }
+            }
+
+            // 2. Downstream division safety discharged purely via Checked<Int, is_nonzero> param:
+            pub total fn safe_div(a: Int, nz: NonZeroInt) -> Int {
+                a / nz.value()
+            }
+
+            // 3. Multi-site un-auto-discharged function: site #0 and site #1:
+            pub total fn pair_sorted(a: Int, b: Int) -> SortedPair {
+                if a <= b {
+                    SortedPair::from_proved([a, b])
+                } else {
+                    SortedPair::from_proved([b, a])
+                }
+            }
+
+            // 4. Per-VclDef site_id isolation across lifted closures:
+            //    outer has site #0, lifted map closure gets its own site #0, outer continues at site #1!
+            pub total fn outer_with_closure(a: Int, b: Int, xs: List<Int>) -> (NonNegInt, List<NonNegInt>, NonNegInt) {
+                let first = NonNegInt::from_proved(a * a);
+                let mapped = xs.map(|x| NonNegInt::from_proved(x * x));
+                let second = NonNegInt::from_proved(b * b);
+                (first, mapped, second)
+            }
+
+            // 5. Contract with Checked types + CheckedConstruct + ContractEnsures:
+            contract add_nn_spec(a: BoxedNonNeg, b: NonNegInt) -> NonNegInt
+                ensures |r| r.value() == a.item.value() + b.value()
+
+            pub total fn add_nn_impl(a: BoxedNonNeg, b: NonNegInt) -> NonNegInt implements add_nn_spec {
+                NonNegInt::from_proved(a.item.value() + b.value())
+            }
+        "#;
+
+        let (sm, res) = compile_single("checked_lower.vch", src);
+        let module = res.unwrap_or_else(|diags| panic!("compile failed: {diags:?}"));
+
+        // 1. Auto-discharged `nonzero_or_none`: 0 obligations, `admit_env` succeeds directly.
+        let nz_fn = module.find_function("nonzero_or_none").unwrap();
+        let out_nz = lower_function_env_with_obligations(&module, &sm, nz_fn.id).unwrap();
+        assert!(
+            out_nz.obligations.is_empty(),
+            "auto-discharged from_proved must NOT emit CheckedConstruct obligations: {:?}",
+            out_nz
+                .obligations
+                .iter()
+                .map(|o| o.id.display_id())
+                .collect::<Vec<_>>()
+        );
+        admit_env(&out_nz.lowered.env).expect("auto-discharged CheckedFromProved admits cleanly");
+
+        // 2. Predicate reachability on `safe_div`: `is_nonzero` is reachable only via `NonZeroInt` param type!
+        let safe_div_fn = module.find_function("safe_div").unwrap();
+        let low_div = lower_function_env(&module, &sm, safe_div_fn.id).unwrap();
+        assert!(
+            low_div.env.defs.iter().any(|d| d.name == "is_nonzero"),
+            "Checked parameter predicate `is_nonzero` must be lowered into VclEnv"
+        );
+        admit_env(&low_div.env).expect("safe_div admits via Checked PathFacts injection");
+
+        // 3. `pair_sorted`: sites #0 and #1 both emit CheckedConstruct obligations matching kernel VC.
+        let ps_fn = module.find_function("pair_sorted").unwrap();
+        let out_ps = lower_function_env_with_obligations(&module, &sm, ps_fn.id).unwrap();
+        let ps_ids: Vec<String> = out_ps
+            .obligations
+            .iter()
+            .map(|o| o.id.display_id())
+            .collect();
+        assert_eq!(
+            ps_ids,
+            vec![
+                "checked:pair_sorted/checked_0@pair_sorted",
+                "checked:pair_sorted/checked_1@pair_sorted",
+            ]
+        );
+        assert_eq!(
+            out_ps.obligations[0].id.theorem_key(),
+            "pair_sorted::checked::checked_0"
+        );
+        assert_eq!(
+            out_ps.obligations[1].id.theorem_key(),
+            "pair_sorted::checked::checked_1"
+        );
+        let ps_def = out_ps
+            .lowered
+            .env
+            .defs
+            .iter()
+            .find(|d| d.id == DefId(ps_fn.id.0))
+            .unwrap();
+        assert!(props_alpha_eq(
+            &out_ps.obligations[0].goal,
+            &vouch_kernel::checked_site_vc_prop(ps_def, 0).unwrap()
+        ));
+        assert!(props_alpha_eq(
+            &out_ps.obligations[1].goal,
+            &vouch_kernel::checked_site_vc_prop(ps_def, 1).unwrap()
+        ));
+        assert!(matches!(
+            admit_env(&out_ps.lowered.env),
+            Err(KernelError::UnresolvedCheckedConstruct { site_id: 0, .. })
+        ));
+
+        // 4. Per-VclDef site_id isolation across lifted closure:
+        let owc_fn = module.find_function("outer_with_closure").unwrap();
+        let out_owc = lower_function_env_with_obligations(&module, &sm, owc_fn.id).unwrap();
+        let map_lifted_id = out_owc.lowered.lifted_by_kind["map"][0];
+        let owc_keys: Vec<(DefId, String)> = out_owc
+            .obligations
+            .iter()
+            .map(|o| (o.target_def, o.id.law_name.clone()))
+            .collect();
+        assert!(owc_keys.contains(&(map_lifted_id, "checked_0".to_string())));
+        assert!(owc_keys.contains(&(DefId(owc_fn.id.0), "checked_0".to_string())));
+        assert!(owc_keys.contains(&(DefId(owc_fn.id.0), "checked_1".to_string())));
+        assert_eq!(owc_keys.len(), 3);
+
+        // 5. Struct field Checked predicate reachability + CheckedConstruct + ContractEnsures obligations:
+        let add_fn = module.find_function("add_nn_impl").unwrap();
+        let out_add = lower_function_env_with_obligations(&module, &sm, add_fn.id).unwrap();
+        assert!(
+            out_add
+                .lowered
+                .env
+                .defs
+                .iter()
+                .any(|d| d.name == "is_nonneg")
+        );
+        let add_ids: Vec<String> = out_add
+            .obligations
+            .iter()
+            .map(|o| o.id.display_id())
+            .collect();
+        assert_eq!(
+            add_ids,
+            vec![
+                "checked:add_nn_impl/checked_0@add_nn_impl",
+                "ensures:add_nn_spec/ensures_0@add_nn_impl",
+            ]
+        );
     }
 }

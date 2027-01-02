@@ -3,10 +3,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use num_bigint::BigInt;
 use num_traits::{Signed, ToPrimitive, Zero};
 use vouch_kernel::{
-    AdmittedEnv, ObligationId, ProofModule, ProofObligation, ProofStep, ReduceRule, RewriteDir,
-    TheoremDecl, UniversalCertificate, VarId, VclBinOp, VclContainerOp, VclProp, VclTerm,
-    VclUnaryOp, VclValue, check_proof_against_obligations_with_source, props_alpha_eq, subst_term,
-    subst_term_many, terms_alpha_eq,
+    AdmittedEnv, DefId, ObligationId, ProofModule, ProofObligation, ProofStep, ReduceRule,
+    RewriteDir, TheoremDecl, UniversalCertificate, VarId, VclBinOp, VclContainerOp, VclProp,
+    VclTerm, VclType, VclUnaryOp, VclValue, admit_env_with_proof_module,
+    admit_prefix_for_obligations, check_proof_against_obligations_with_source,
+    compute_vcl_env_digests, props_alpha_eq, subst_term, subst_term_many, terms_alpha_eq,
 };
 use vouch_lower::LoweredEnv;
 use vouch_sir::SirModule;
@@ -115,7 +116,7 @@ pub fn resolve_obligation<'a>(
 pub fn reconstruct_for_obligation(
     alethe_src: &str,
     module: &SirModule,
-    _lowered: &LoweredEnv,
+    lowered: &LoweredEnv,
     admitted: &AdmittedEnv,
     obligation: &ProofObligation,
 ) -> Result<ReconstructedAlethe, AletheError> {
@@ -240,7 +241,12 @@ pub fn reconstruct_for_obligation(
 
     let expected_target_digest = admitted
         .get(obligation.target_def)
-        .map(|a| a.digest.clone());
+        .map(|a| a.digest.clone())
+        .or_else(|| {
+            compute_vcl_env_digests(&lowered.env)
+                .ok()
+                .and_then(|(m, _)| m.get(&obligation.target_def).cloned())
+        });
     let theorem = TheoremDecl {
         theorem_id: obligation.id.display_id(),
         target_def: obligation.target_def,
@@ -293,6 +299,39 @@ pub fn prove_alethe_obligation(
         certs,
         smt2: None,
     })
+}
+
+/// Reconstruct and verify an Alethe 2.0 proof when `lowered.env` may contain pending
+/// `CheckedConstruct` obligations: admits the topological prefix strictly free of unproved
+/// `CheckedFromProved` sites (`admit_prefix_for_obligations`), reconstructs `target_ob`, and
+/// delegates two-stage topological admission + certificate issuance to
+/// `vouch_kernel::admit_env_with_proof_module(..., "alethe-reconstructed")`.
+pub fn prove_alethe_for_unadmitted_env(
+    alethe_src: &str,
+    module: &SirModule,
+    lowered: &LoweredEnv,
+    obligations: &[ProofObligation],
+    target_ob: &ProofObligation,
+    max_eval_steps: u64,
+) -> Result<(AdmittedEnv, AletheProveOutput), AletheError> {
+    let prefix_admitted = admit_prefix_for_obligations(&lowered.env)?;
+    let reconstructed =
+        reconstruct_for_obligation(alethe_src, module, lowered, &prefix_admitted, target_ob)?;
+    let (full_admitted, certs) = admit_env_with_proof_module(
+        &lowered.env,
+        obligations,
+        &reconstructed.proof_module,
+        max_eval_steps,
+        "alethe-reconstructed",
+    )?;
+    Ok((
+        full_admitted,
+        AletheProveOutput {
+            reconstructed,
+            certs,
+            smt2: None,
+        },
+    ))
 }
 
 fn is_supported_rule(rule: &str) -> bool {
@@ -657,6 +696,14 @@ impl<'a, 'env> ReconstructCtx<'a, 'env> {
             }
         }
 
+        // (c) `Checked<T, P>` witness invariant `(<P> (checked_value t))` or
+        // `(= (<P> (checked_value t)) true)`: permitted ONLY when `t` translates to a valid term
+        // of type `VclType::Checked { pred, .. }` with `pred == <P>`, reconstructed directly via
+        // `ProofStep::CheckedPred(t)`.
+        if let Some(step) = self.try_reconstruct_checked_pred_assume(prop) {
+            return Ok(step);
+        }
+
         // (d) Admitted precondition-free VclDef unfolding `(= (f args...) body[args/params])`,
         // reconstructed strictly via `ProofStep::DefUnfold` (never trusted as an axiom).
         if let VclProp::Eq(lhs, rhs) = prop
@@ -677,8 +724,54 @@ impl<'a, 'env> ReconstructCtx<'a, 'env> {
 
         Err(AletheError::UntrustedAssume {
             step_id: step_id.to_string(),
-            message: "assumption does not match any obligation antecedent, negated goal, active anchor assumption, or admitted precondition-free definition unfolding".to_string(),
+            message: "assumption does not match any obligation antecedent, negated goal, active anchor assumption, Checked<T, P> witness predicate, or admitted precondition-free definition unfolding".to_string(),
         })
+    }
+
+    fn try_reconstruct_checked_pred_assume(&self, prop: &VclProp) -> Option<ProofStep> {
+        fn extract_checked_pred_call(term: &VclTerm) -> Option<(DefId, &VclTerm)> {
+            let VclTerm::Call { callee, args, .. } = term else {
+                return None;
+            };
+            if args.len() != 1 {
+                return None;
+            }
+            let VclTerm::CheckedValue { expr, .. } = &args[0] else {
+                return None;
+            };
+            Some((*callee, expr.as_ref()))
+        }
+
+        let verify = |callee: DefId, inner_t: &VclTerm| -> Option<ProofStep> {
+            let VclType::Checked { pred, .. } = self.term_env.infer_type(inner_t)? else {
+                return None;
+            };
+            if pred == callee {
+                Some(ProofStep::CheckedPred(inner_t.clone()))
+            } else {
+                None
+            }
+        };
+
+        match prop {
+            VclProp::BoolTrue(call_t) => {
+                let (callee, inner_t) = extract_checked_pred_call(call_t)?;
+                verify(callee, inner_t)
+            }
+            VclProp::Eq(lhs, rhs) if is_bool_lit_term(rhs, true) => {
+                let (callee, inner_t) = extract_checked_pred_call(lhs)?;
+                let cp = verify(callee, inner_t)?;
+                Some(ProofStep::BoolTrueElim(Box::new(cp)))
+            }
+            VclProp::Eq(lhs, rhs) if is_bool_lit_term(lhs, true) => {
+                let (callee, inner_t) = extract_checked_pred_call(rhs)?;
+                let cp = verify(callee, inner_t)?;
+                Some(ProofStep::Sym(Box::new(ProofStep::BoolTrueElim(Box::new(
+                    cp,
+                )))))
+            }
+            _ => None,
+        }
     }
 
     fn reconstruct_subproof_close(
@@ -6302,6 +6395,12 @@ fn build_cong_rec(
             let new_op = build_cong_container(step_id, op1, op2, avail, term_env, holes_out)?;
             Ok(VclTerm::Container {
                 op: new_op,
+                origin: None,
+            })
+        }
+        (VclTerm::CheckedValue { expr: e1, .. }, VclTerm::CheckedValue { expr: e2, .. }) => {
+            Ok(VclTerm::CheckedValue {
+                expr: Box::new(build_cong_rec(step_id, e1, e2, avail, term_env, holes_out)?),
                 origin: None,
             })
         }

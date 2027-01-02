@@ -1,0 +1,17 @@
+; Alethe 2.0 proof of `checked:clamp_nonneg/checked_0@clamp_nonneg`:
+;   forall x: Int. is_nonneg(if x >= 0 then x else 0)
+; Reconstructed by untrusted `vouch-alethe` into VCL ProofSteps and verified by `vouch-kernel` (`vcl-k2-v2`).
+unsat
+(
+  (assume a0 (not (is_nonneg (ite (>= x 0) x 0))))
+  (step t1 (cl (= (is_nonneg (ite (>= x 0) x 0)) (>= (ite (>= x 0) x 0) 0))) :rule def_unfold)
+  (step t2 (cl (is_nonneg (ite (>= x 0) x 0)) (not (>= (ite (>= x 0) x 0) 0))) :rule equiv2 :premises (t1))
+  (step t3 (cl (not (>= (ite (>= x 0) x 0) 0))) :rule resolution :premises (t2 a0))
+  (step t4 (cl (not (>= x 0)) (= (ite (>= x 0) x 0) x)) :rule ite1)
+  (step t5 (cl (>= x 0) (= (ite (>= x 0) x 0) 0)) :rule ite2)
+  (step t6 (cl (not (= (ite (>= x 0) x 0) x)) (not (>= x 0)) (>= (ite (>= x 0) x 0) 0)) :rule la_generic :args (1 1 1))
+  (step t7 (cl (not (= (ite (>= x 0) x 0) 0)) (>= (ite (>= x 0) x 0) 0)) :rule la_generic :args (1 1))
+  (step t8 (cl (not (>= x 0))) :rule resolution :premises (t6 t4 t3))
+  (step t9 (cl (>= x 0)) :rule resolution :premises (t7 t5 t3))
+  (step t10 (cl) :rule resolution :premises (t8 t9))
+)

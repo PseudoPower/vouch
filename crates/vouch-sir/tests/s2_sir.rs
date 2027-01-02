@@ -14,8 +14,8 @@ fn compile_ok(name: &str, src: &str) -> vouch_sir::SirModule {
 }
 
 #[test]
-fn sir_version_is_s2_v0() {
-    assert_eq!(SIR_VERSION, "sir-s2-v0");
+fn sir_version_is_s2_v1() {
+    assert_eq!(SIR_VERSION, "sir-s2-v1");
 }
 
 #[test]
@@ -197,4 +197,114 @@ decision DEC_001 for choose {{
         m_where_a.contracts[0].semantic_digest, m_where_helper_changed.contracts[0].semantic_digest,
         "changing helper called in expect_where must change SirContract.semantic_digest"
     );
+}
+
+#[test]
+fn sir_checked_type_predicates_affect_fn_and_contract_digests_and_laws() {
+    let make_src = |helper_rhs: &str, pred_name: &str, param_name: &str| {
+        format!(
+            r#"
+pub total fn bound_val() -> Int {{ {helper_rhs} }}
+pub total fn is_ok_a({param_name}: Int) -> bool {{ {param_name} >= bound_val() }}
+pub total fn is_ok_b({param_name}: Int) -> bool {{ {param_name} >= bound_val() }}
+
+pub type OkInt = Checked<Int, {pred_name}>
+pub struct Account {{ pub bal: OkInt }}
+
+pub contract scale({param_name}: OkInt) -> OkInt
+    ensures |r| r.value() >= {param_name}.value()
+
+law scale_monotone({param_name}: OkInt) for scale {{
+    scale({param_name}).value() >= {param_name}.value()
+}}
+
+pub contract acct_check({param_name}: Account) -> Int
+
+pub total fn id_ok({param_name}: OkInt) -> OkInt {{
+    {param_name}
+}}
+
+pub total fn box_unbox({param_name}: Account) -> Int {{
+    {param_name}.bal.value()
+}}
+
+pub total fn runtime_wrap({param_name}: Int) -> Option<Int> {{
+    match Checked::<Int, {pred_name}>::check({param_name}) {{
+        Some(v) => Some(v.value()),
+        None => None,
+    }}
+}}
+"#
+        )
+    };
+
+    let m_base = compile_ok("base.vch", &make_src("0", "is_ok_a", "x"));
+    let m_alpha = compile_ok("alpha.vch", &make_src("0", "is_ok_a", "val"));
+    let m_helper_changed = compile_ok("helper.vch", &make_src("1", "is_ok_a", "x"));
+    let m_pred_switched = compile_ok("pred_b.vch", &make_src("0", "is_ok_b", "x"));
+
+    // Law normalization works cleanly with Checked params and `.value()`
+    let scale_c = m_base.find_contract("scale").unwrap();
+    assert_eq!(scale_c.pointwise_laws.len(), 1);
+
+    // 1. Alpha-renaming parameter names preserves both function and contract digests
+    for fname in ["id_ok", "box_unbox", "runtime_wrap"] {
+        assert_eq!(
+            m_base.find_function(fname).unwrap().semantic_digest,
+            m_alpha.find_function(fname).unwrap().semantic_digest,
+            "alpha-renaming must preserve SirFunction.semantic_digest for {fname}"
+        );
+    }
+    for cname in ["scale", "acct_check"] {
+        assert_eq!(
+            m_base.find_contract(cname).unwrap().semantic_digest,
+            m_alpha.find_contract(cname).unwrap().semantic_digest,
+            "alpha-renaming must preserve SirContract.semantic_digest for {cname}"
+        );
+    }
+
+    // 2. Changing a helper called inside predicate `is_ok_a` invalidates ALL functions and
+    //    contracts mentioning `Checked<Int, is_ok_a>` (directly, in expressions, or via Struct!)
+    for fname in ["id_ok", "box_unbox", "runtime_wrap"] {
+        assert_ne!(
+            m_base.find_function(fname).unwrap().semantic_digest,
+            m_helper_changed
+                .find_function(fname)
+                .unwrap()
+                .semantic_digest,
+            "changing predicate transitive body must invalidate SirFunction.semantic_digest for {fname}"
+        );
+    }
+    for cname in ["scale", "acct_check"] {
+        assert_ne!(
+            m_base.find_contract(cname).unwrap().semantic_digest,
+            m_helper_changed
+                .find_contract(cname)
+                .unwrap()
+                .semantic_digest,
+            "changing predicate transitive body must invalidate SirContract.semantic_digest for {cname}"
+        );
+    }
+
+    // 3. Switching predicate from `is_ok_a` to identically-bodied `is_ok_b` also changes digests
+    for fname in ["id_ok", "box_unbox", "runtime_wrap"] {
+        assert_ne!(
+            m_base.find_function(fname).unwrap().semantic_digest,
+            m_pred_switched
+                .find_function(fname)
+                .unwrap()
+                .semantic_digest,
+            "switching Checked predicate target must invalidate SirFunction.semantic_digest for {fname}"
+        );
+    }
+    for cname in ["scale", "acct_check"] {
+        assert_ne!(
+            m_base.find_contract(cname).unwrap().semantic_digest,
+            m_pred_switched
+                .find_contract(cname)
+                .unwrap()
+                .semantic_digest,
+            "switching Checked predicate target must invalidate SirContract.semantic_digest for {cname}"
+        );
+    }
 }

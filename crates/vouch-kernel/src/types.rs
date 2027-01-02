@@ -4,7 +4,7 @@ use std::fmt;
 use num_bigint::BigInt;
 use serde::{Deserialize, Serialize};
 
-pub const VCL_VERSION: &str = "vcl-k2-v1";
+pub const VCL_VERSION: &str = "vcl-k2-v2";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct VarId(pub u32);
@@ -41,6 +41,10 @@ pub enum VclType {
         ret_ty: Box<VclType>,
         state_ty: Box<VclType>,
     },
+    Checked {
+        inner: Box<VclType>,
+        pred: DefId,
+    },
 }
 
 impl VclType {
@@ -66,6 +70,7 @@ impl fmt::Display for VclType {
             VclType::Struct(id) => write!(f, "Struct#{}", id.0),
             VclType::Enum(id) => write!(f, "Enum#{}", id.0),
             VclType::Step { ret_ty, state_ty } => write!(f, "Step<{ret_ty}, {state_ty}>"),
+            VclType::Checked { inner, pred } => write!(f, "Checked<{inner}, Def#{}>", pred.0),
         }
     }
 }
@@ -122,6 +127,11 @@ pub enum VclValue {
         is_return: bool,
         payload: Box<VclValue>,
     },
+    Checked {
+        inner_ty: VclType,
+        pred: DefId,
+        value: Box<VclValue>,
+    },
 }
 
 mod vcl_map_entries_serde {
@@ -169,6 +179,10 @@ impl VclValue {
             } => VclType::Step {
                 ret_ty: Box::new(ret_ty.clone()),
                 state_ty: Box::new(state_ty.clone()),
+            },
+            VclValue::Checked { inner_ty, pred, .. } => VclType::Checked {
+                inner: Box::new(inner_ty.clone()),
+                pred: *pred,
             },
         }
     }
@@ -221,6 +235,11 @@ impl fmt::Display for VclValue {
                 payload,
                 ..
             } => write!(f, "Continue({payload})"),
+            VclValue::Checked {
+                inner_ty,
+                pred,
+                value,
+            } => write!(f, "Checked<{inner_ty}, Def#{}>({value})", pred.0),
         }
     }
 }
@@ -470,6 +489,26 @@ pub enum VclTerm {
         env_args: Vec<VclTerm>,
         origin: Option<SourceOrigin>,
     },
+    /// Runtime checked witness construction `Checked::<T, P>::check(expr) -> Option<Checked<T, P>>`.
+    CheckedCheck {
+        inner_ty: VclType,
+        pred: DefId,
+        expr: Box<VclTerm>,
+        origin: Option<SourceOrigin>,
+    },
+    /// Statically verified witness construction `Checked::<T, P>::from_proved(expr) -> Checked<T, P>`.
+    CheckedFromProved {
+        site_id: u32,
+        inner_ty: VclType,
+        pred: DefId,
+        expr: Box<VclTerm>,
+        origin: Option<SourceOrigin>,
+    },
+    /// Witness projection `.value() -> T` on `Checked<T, P>`.
+    CheckedValue {
+        expr: Box<VclTerm>,
+        origin: Option<SourceOrigin>,
+    },
 }
 
 impl VclTerm {
@@ -558,7 +597,10 @@ impl VclTerm {
             | VclTerm::ListFold { origin, .. }
             | VclTerm::ListMap { origin, .. }
             | VclTerm::ListFilter { origin, .. }
-            | VclTerm::MapMapValues { origin, .. } => origin.as_ref(),
+            | VclTerm::MapMapValues { origin, .. }
+            | VclTerm::CheckedCheck { origin, .. }
+            | VclTerm::CheckedFromProved { origin, .. }
+            | VclTerm::CheckedValue { origin, .. } => origin.as_ref(),
         }
     }
 }
@@ -622,7 +664,10 @@ impl Clone for VclTerm {
                     | VclTerm::SomeLit { value: expr, .. }
                     | VclTerm::FieldProj { base: expr, .. }
                     | VclTerm::StepContinue { state: expr, .. }
-                    | VclTerm::StepReturn { value: expr, .. } => {
+                    | VclTerm::StepReturn { value: expr, .. }
+                    | VclTerm::CheckedCheck { expr, .. }
+                    | VclTerm::CheckedFromProved { expr, .. }
+                    | VclTerm::CheckedValue { expr, .. } => {
                         work.push(Task::Build(term));
                         work.push(Task::Visit(expr));
                     }
@@ -1089,6 +1134,34 @@ impl Clone for VclTerm {
                                 origin: origin.clone(),
                             }
                         }
+                        VclTerm::CheckedCheck {
+                            inner_ty,
+                            pred,
+                            origin,
+                            ..
+                        } => VclTerm::CheckedCheck {
+                            inner_ty: inner_ty.clone(),
+                            pred: *pred,
+                            expr: Box::new(results.pop().unwrap()),
+                            origin: origin.clone(),
+                        },
+                        VclTerm::CheckedFromProved {
+                            site_id,
+                            inner_ty,
+                            pred,
+                            origin,
+                            ..
+                        } => VclTerm::CheckedFromProved {
+                            site_id: *site_id,
+                            inner_ty: inner_ty.clone(),
+                            pred: *pred,
+                            expr: Box::new(results.pop().unwrap()),
+                            origin: origin.clone(),
+                        },
+                        VclTerm::CheckedValue { origin, .. } => VclTerm::CheckedValue {
+                            expr: Box::new(results.pop().unwrap()),
+                            origin: origin.clone(),
+                        },
                     };
                     results.push(built);
                 }
@@ -1655,6 +1728,61 @@ impl PartialEq for VclTerm {
                     }
                     stack.push((l1, l2));
                 }
+                (
+                    VclTerm::CheckedCheck {
+                        inner_ty: t1,
+                        pred: p1,
+                        expr: e1,
+                        origin: o1,
+                    },
+                    VclTerm::CheckedCheck {
+                        inner_ty: t2,
+                        pred: p2,
+                        expr: e2,
+                        origin: o2,
+                    },
+                ) => {
+                    if t1 != t2 || p1 != p2 || o1 != o2 {
+                        return false;
+                    }
+                    stack.push((e1, e2));
+                }
+                (
+                    VclTerm::CheckedFromProved {
+                        site_id: s1,
+                        inner_ty: t1,
+                        pred: p1,
+                        expr: e1,
+                        origin: o1,
+                    },
+                    VclTerm::CheckedFromProved {
+                        site_id: s2,
+                        inner_ty: t2,
+                        pred: p2,
+                        expr: e2,
+                        origin: o2,
+                    },
+                ) => {
+                    if s1 != s2 || t1 != t2 || p1 != p2 || o1 != o2 {
+                        return false;
+                    }
+                    stack.push((e1, e2));
+                }
+                (
+                    VclTerm::CheckedValue {
+                        expr: e1,
+                        origin: o1,
+                    },
+                    VclTerm::CheckedValue {
+                        expr: e2,
+                        origin: o2,
+                    },
+                ) => {
+                    if o1 != o2 {
+                        return false;
+                    }
+                    stack.push((e1, e2));
+                }
                 _ => return false,
             }
         }
@@ -1816,6 +1944,12 @@ pub enum KernelError {
         callee: String,
         origin: Option<SourceOrigin>,
     },
+    UnresolvedCheckedConstruct {
+        def: String,
+        pred: String,
+        site_id: u32,
+        origin: Option<SourceOrigin>,
+    },
     PreconditionViolated {
         callee: String,
         origin: Option<SourceOrigin>,
@@ -1905,6 +2039,12 @@ impl fmt::Display for KernelError {
                 f,
                 "cannot discharge precondition of '{}' inside total definition '{}'",
                 callee, caller
+            ),
+            KernelError::UnresolvedCheckedConstruct {
+                def, pred, site_id, ..
+            } => write!(
+                f,
+                "unresolved Checked::from_proved obligation (site #{site_id}, predicate '{pred}') in '{def}'"
             ),
             KernelError::PreconditionViolated { callee, .. } => {
                 write!(f, "precondition violated when calling '{}'", callee)

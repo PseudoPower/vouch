@@ -1322,3 +1322,259 @@ fn assert_balanced_parens(src: &str) {
     }
     assert_eq!(depth, 0, "unclosed parens in SMT-LIB2:\n{src}");
 }
+
+#[test]
+fn k2_2_checked_construct_proved_via_alethe_and_anti_circularity_rejected() {
+    let src = r#"
+        pub total fn is_nonneg(x: Int) -> bool { x >= 0 }
+        pub type NonNegInt = Checked<Int, is_nonneg>
+
+        pub total fn step_nonneg(x: Int) -> NonNegInt {
+            if x >= 1 {
+                NonNegInt::from_proved(x - 1)
+            } else {
+                NonNegInt::from_proved(0)
+            }
+        }
+    "#;
+    let (sm, res) = vouch_sir::compile_single("checked_alethe_construct.vch", src);
+    let module = res.unwrap_or_else(|d| panic!("compile failed: {d:?}"));
+    let step_fn = module.find_function("step_nonneg").unwrap();
+    let out_low =
+        vouch_lower::lower_function_env_with_obligations(&module, &sm, step_fn.id).unwrap();
+
+    // Unproved CheckedFromProved site #0 must prevent direct `admit_env`.
+    assert!(
+        vouch_kernel::admit_env(&out_low.lowered.env).is_err(),
+        "step_nonneg has unproved CheckedFromProved site #0 and must not admit without proof"
+    );
+    let ob = resolve_obligation(
+        &out_low.obligations,
+        Some("checked:step_nonneg/checked_0@step_nonneg"),
+    )
+    .expect("must emit checked:step_nonneg/checked_0@step_nonneg");
+
+    let prefix_admitted = vouch_kernel::admit_prefix_for_obligations(&out_low.lowered.env)
+        .expect("prefix admission must succeed before step_nonneg");
+    let smt2_step = emit_obligation_smt2(&module, &prefix_admitted, ob)
+        .expect("emit_obligation_smt2 for CheckedConstruct must succeed");
+    assert_balanced_parens(&smt2_step);
+    assert!(smt2_step.contains("(define-fun is_nonneg "));
+
+    // 1. Valid Alethe proof discharges CheckedConstruct and admits `step_nonneg`.
+    let proof = r#"
+        (assume h_neg (not (ite (>= x 1) (is_nonneg (- x 1)) true)))
+        (step t_true (cl true) :rule true)
+        (step t_ni1 (cl (>= x 1) (not true)) :rule not_ite1 :premises (h_neg))
+        (step t_guard (cl (>= x 1)) :rule resolution :premises (t_ni1 t_true))
+        (step t_ni2 (cl (not (>= x 1)) (not (is_nonneg (- x 1)))) :rule not_ite2 :premises (h_neg))
+        (step t_neg_pred (cl (not (is_nonneg (- x 1)))) :rule resolution :premises (t_ni2 t_guard))
+        (step t_def (cl (= (is_nonneg (- x 1)) (>= (- x 1) 0))) :rule def_unfold)
+        (step t_eq2 (cl (is_nonneg (- x 1)) (not (>= (- x 1) 0))) :rule equiv2 :premises (t_def))
+        (step t_lia (cl (not (>= x 1)) (>= (- x 1) 0)) :rule lia_generic)
+        (step t_end (cl) :rule resolution :premises (t_eq2 t_neg_pred t_lia t_guard))
+    "#;
+    let (admitted, out_prove) = vouch_alethe::prove_alethe_for_unadmitted_env(
+        proof,
+        &module,
+        &out_low.lowered,
+        &out_low.obligations,
+        ob,
+        10_000,
+    )
+    .expect("CheckedConstruct Alethe proof must admit env and produce certificate");
+    assert_eq!(out_prove.certs.len(), 1);
+    assert_eq!(
+        out_prove.certs[0]
+            .obligation_id
+            .as_ref()
+            .map(|id| id.display_id())
+            .as_deref(),
+        Some("checked:step_nonneg/checked_0@step_nonneg")
+    );
+    assert!(
+        admitted.get(vouch_kernel::DefId(step_fn.id.0)).is_some(),
+        "step_nonneg must be admitted after discharging checked_0"
+    );
+
+    // 2. Anti-circularity: unfolding `step_nonneg` inside its own CheckedConstruct proof is rejected!
+    let circular_proof = r#"
+        (assume h_neg (not (ite (>= x 1) (is_nonneg (- x 1)) true)))
+        (step t_circ (cl (= (step_nonneg x) (step_nonneg x))) :rule def_unfold)
+        (step t_end (cl) :rule resolution :premises (h_neg))
+    "#;
+    let circ_err = vouch_alethe::prove_alethe_for_unadmitted_env(
+        circular_proof,
+        &module,
+        &out_low.lowered,
+        &out_low.obligations,
+        ob,
+        10_000,
+    )
+    .unwrap_err();
+    assert!(
+        !circ_err.is_unknown(),
+        "circular def_unfold in CheckedConstruct must be hard-rejected: {circ_err:?}"
+    );
+}
+
+#[test]
+fn k2_2_checked_consumer_proved_via_checked_pred_and_anti_smuggling_rejected() {
+    let src = r#"
+        pub total fn is_nonneg(x: Int) -> bool { x >= 0 }
+        pub total fn is_nonzero(x: Int) -> bool { x != 0 }
+        pub type NonNegInt = Checked<Int, is_nonneg>
+        pub type NonZeroInt = Checked<Int, is_nonzero>
+
+        contract sum_nonneg_spec(a: NonNegInt, b: NonNegInt, nz: NonZeroInt) -> Int
+            ensures |r| r >= 0
+
+        pub total fn sum_nonneg_impl(a: NonNegInt, b: NonNegInt, nz: NonZeroInt) -> Int implements sum_nonneg_spec {
+            a.value() + b.value()
+        }
+    "#;
+    let fx = compile_and_lower_single(src, "sum_nonneg_impl");
+    let ob = resolve_obligation(&fx.obligations, Some("ensures_0")).unwrap();
+
+    // 1. Valid consumer proof using both `(checked_value a)` and `(|checked_value$Checked_is_nonneg| b)`
+    //    plus both direct `(assume ... (P (checked_value a)))` and `(= (P ...) true)` forms!
+    let proof = r#"
+        (assume h_pa (is_nonneg (checked_value a)))
+        (assume h_pb_eq (= (is_nonneg (|checked_value$Checked_is_nonneg| b)) true))
+        (assume h_neg (not (>= (sum_nonneg_impl a b nz) 0)))
+
+        (step t_true (cl true) :rule true)
+        (step t_pb_imp (cl (not (= (is_nonneg (checked_value b)) true)) (is_nonneg (checked_value b)) (not true)) :rule equiv_pos1)
+        (step t_pb (cl (is_nonneg (checked_value b))) :rule resolution :premises (t_pb_imp h_pb_eq t_true))
+
+        (step t_def_pa (cl (= (is_nonneg (checked_value a)) (>= (checked_value a) 0))) :rule def_unfold)
+        (step t_sym_pa (cl (= (>= (checked_value a) 0) (is_nonneg (checked_value a)))) :rule symm :premises (t_def_pa))
+        (step t_eq_pa (cl (not (= (>= (checked_value a) 0) (is_nonneg (checked_value a)))) (>= (checked_value a) 0) (not (is_nonneg (checked_value a)))) :rule equiv_pos1)
+        (step t_ge_a (cl (>= (checked_value a) 0)) :rule resolution :premises (t_eq_pa t_sym_pa h_pa))
+
+        (step t_def_pb (cl (= (is_nonneg (checked_value b)) (>= (checked_value b) 0))) :rule def_unfold)
+        (step t_sym_pb (cl (= (>= (checked_value b) 0) (is_nonneg (checked_value b)))) :rule symm :premises (t_def_pb))
+        (step t_eq_pb (cl (not (= (>= (checked_value b) 0) (is_nonneg (checked_value b)))) (>= (checked_value b) 0) (not (is_nonneg (checked_value b)))) :rule equiv_pos1)
+        (step t_ge_b (cl (>= (checked_value b) 0)) :rule resolution :premises (t_eq_pb t_sym_pb t_pb))
+
+        (step t_def_sum (cl (= (sum_nonneg_impl a b nz) (+ (checked_value a) (checked_value b)))) :rule def_unfold)
+        (step t_refl_0 (cl (= 0 0)) :rule refl)
+        (step t_cong_ge (cl (= (>= (sum_nonneg_impl a b nz) 0) (>= (+ (checked_value a) (checked_value b)) 0))) :rule cong :premises (t_def_sum t_refl_0))
+        (step t_eq_ge (cl (not (= (>= (sum_nonneg_impl a b nz) 0) (>= (+ (checked_value a) (checked_value b)) 0))) (>= (sum_nonneg_impl a b nz) 0) (not (>= (+ (checked_value a) (checked_value b)) 0))) :rule equiv_pos1)
+        (step t_lia (cl (not (>= (checked_value a) 0)) (not (>= (checked_value b) 0)) (>= (+ (checked_value a) (checked_value b)) 0)) :rule lia_generic)
+        (step t_end (cl) :rule resolution :premises (t_eq_ge t_cong_ge h_neg t_lia t_ge_a t_ge_b))
+    "#;
+
+    let out = prove_alethe_obligation(
+        proof,
+        &fx.module,
+        &fx.lowered,
+        &fx.admitted,
+        &fx.obligations,
+        ob,
+        10_000,
+    )
+    .expect("Checked consumer obligation must verify via CheckedPred");
+    assert_eq!(out.certs.len(), 1);
+    assert!(
+        out.certs[0].rules_used.iter().any(|r| r == "CheckedPred"),
+        "certificate must record CheckedPred rule: {:?}",
+        out.certs[0].rules_used
+    );
+
+    // 2. Anti-smuggling: assuming `is_nonzero` on `a: Checked<Int, is_nonneg>` MUST fail with UntrustedAssume!
+    let smuggled_direct = r#"
+        (assume h_bad (is_nonzero (checked_value a)))
+        (assume h_neg (not (>= (sum_nonneg_impl a b nz) 0)))
+        (step t_end (cl) :rule resolution :premises (h_bad h_neg))
+    "#;
+    let err_direct = prove_alethe_obligation(
+        smuggled_direct,
+        &fx.module,
+        &fx.lowered,
+        &fx.admitted,
+        &fx.obligations,
+        ob,
+        10_000,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err_direct, AletheError::UntrustedAssume { .. }),
+        "expected UntrustedAssume on mismatched predicate, got {err_direct:?}"
+    );
+
+    let smuggled_eq_true = r#"
+        (assume h_bad (= (is_nonzero (checked_value a)) true))
+        (assume h_neg (not (>= (sum_nonneg_impl a b nz) 0)))
+        (step t_end (cl) :rule resolution :premises (h_bad h_neg))
+    "#;
+    let err_eq = prove_alethe_obligation(
+        smuggled_eq_true,
+        &fx.module,
+        &fx.lowered,
+        &fx.admitted,
+        &fx.obligations,
+        ob,
+        10_000,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err_eq, AletheError::UntrustedAssume { .. }),
+        "expected UntrustedAssume on `(= (other_pred (checked_value a)) true)`, got {err_eq:?}"
+    );
+}
+
+#[test]
+fn k2_2_smt2_export_emits_checked_sorts_projectors_and_predicate_assertions() {
+    let src = r#"
+        pub total fn is_nonneg(x: Int) -> bool { x >= 0 }
+        pub total fn is_nonzero(x: Int) -> bool { x != 0 }
+        pub type NonNegInt = Checked<Int, is_nonneg>
+        pub type NonZeroInt = Checked<Int, is_nonzero>
+
+        contract sum_nonneg_spec(a: NonNegInt, b: NonNegInt, nz: NonZeroInt) -> Int
+            ensures |r| r >= 0
+
+        pub total fn sum_nonneg_impl(a: NonNegInt, b: NonNegInt, nz: NonZeroInt) -> Int implements sum_nonneg_spec {
+            a.value() + b.value() + (0 / nz.value())
+        }
+    "#;
+    let fx = compile_and_lower_single(src, "sum_nonneg_impl");
+    let ob = resolve_obligation(&fx.obligations, Some("ensures_0")).unwrap();
+
+    let smt2 = emit_obligation_smt2(&fx.module, &fx.admitted, ob)
+        .expect("emit_obligation_smt2 must succeed for Checked parameters");
+    assert_balanced_parens(&smt2);
+    assert!(
+        smt2.contains("(declare-sort Checked_is_nonneg 0)"),
+        "missing Checked_is_nonneg sort:\n{smt2}"
+    );
+    assert!(
+        smt2.contains("(declare-sort Checked_is_nonzero 0)"),
+        "missing Checked_is_nonzero sort:\n{smt2}"
+    );
+    assert!(
+        smt2.contains("(declare-fun |checked_value$Checked_is_nonneg| (Checked_is_nonneg) Int)"),
+        "missing checked_value projector for Checked_is_nonneg:\n{smt2}"
+    );
+    assert!(
+        smt2.contains("(declare-fun |checked_value$Checked_is_nonzero| (Checked_is_nonzero) Int)"),
+        "missing checked_value projector for Checked_is_nonzero:\n{smt2}"
+    );
+    assert!(
+        smt2.contains("(define-fun is_nonneg "),
+        "missing predicate definition is_nonneg:\n{smt2}"
+    );
+    assert!(
+        smt2.contains("(assert (is_nonneg (|checked_value$Checked_is_nonneg| a)))"),
+        "missing Checked predicate assertion for `a`:\n{smt2}"
+    );
+    assert!(
+        smt2.contains("(assert (is_nonneg (|checked_value$Checked_is_nonneg| b)))"),
+        "missing Checked predicate assertion for `b`:\n{smt2}"
+    );
+    assert!(
+        smt2.contains("(assert (is_nonzero (|checked_value$Checked_is_nonzero| nz)))"),
+        "missing Checked predicate assertion for `nz`:\n{smt2}"
+    );
+}

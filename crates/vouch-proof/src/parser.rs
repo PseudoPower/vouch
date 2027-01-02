@@ -252,18 +252,111 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn is_path_segment_kind(kind: &TokenKind) -> bool {
+        matches!(
+            kind,
+            TokenKind::Ident(_)
+                | TokenKind::Type
+                | TokenKind::Helper
+                | TokenKind::Def
+                | TokenKind::Lemma
+                | TokenKind::Theorem
+                | TokenKind::For
+                | TokenKind::By
+                | TokenKind::As
+                | TokenKind::In
+                | TokenKind::If
+                | TokenKind::Then
+                | TokenKind::Else
+                | TokenKind::Let
+                | TokenKind::Match
+                | TokenKind::Forall
+                | TokenKind::True
+                | TokenKind::False
+                | TokenKind::BoolTrue
+                | TokenKind::Map
+                | TokenKind::Some
+                | TokenKind::None
+                | TokenKind::Continue
+                | TokenKind::Return
+        )
+    }
+
+    fn is_display_id_header(&self) -> bool {
+        let TokenKind::Ident(prefix) = &self.peek().kind else {
+            return false;
+        };
+        if !matches!(
+            prefix.as_str(),
+            "law" | "ensures" | "adapter_ok" | "checker_soundness" | "checked" | "theorem"
+        ) {
+            return false;
+        }
+        if self.peek_nth(1).kind != TokenKind::Colon
+            || !Self::is_path_segment_kind(&self.peek_nth(2).kind)
+        {
+            return false;
+        }
+        let mut offset = 3usize;
+        let mut saw_at = false;
+        loop {
+            let sep = &self.peek_nth(offset).kind;
+            if matches!(
+                sep,
+                TokenKind::At | TokenKind::Slash | TokenKind::ColonColon
+            ) && Self::is_path_segment_kind(&self.peek_nth(offset + 1).kind)
+            {
+                if *sep == TokenKind::At {
+                    saw_at = true;
+                }
+                offset += 2;
+            } else {
+                break;
+            }
+        }
+        saw_at
+            && matches!(
+                self.peek_nth(offset).kind,
+                TokenKind::LParen | TokenKind::Colon
+            )
+    }
+
     fn parse_theorem(&mut self) -> Result<TheoremAst, VpfError> {
         let pos = self.cur_pos();
         self.expect_kind(&TokenKind::Theorem)?;
         let name = self.expect_ident()?;
         let theorem_id = if self.at(&TokenKind::For) {
             self.bump();
-            let mut parts = vec![self.expect_path_segment()?];
-            while self.at(&TokenKind::ColonColon) {
-                self.bump();
-                parts.push(self.expect_path_segment()?);
+            if self.is_display_id_header() {
+                let prefix = self.expect_ident()?;
+                self.expect_kind(&TokenKind::Colon)?;
+                let mut id = format!("{prefix}:{}", self.expect_path_segment()?);
+                loop {
+                    if self.at(&TokenKind::At) {
+                        self.bump();
+                        id.push('@');
+                        id.push_str(&self.expect_path_segment()?);
+                    } else if self.at(&TokenKind::Slash) {
+                        self.bump();
+                        id.push('/');
+                        id.push_str(&self.expect_path_segment()?);
+                    } else if self.at(&TokenKind::ColonColon) {
+                        self.bump();
+                        id.push_str("::");
+                        id.push_str(&self.expect_path_segment()?);
+                    } else {
+                        break;
+                    }
+                }
+                id
+            } else {
+                let mut parts = vec![self.expect_path_segment()?];
+                while self.at(&TokenKind::ColonColon) {
+                    self.bump();
+                    parts.push(self.expect_path_segment()?);
+                }
+                parts.join("::")
             }
-            parts.join("::")
         } else {
             name.clone()
         };
@@ -373,6 +466,18 @@ impl<'a> Parser<'a> {
                         let state_ty = self.parse_type()?;
                         self.expect_kind(&TokenKind::Gt)?;
                         Ok(TypeExpr::Step(Box::new(ret_ty), Box::new(state_ty)))
+                    }
+                    "Checked" => {
+                        self.expect_kind(&TokenKind::Lt)?;
+                        let inner = self.parse_type()?;
+                        self.expect_kind(&TokenKind::Comma)?;
+                        let pred = self.expect_ident()?;
+                        self.expect_kind(&TokenKind::Gt)?;
+                        Ok(TypeExpr::Checked {
+                            inner: Box::new(inner),
+                            pred,
+                            pos,
+                        })
                     }
                     _ => Ok(TypeExpr::Named(name, pos)),
                 }
@@ -932,9 +1037,84 @@ impl<'a> Parser<'a> {
                 let name = name.clone();
                 self.bump();
 
-                // Enum::Variant or Enum::Variant(payload)
+                // Turbofish `Checked::<T, P>::from_proved(e)` / `Checked::<T, P>::check(e)`,
+                // `Checked::from_proved(e)` / `Checked::check(e)`, `<Alias>::from_proved(e)`,
+                // or `Enum::Variant` / `Enum::Variant(payload)`
                 if self.at(&TokenKind::ColonColon) {
                     self.bump();
+                    if self.at(&TokenKind::Lt) {
+                        if name != "Checked" {
+                            return Err(VpfError::at(
+                                format!(
+                                    "turbofish `::<...>` is only supported on `Checked::<T, P>::...`, found '{name}'"
+                                ),
+                                pos.line,
+                                pos.column,
+                            ));
+                        }
+                        self.bump();
+                        let inner = self.parse_type()?;
+                        self.expect_kind(&TokenKind::Comma)?;
+                        let pred = self.expect_ident()?;
+                        self.expect_kind(&TokenKind::Gt)?;
+                        self.expect_kind(&TokenKind::ColonColon)?;
+                        let method = self.expect_ident()?;
+                        let is_check = match method.as_str() {
+                            "check" => true,
+                            "from_proved" => false,
+                            other => {
+                                return Err(VpfError::at(
+                                    format!(
+                                        "unknown `Checked` constructor '{other}'; expected `check` or `from_proved`"
+                                    ),
+                                    pos.line,
+                                    pos.column,
+                                ));
+                            }
+                        };
+                        self.expect_kind(&TokenKind::LParen)?;
+                        let arg = self.parse_term()?;
+                        self.expect_kind(&TokenKind::RParen)?;
+                        return Ok(TermExpr {
+                            kind: TermKind::CheckedConstruct {
+                                target: CheckedTargetAst::Explicit {
+                                    inner: Box::new(inner),
+                                    pred,
+                                    pos,
+                                },
+                                is_check,
+                                arg: Box::new(arg),
+                            },
+                            pos,
+                        });
+                    }
+                    if name == "Checked" {
+                        let method = self.expect_ident()?;
+                        let is_check = match method.as_str() {
+                            "check" => true,
+                            "from_proved" => false,
+                            other => {
+                                return Err(VpfError::at(
+                                    format!(
+                                        "unknown `Checked` constructor '{other}'; expected `check` or `from_proved`"
+                                    ),
+                                    pos.line,
+                                    pos.column,
+                                ));
+                            }
+                        };
+                        self.expect_kind(&TokenKind::LParen)?;
+                        let arg = self.parse_term()?;
+                        self.expect_kind(&TokenKind::RParen)?;
+                        return Ok(TermExpr {
+                            kind: TermKind::CheckedConstruct {
+                                target: CheckedTargetAst::Inferred,
+                                is_check,
+                                arg: Box::new(arg),
+                            },
+                            pos,
+                        });
+                    }
                     let variant_name = self.expect_ident()?;
                     let payload = if self.at(&TokenKind::LParen) {
                         self.bump();
@@ -1488,6 +1668,17 @@ impl<'a> Parser<'a> {
                 };
                 self.expect_kind(&TokenKind::Semi)?;
                 TacticKind::InjectCtor { hyp, as_name }
+            }
+            "checked_pred" => {
+                let term = self.parse_term()?;
+                let as_name = if self.at(&TokenKind::As) {
+                    self.bump();
+                    Some(self.expect_ident()?)
+                } else {
+                    None
+                };
+                self.expect_kind(&TokenKind::Semi)?;
+                TacticKind::CheckedPred { term, as_name }
             }
             "case_split" => {
                 let cond = self.parse_term()?;

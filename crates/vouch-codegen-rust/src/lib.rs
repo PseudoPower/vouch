@@ -558,6 +558,12 @@ impl<'a> RustEmitter<'a> {
         );
         self.out.push_str("use vouch_rt::*;\n");
 
+        let checked_preds = collect_checked_preds_in_module(self.module);
+        if !checked_preds.is_empty() {
+            self.out.push('\n');
+            self.emit_checked_support_module();
+        }
+
         for s in &self.module.structs {
             self.out.push('\n');
             self.emit_struct(s);
@@ -566,6 +572,15 @@ impl<'a> RustEmitter<'a> {
         for e in &self.module.enums {
             self.out.push('\n');
             self.emit_enum(e);
+        }
+
+        for (pred_fn, fallback_inner_ty, has_check_call) in &checked_preds {
+            self.out.push('\n');
+            self.emit_checked_predicate_marker_and_impl(
+                pred_fn,
+                fallback_inner_ty,
+                *has_check_call,
+            );
         }
 
         for f in &self.module.functions {
@@ -577,6 +592,146 @@ impl<'a> RustEmitter<'a> {
             self.out.push('\n');
             self.emit_witness_wrapper(w);
         }
+    }
+
+    fn emit_checked_support_module(&mut self) {
+        self.out.push_str(
+            "pub mod __vouch_checked {\n\
+             \x20   use core::cmp::Ordering;\n\
+             \x20   use core::fmt;\n\
+             \x20   use core::hash::{Hash, Hasher};\n\
+             \x20   use core::marker::PhantomData;\n\
+             \n\
+             \x20   pub struct Checked<T, P> {\n\
+             \x20       value: T,\n\
+             \x20       _pred: PhantomData<fn() -> P>,\n\
+             \x20   }\n\
+             \n\
+             \x20   impl<T: Clone, P> Clone for Checked<T, P> {\n\
+             \x20       #[inline]\n\
+             \x20       fn clone(&self) -> Self {\n\
+             \x20           Self {\n\
+             \x20               value: self.value.clone(),\n\
+             \x20               _pred: PhantomData,\n\
+             \x20           }\n\
+             \x20       }\n\
+             \x20   }\n\
+             \n\
+             \x20   impl<T: Copy, P> Copy for Checked<T, P> {}\n\
+             \n\
+             \x20   impl<T: PartialEq, P> PartialEq for Checked<T, P> {\n\
+             \x20       #[inline]\n\
+             \x20       fn eq(&self, other: &Self) -> bool {\n\
+             \x20           self.value == other.value\n\
+             \x20       }\n\
+             \x20   }\n\
+             \n\
+             \x20   impl<T: Eq, P> Eq for Checked<T, P> {}\n\
+             \n\
+             \x20   impl<T: PartialOrd, P> PartialOrd for Checked<T, P> {\n\
+             \x20       #[inline]\n\
+             \x20       fn partial_cmp(&self, other: &Self) -> Option<Ordering> {\n\
+             \x20           self.value.partial_cmp(&other.value)\n\
+             \x20       }\n\
+             \x20   }\n\
+             \n\
+             \x20   impl<T: Ord, P> Ord for Checked<T, P> {\n\
+             \x20       #[inline]\n\
+             \x20       fn cmp(&self, other: &Self) -> Ordering {\n\
+             \x20           self.value.cmp(&other.value)\n\
+             \x20       }\n\
+             \x20   }\n\
+             \n\
+             \x20   impl<T: Hash, P> Hash for Checked<T, P> {\n\
+             \x20       #[inline]\n\
+             \x20       fn hash<H: Hasher>(&self, state: &mut H) {\n\
+             \x20           self.value.hash(state);\n\
+             \x20       }\n\
+             \x20   }\n\
+             \n\
+             \x20   impl<T: fmt::Debug, P> fmt::Debug for Checked<T, P> {\n\
+             \x20       fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {\n\
+             \x20           f.debug_tuple(\"Checked\").field(&self.value).finish()\n\
+             \x20       }\n\
+             \x20   }\n\
+             \n\
+             \x20   impl<T, P> Checked<T, P> {\n\
+             \x20       #[inline]\n\
+             \x20       pub fn value(&self) -> &T {\n\
+             \x20           &self.value\n\
+             \x20       }\n\
+             \n\
+             \x20       #[inline]\n\
+             \x20       pub fn into_value(self) -> T {\n\
+             \x20           self.value\n\
+             \x20       }\n\
+             \n\
+             \x20       #[inline]\n\
+             \x20       pub(super) fn __from_proved(value: T) -> Self {\n\
+             \x20           Self {\n\
+             \x20               value,\n\
+             \x20               _pred: PhantomData,\n\
+             \x20           }\n\
+             \x20       }\n\
+             \x20   }\n\
+             }\n",
+        );
+    }
+
+    fn emit_checked_predicate_marker_and_impl(
+        &mut self,
+        pred_fn: &str,
+        fallback_inner_ty: &VirType,
+        has_check_call: bool,
+    ) {
+        let marker = pred_marker_ident(pred_fn);
+        self.out.push_str("#[allow(non_camel_case_types)]\n");
+        self.out
+            .push_str("#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]\n");
+        let _ = writeln!(self.out, "pub enum {marker} {{}}");
+
+        let resolved_param = self
+            .module
+            .find_function(pred_fn)
+            .filter(|f| f.params.len() == 1 && f.ret_ty == VirType::Bool)
+            .map(|f| (&f.params[0].ty, f.params[0].mode))
+            .or_else(|| {
+                self.module
+                    .find_wrapper(pred_fn)
+                    .filter(|w| w.params.len() == 1 && w.ret_ty == VirType::Bool)
+                    .map(|w| (&w.params[0].ty, w.params[0].mode))
+            });
+
+        let (inner_ty, pass_mode) = match resolved_param {
+            Some((ty, mode)) => (ty, mode),
+            None if has_check_call => (
+                fallback_inner_ty,
+                fallback_inner_ty.default_read_pass_mode(),
+            ),
+            None => return,
+        };
+
+        let t_rust = format_type(inner_ty);
+        let callee = rust_ident(pred_fn);
+        let arg_expr = match pass_mode {
+            VirPassMode::ByVal if inner_ty.is_copy_scalar() => "value",
+            VirPassMode::ByVal => "value.clone()",
+            _ => "&value",
+        };
+
+        let _ = writeln!(
+            self.out,
+            "\nimpl __vouch_checked::Checked<{t_rust}, {marker}> {{\n\
+             \x20   #[inline]\n\
+             \x20   pub fn check(value: {t_rust}) -> Option<Self> {{\n\
+             \x20       if {callee}({arg_expr}) {{\n\
+             \x20           Some(Self::__from_proved(value))\n\
+             \x20       }} else {{\n\
+             \x20           None\n\
+             \x20       }}\n\
+             \x20   }}\n\
+             }}"
+        );
     }
 
     fn emit_struct(&mut self, s: &VirStructDecl) {
@@ -1146,6 +1301,73 @@ impl<'a> RustEmitter<'a> {
                 format!("{{\n{inner}{pad}}}")
             }
             VirExpr::ContainerOp(op) => self.emit_container_op(op, indent),
+            VirExpr::CheckedCheck {
+                inner_ty,
+                pred_fn,
+                expr: inner,
+            } => {
+                let val = self.emit_expr_owned(inner, indent);
+                format!(
+                    "__vouch_checked::Checked::<{}, {}>::check({val})",
+                    format_type(inner_ty),
+                    pred_marker_ident(pred_fn)
+                )
+            }
+            VirExpr::CheckedFromProved {
+                inner_ty,
+                pred_fn,
+                expr: inner,
+            } => {
+                let val = self.emit_expr_owned(inner, indent);
+                format!(
+                    "__vouch_checked::Checked::<{}, {}>::__from_proved({val})",
+                    format_type(inner_ty),
+                    pred_marker_ident(pred_fn)
+                )
+            }
+            VirExpr::CheckedValue {
+                inner_ty,
+                expr: inner,
+                ..
+            } => {
+                if self.is_borrowable_place(inner) {
+                    let recv = self.emit_place_expr(inner, indent);
+                    if inner_ty.is_copy_scalar() {
+                        format!("(*({recv}).value())")
+                    } else {
+                        format!("({recv}).value().clone()")
+                    }
+                } else {
+                    let owned_checked = self.emit_expr_owned(inner, indent);
+                    format!("({owned_checked}).into_value()")
+                }
+            }
+        }
+    }
+
+    fn is_borrowable_place(&self, expr: &VirExpr) -> bool {
+        match expr {
+            VirExpr::Var(name) => self.lookup_var(name).is_some_and(|info| {
+                matches!(
+                    info.kind,
+                    VarBindingKind::Owned
+                        | VarBindingKind::SharedRef
+                        | VarBindingKind::MutRef
+                        | VarBindingKind::CowStageOwned
+                        | VarBindingKind::CowStageMutRef
+                )
+            }),
+            VirExpr::OldBase(name) => self.lookup_var(name).is_some_and(|info| {
+                info.kind.is_staged()
+                    || matches!(
+                        info.kind,
+                        VarBindingKind::Owned | VarBindingKind::SharedRef | VarBindingKind::MutRef
+                    )
+            }),
+            VirExpr::FieldAccess { base, .. } => self.is_borrowable_place(base),
+            VirExpr::TupleProj { tuple, .. } => self.is_borrowable_place(tuple),
+            VirExpr::CheckedValue { expr: inner, .. } => self.is_borrowable_place(inner),
+            _ => false,
         }
     }
 
@@ -1180,6 +1402,10 @@ impl<'a> RustEmitter<'a> {
             VirExpr::TupleProj { tuple, index } => {
                 let place = self.emit_place_expr(tuple, indent);
                 format!("&({place}).{index}")
+            }
+            VirExpr::CheckedValue { expr: inner, .. } if self.is_borrowable_place(inner) => {
+                let recv = self.emit_place_expr(inner, indent);
+                format!("({recv}).value()")
             }
             VirExpr::IntLit(_)
             | VirExpr::U64Lit(_)
@@ -1226,6 +1452,10 @@ impl<'a> RustEmitter<'a> {
                 }
                 _ => self.emit_slice_ref(&VirExpr::Var(name.clone()), indent),
             },
+            VirExpr::CheckedValue { expr: inner, .. } if self.is_borrowable_place(inner) => {
+                let recv = self.emit_place_expr(inner, indent);
+                format!("({recv}).value().as_slice()")
+            }
             _ => {
                 let owned = self.emit_expr_owned(expr, indent);
                 format!("({owned}).as_slice()")
@@ -1261,6 +1491,10 @@ impl<'a> RustEmitter<'a> {
             VirExpr::TupleProj { tuple, index } => {
                 let inner = self.emit_place_expr(tuple, indent);
                 format!("({inner}).{index}")
+            }
+            VirExpr::CheckedValue { expr: inner, .. } if self.is_borrowable_place(inner) => {
+                let recv = self.emit_place_expr(inner, indent);
+                format!("(*({recv}).value())")
             }
             _ => format!("({})", self.emit_expr_owned(expr, indent)),
         }
@@ -2562,6 +2796,19 @@ impl<'a> RustEmitter<'a> {
                 },
                 VirContainerOp::ListMap { .. } | VirContainerOp::MapMapValues { .. } => None,
             },
+            VirExpr::CheckedCheck {
+                inner_ty, pred_fn, ..
+            } => Some(VirType::Option(Box::new(VirType::Checked {
+                inner: Box::new(inner_ty.clone()),
+                pred_fn: pred_fn.clone(),
+            }))),
+            VirExpr::CheckedFromProved {
+                inner_ty, pred_fn, ..
+            } => Some(VirType::Checked {
+                inner: Box::new(inner_ty.clone()),
+                pred_fn: pred_fn.clone(),
+            }),
+            VirExpr::CheckedValue { inner_ty, .. } => Some(inner_ty.clone()),
         }
     }
 }
@@ -2630,6 +2877,330 @@ fn format_type(ty: &VirType) -> String {
         VirType::List(inner) => format!("Vec<{}>", format_type(inner)),
         VirType::Map(k, v) => format!("BTreeMap<{}, {}>", format_type(k), format_type(v)),
         VirType::Struct(name) | VirType::Enum(name) => rust_ident(name),
+        VirType::Checked { inner, pred_fn } => format!(
+            "__vouch_checked::Checked<{}, {}>",
+            format_type(inner),
+            pred_marker_ident(pred_fn)
+        ),
+    }
+}
+
+fn pred_marker_ident(pred_fn: &str) -> String {
+    let mut out = String::from("__VouchPred_");
+    for ch in pred_fn.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch);
+        } else {
+            let _ = write!(out, "_x{:02x}_", ch as u32);
+        }
+    }
+    out
+}
+
+fn collect_checked_preds_in_module(module: &VirModule) -> Vec<(String, VirType, bool)> {
+    let mut map: BTreeMap<String, (VirType, bool)> = BTreeMap::new();
+
+    for s in &module.structs {
+        for (_, fty) in &s.fields {
+            collect_checked_in_vir_type(fty, &mut map);
+        }
+    }
+    for e in &module.enums {
+        for (_, payload) in &e.variants {
+            if let Some(pty) = payload {
+                collect_checked_in_vir_type(pty, &mut map);
+            }
+        }
+    }
+    for f in &module.functions {
+        for p in &f.params {
+            collect_checked_in_vir_type(&p.ty, &mut map);
+        }
+        collect_checked_in_vir_type(&f.ret_ty, &mut map);
+        collect_checked_in_vir_expr(&f.body, &mut map);
+    }
+    for w in &module.wrappers {
+        for p in &w.params {
+            collect_checked_in_vir_type(&p.ty, &mut map);
+        }
+        collect_checked_in_vir_type(&w.ret_ty, &mut map);
+        for sp in &w.staged_params {
+            collect_checked_in_vir_type(&sp.ty, &mut map);
+        }
+        for via in [&w.candidate_via, &w.fallback_via].into_iter().flatten() {
+            for arm in &via.arms {
+                if let Some(g) = &arm.guard {
+                    collect_checked_in_vir_expr(g, &mut map);
+                }
+                collect_checked_in_vir_expr(&arm.obs_expr, &mut map);
+            }
+        }
+    }
+
+    map.into_iter()
+        .map(|(pred_fn, (inner_ty, has_check))| (pred_fn, inner_ty, has_check))
+        .collect()
+}
+
+fn record_checked_pred(
+    map: &mut BTreeMap<String, (VirType, bool)>,
+    pred_fn: &str,
+    inner_ty: &VirType,
+    is_check_call: bool,
+) {
+    let entry = map
+        .entry(pred_fn.to_string())
+        .or_insert_with(|| (inner_ty.clone(), false));
+    if is_check_call {
+        entry.1 = true;
+    }
+}
+
+fn collect_checked_in_vir_type(ty: &VirType, map: &mut BTreeMap<String, (VirType, bool)>) {
+    match ty {
+        VirType::Unit | VirType::Bool | VirType::Int(_) | VirType::Struct(_) | VirType::Enum(_) => {
+        }
+        VirType::Tuple(elems) => {
+            for e in elems {
+                collect_checked_in_vir_type(e, map);
+            }
+        }
+        VirType::Option(inner) | VirType::List(inner) => {
+            collect_checked_in_vir_type(inner, map);
+        }
+        VirType::Map(k, v) => {
+            collect_checked_in_vir_type(k, map);
+            collect_checked_in_vir_type(v, map);
+        }
+        VirType::Checked { inner, pred_fn } => {
+            record_checked_pred(map, pred_fn, inner, false);
+            collect_checked_in_vir_type(inner, map);
+        }
+    }
+}
+
+fn collect_checked_in_vir_stmt(stmt: &VirStmt, acc: &mut BTreeMap<String, (VirType, bool)>) {
+    match stmt {
+        VirStmt::Let { ty, value, .. } => {
+            collect_checked_in_vir_type(ty, acc);
+            collect_checked_in_vir_expr(value, acc);
+        }
+        VirStmt::Assign { value, .. } | VirStmt::Expr(value) => {
+            collect_checked_in_vir_expr(value, acc);
+        }
+        VirStmt::MapSet { key, val, .. } => {
+            collect_checked_in_vir_expr(key, acc);
+            collect_checked_in_vir_expr(val, acc);
+        }
+        VirStmt::MapRemove { key, .. } => collect_checked_in_vir_expr(key, acc),
+        VirStmt::ListPush { elem, .. } => collect_checked_in_vir_expr(elem, acc),
+        VirStmt::ForList { list, body, .. } => {
+            collect_checked_in_vir_expr(list, acc);
+            for s in body {
+                collect_checked_in_vir_stmt(s, acc);
+            }
+        }
+        VirStmt::ForMap { map, body, .. } => {
+            collect_checked_in_vir_expr(map, acc);
+            for s in body {
+                collect_checked_in_vir_stmt(s, acc);
+            }
+        }
+        VirStmt::Break | VirStmt::Continue => {}
+    }
+}
+
+fn collect_checked_in_vir_expr(expr: &VirExpr, acc: &mut BTreeMap<String, (VirType, bool)>) {
+    match expr {
+        VirExpr::Unit
+        | VirExpr::BoolLit(_)
+        | VirExpr::IntLit(_)
+        | VirExpr::U64Lit(_)
+        | VirExpr::I64Lit(_)
+        | VirExpr::I128Lit(_)
+        | VirExpr::Var(_)
+        | VirExpr::OldBase(_) => {}
+        VirExpr::OptionNone { elem_ty } => collect_checked_in_vir_type(elem_ty, acc),
+        VirExpr::OptionSome(inner)
+        | VirExpr::TupleProj { tuple: inner, .. }
+        | VirExpr::FieldAccess { base: inner, .. }
+        | VirExpr::Return(inner) => collect_checked_in_vir_expr(inner, acc),
+        VirExpr::Unary {
+            operand_ty,
+            expr: inner,
+            ..
+        } => {
+            collect_checked_in_vir_type(operand_ty, acc);
+            collect_checked_in_vir_expr(inner, acc);
+        }
+        VirExpr::Binary {
+            operand_ty,
+            lhs,
+            rhs,
+            ..
+        } => {
+            collect_checked_in_vir_type(operand_ty, acc);
+            collect_checked_in_vir_expr(lhs, acc);
+            collect_checked_in_vir_expr(rhs, acc);
+        }
+        VirExpr::TupleLit(items) => {
+            for it in items {
+                collect_checked_in_vir_expr(it, acc);
+            }
+        }
+        VirExpr::ListLit { elem_ty, items } => {
+            collect_checked_in_vir_type(elem_ty, acc);
+            for it in items {
+                collect_checked_in_vir_expr(it, acc);
+            }
+        }
+        VirExpr::MapLit {
+            key_ty,
+            val_ty,
+            entries,
+        } => {
+            collect_checked_in_vir_type(key_ty, acc);
+            collect_checked_in_vir_type(val_ty, acc);
+            for (k, v) in entries {
+                collect_checked_in_vir_expr(k, acc);
+                collect_checked_in_vir_expr(v, acc);
+            }
+        }
+        VirExpr::StructLit { fields, .. } => {
+            for (_, v) in fields {
+                collect_checked_in_vir_expr(v, acc);
+            }
+        }
+        VirExpr::EnumVariant { payload, .. } => {
+            if let Some(p) = payload {
+                collect_checked_in_vir_expr(p, acc);
+            }
+        }
+        VirExpr::Call { args, .. } => {
+            for a in args {
+                collect_checked_in_vir_expr(&a.expr, acc);
+            }
+        }
+        VirExpr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            collect_checked_in_vir_expr(cond, acc);
+            collect_checked_in_vir_expr(then_branch, acc);
+            if let Some(eb) = else_branch {
+                collect_checked_in_vir_expr(eb, acc);
+            }
+        }
+        VirExpr::Match { scrutinee, arms } => {
+            collect_checked_in_vir_expr(scrutinee, acc);
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    collect_checked_in_vir_expr(g, acc);
+                }
+                collect_checked_in_vir_expr(&arm.body, acc);
+            }
+        }
+        VirExpr::Block { stmts, tail } => {
+            for s in stmts {
+                collect_checked_in_vir_stmt(s, acc);
+            }
+            if let Some(t) = tail {
+                collect_checked_in_vir_expr(t, acc);
+            }
+        }
+        VirExpr::ContainerOp(op) => match op {
+            VirContainerOp::ListConcat { lhs, rhs } => {
+                collect_checked_in_vir_expr(lhs, acc);
+                collect_checked_in_vir_expr(rhs, acc);
+            }
+            VirContainerOp::ListLen(a)
+            | VirContainerOp::ListIsEmpty(a)
+            | VirContainerOp::ListSumInt(a)
+            | VirContainerOp::MapLen(a)
+            | VirContainerOp::MapIsEmpty(a)
+            | VirContainerOp::MapKeys(a)
+            | VirContainerOp::MapValues(a) => collect_checked_in_vir_expr(a, acc),
+            VirContainerOp::ListGet { list: a, index: b }
+            | VirContainerOp::ListContains { list: a, elem: b }
+            | VirContainerOp::ListPush { list: a, elem: b }
+            | VirContainerOp::MapContains { map: a, key: b }
+            | VirContainerOp::MapGet { map: a, key: b }
+            | VirContainerOp::MapRemove { map: a, key: b } => {
+                collect_checked_in_vir_expr(a, acc);
+                collect_checked_in_vir_expr(b, acc);
+            }
+            VirContainerOp::MapInsert { map, key, val } => {
+                collect_checked_in_vir_expr(map, acc);
+                collect_checked_in_vir_expr(key, acc);
+                collect_checked_in_vir_expr(val, acc);
+            }
+            VirContainerOp::ListMap {
+                list,
+                param_ty,
+                body,
+                ..
+            }
+            | VirContainerOp::ListFilter {
+                list,
+                param_ty,
+                body,
+                ..
+            } => {
+                collect_checked_in_vir_expr(list, acc);
+                collect_checked_in_vir_type(param_ty, acc);
+                collect_checked_in_vir_expr(body, acc);
+            }
+            VirContainerOp::ListFold {
+                list,
+                init,
+                acc_ty,
+                elem_ty,
+                body,
+                ..
+            } => {
+                collect_checked_in_vir_expr(list, acc);
+                collect_checked_in_vir_expr(init, acc);
+                collect_checked_in_vir_type(acc_ty, acc);
+                collect_checked_in_vir_type(elem_ty, acc);
+                collect_checked_in_vir_expr(body, acc);
+            }
+            VirContainerOp::MapMapValues {
+                map,
+                key_ty,
+                val_ty,
+                body,
+                ..
+            } => {
+                collect_checked_in_vir_expr(map, acc);
+                collect_checked_in_vir_type(key_ty, acc);
+                collect_checked_in_vir_type(val_ty, acc);
+                collect_checked_in_vir_expr(body, acc);
+            }
+        },
+        VirExpr::CheckedCheck {
+            inner_ty,
+            pred_fn,
+            expr: inner,
+        } => {
+            record_checked_pred(acc, pred_fn, inner_ty, true);
+            collect_checked_in_vir_type(inner_ty, acc);
+            collect_checked_in_vir_expr(inner, acc);
+        }
+        VirExpr::CheckedFromProved {
+            inner_ty,
+            pred_fn,
+            expr: inner,
+        }
+        | VirExpr::CheckedValue {
+            inner_ty,
+            pred_fn,
+            expr: inner,
+        } => {
+            record_checked_pred(acc, pred_fn, inner_ty, false);
+            collect_checked_in_vir_type(inner_ty, acc);
+            collect_checked_in_vir_expr(inner, acc);
+        }
     }
 }
 
@@ -2686,7 +3257,10 @@ fn collect_mutated_vars_expr(expr: &VirExpr, out: &mut BTreeSet<String>) {
         | VirExpr::TupleProj { tuple: inner, .. }
         | VirExpr::OptionSome(inner)
         | VirExpr::FieldAccess { base: inner, .. }
-        | VirExpr::Return(inner) => collect_mutated_vars_expr(inner, out),
+        | VirExpr::Return(inner)
+        | VirExpr::CheckedCheck { expr: inner, .. }
+        | VirExpr::CheckedFromProved { expr: inner, .. }
+        | VirExpr::CheckedValue { expr: inner, .. } => collect_mutated_vars_expr(inner, out),
         VirExpr::Binary { lhs, rhs, .. } => {
             collect_mutated_vars_expr(lhs, out);
             collect_mutated_vars_expr(rhs, out);
@@ -2847,7 +3421,10 @@ fn expr_mentions_var(expr: &VirExpr, var: &str) -> bool {
         | VirExpr::TupleProj { tuple: inner, .. }
         | VirExpr::OptionSome(inner)
         | VirExpr::FieldAccess { base: inner, .. }
-        | VirExpr::Return(inner) => expr_mentions_var(inner, var),
+        | VirExpr::Return(inner)
+        | VirExpr::CheckedCheck { expr: inner, .. }
+        | VirExpr::CheckedFromProved { expr: inner, .. }
+        | VirExpr::CheckedValue { expr: inner, .. } => expr_mentions_var(inner, var),
         VirExpr::Binary { lhs, rhs, .. } => {
             expr_mentions_var(lhs, var) || expr_mentions_var(rhs, var)
         }
@@ -5860,5 +6437,591 @@ fn main() {
         });
         assert_eq!(run.exit_code, 0, "stderr:\n{}", run.stderr);
         assert!(run.stdout.contains("STAGED_ALL_OPS_PASSED"));
+    }
+
+    fn build_checked_codegen_test_module() -> VirModule {
+        let int_list_ty = VirType::List(Box::new(VirType::big_int()));
+        let checked_u64_ty = VirType::Checked {
+            inner: Box::new(VirType::u64()),
+            pred_fn: "is_nonzero_u64".to_string(),
+        };
+        let checked_int_ty = VirType::Checked {
+            inner: Box::new(VirType::big_int()),
+            pred_fn: "is_nonneg".to_string(),
+        };
+        let checked_sorted_ty = VirType::Checked {
+            inner: Box::new(int_list_ty.clone()),
+            pred_fn: "is_sorted".to_string(),
+        };
+        let checked_ledger_ty = VirType::Checked {
+            inner: Box::new(ledger_ty()),
+            pred_fn: "nonnegative_ledger".to_string(),
+        };
+
+        // 1. Predicate: `is_nonzero_u64(x: u64) -> bool` (ByVal Copy scalar)
+        let is_nonzero_u64_fn = VirFn {
+            is_pub: true,
+            name: "is_nonzero_u64".to_string(),
+            params: vec![VirParam {
+                name: "x".to_string(),
+                ty: VirType::u64(),
+                mode: VirPassMode::ByVal,
+            }],
+            ret_ty: VirType::Bool,
+            body: VirExpr::Binary {
+                op: VirBinOp::Ne,
+                operand_ty: VirType::u64(),
+                lhs: Box::new(var("x")),
+                rhs: Box::new(VirExpr::U64Lit(0)),
+            },
+        };
+
+        // 2. Predicate: `is_nonneg(x: &Int) -> bool` (ByRef BigInt)
+        let is_nonneg_fn = VirFn {
+            is_pub: true,
+            name: "is_nonneg".to_string(),
+            params: vec![VirParam {
+                name: "x".to_string(),
+                ty: VirType::big_int(),
+                mode: VirPassMode::ByRef,
+            }],
+            ret_ty: VirType::Bool,
+            body: VirExpr::Binary {
+                op: VirBinOp::Ge,
+                operand_ty: VirType::big_int(),
+                lhs: Box::new(var("x")),
+                rhs: Box::new(VirExpr::IntLit("0".to_string())),
+            },
+        };
+
+        // 3. Predicate: `is_sorted(xs: &Vec<Int>) -> bool` (ByRef Vec)
+        let is_sorted_fn = VirFn {
+            is_pub: true,
+            name: "is_sorted".to_string(),
+            params: vec![VirParam {
+                name: "xs".to_string(),
+                ty: int_list_ty.clone(),
+                mode: VirPassMode::ByRef,
+            }],
+            ret_ty: VirType::Bool,
+            body: VirExpr::Block {
+                stmts: vec![
+                    VirStmt::Let {
+                        name: "i".to_string(),
+                        mutable: true,
+                        ty: VirType::big_int(),
+                        value: VirExpr::IntLit("0".to_string()),
+                    },
+                    VirStmt::ForList {
+                        elem_pat: VirPattern::Wildcard,
+                        list: var("xs"),
+                        body: vec![
+                            VirStmt::Expr(VirExpr::If {
+                                cond: Box::new(VirExpr::Binary {
+                                    op: VirBinOp::Lt,
+                                    operand_ty: VirType::big_int(),
+                                    lhs: Box::new(VirExpr::Binary {
+                                        op: VirBinOp::Add,
+                                        operand_ty: VirType::big_int(),
+                                        lhs: Box::new(var("i")),
+                                        rhs: Box::new(VirExpr::IntLit("1".to_string())),
+                                    }),
+                                    rhs: Box::new(VirExpr::ContainerOp(VirContainerOp::ListLen(
+                                        Box::new(var("xs")),
+                                    ))),
+                                }),
+                                then_branch: Box::new(VirExpr::Match {
+                                    scrutinee: Box::new(VirExpr::TupleLit(vec![
+                                        VirExpr::ContainerOp(VirContainerOp::ListGet {
+                                            list: Box::new(var("xs")),
+                                            index: Box::new(var("i")),
+                                        }),
+                                        VirExpr::ContainerOp(VirContainerOp::ListGet {
+                                            list: Box::new(var("xs")),
+                                            index: Box::new(VirExpr::Binary {
+                                                op: VirBinOp::Add,
+                                                operand_ty: VirType::big_int(),
+                                                lhs: Box::new(var("i")),
+                                                rhs: Box::new(VirExpr::IntLit("1".to_string())),
+                                            }),
+                                        }),
+                                    ])),
+                                    arms: vec![
+                                        VirMatchArm {
+                                            pattern: VirPattern::Tuple(vec![
+                                                VirPattern::OptionSome(Box::new(VirPattern::Bind(
+                                                    "a".to_string(),
+                                                ))),
+                                                VirPattern::OptionSome(Box::new(VirPattern::Bind(
+                                                    "b".to_string(),
+                                                ))),
+                                            ]),
+                                            guard: Some(VirExpr::Binary {
+                                                op: VirBinOp::Gt,
+                                                operand_ty: VirType::big_int(),
+                                                lhs: Box::new(var("a")),
+                                                rhs: Box::new(var("b")),
+                                            }),
+                                            body: VirExpr::Return(Box::new(VirExpr::BoolLit(
+                                                false,
+                                            ))),
+                                        },
+                                        VirMatchArm {
+                                            pattern: VirPattern::Wildcard,
+                                            guard: None,
+                                            body: VirExpr::Unit,
+                                        },
+                                    ],
+                                }),
+                                else_branch: None,
+                            }),
+                            VirStmt::Assign {
+                                target: "i".to_string(),
+                                value: VirExpr::Binary {
+                                    op: VirBinOp::Add,
+                                    operand_ty: VirType::big_int(),
+                                    lhs: Box::new(var("i")),
+                                    rhs: Box::new(VirExpr::IntLit("1".to_string())),
+                                },
+                            },
+                        ],
+                    },
+                ],
+                tail: Some(Box::new(VirExpr::BoolLit(true))),
+            },
+        };
+
+        // 4. Predicate: `nonnegative_ledger(l: &BTreeMap<u64, Int>) -> bool` (ByRef BTreeMap)
+        let nonneg_ledger_fn = VirFn {
+            is_pub: true,
+            name: "nonnegative_ledger".to_string(),
+            params: vec![VirParam {
+                name: "l".to_string(),
+                ty: ledger_ty(),
+                mode: VirPassMode::ByRef,
+            }],
+            ret_ty: VirType::Bool,
+            body: VirExpr::Block {
+                stmts: vec![
+                    VirStmt::Let {
+                        name: "ok".to_string(),
+                        mutable: true,
+                        ty: VirType::Bool,
+                        value: VirExpr::BoolLit(true),
+                    },
+                    VirStmt::ForMap {
+                        key_pat: VirPattern::Wildcard,
+                        val_pat: VirPattern::Bind("b".to_string()),
+                        map: var("l"),
+                        body: vec![VirStmt::Expr(VirExpr::If {
+                            cond: Box::new(VirExpr::Binary {
+                                op: VirBinOp::Lt,
+                                operand_ty: VirType::big_int(),
+                                lhs: Box::new(var("b")),
+                                rhs: Box::new(VirExpr::IntLit("0".to_string())),
+                            }),
+                            then_branch: Box::new(VirExpr::Block {
+                                stmts: vec![
+                                    VirStmt::Assign {
+                                        target: "ok".to_string(),
+                                        value: VirExpr::BoolLit(false),
+                                    },
+                                    VirStmt::Break,
+                                ],
+                                tail: None,
+                            }),
+                            else_branch: None,
+                        })],
+                    },
+                ],
+                tail: Some(Box::new(var("ok"))),
+            },
+        };
+
+        // `head_if_sorted(xs: &Vec<Int>) -> Option<Int>` using `CheckedCheck` + `CheckedValue`
+        let head_if_sorted_fn = VirFn {
+            is_pub: true,
+            name: "head_if_sorted".to_string(),
+            params: vec![VirParam {
+                name: "xs".to_string(),
+                ty: int_list_ty.clone(),
+                mode: VirPassMode::ByRef,
+            }],
+            ret_ty: VirType::Option(Box::new(VirType::big_int())),
+            body: VirExpr::Match {
+                scrutinee: Box::new(VirExpr::CheckedCheck {
+                    inner_ty: int_list_ty.clone(),
+                    pred_fn: "is_sorted".to_string(),
+                    expr: Box::new(var("xs")),
+                }),
+                arms: vec![
+                    VirMatchArm {
+                        pattern: VirPattern::OptionSome(Box::new(VirPattern::Bind(
+                            "s".to_string(),
+                        ))),
+                        guard: None,
+                        body: VirExpr::ContainerOp(VirContainerOp::ListGet {
+                            list: Box::new(VirExpr::CheckedValue {
+                                inner_ty: int_list_ty.clone(),
+                                pred_fn: "is_sorted".to_string(),
+                                expr: Box::new(var("s")),
+                            }),
+                            index: Box::new(VirExpr::IntLit("0".to_string())),
+                        }),
+                    },
+                    VirMatchArm {
+                        pattern: VirPattern::OptionNone,
+                        guard: None,
+                        body: VirExpr::OptionNone {
+                            elem_ty: VirType::big_int(),
+                        },
+                    },
+                ],
+            },
+        };
+
+        // `clamp_nonneg(x: &Int) -> Checked<Int, is_nonneg>` using zero-overhead `CheckedFromProved`
+        let clamp_nonneg_fn = VirFn {
+            is_pub: true,
+            name: "clamp_nonneg".to_string(),
+            params: vec![VirParam {
+                name: "x".to_string(),
+                ty: VirType::big_int(),
+                mode: VirPassMode::ByRef,
+            }],
+            ret_ty: checked_int_ty.clone(),
+            body: VirExpr::If {
+                cond: Box::new(VirExpr::Binary {
+                    op: VirBinOp::Ge,
+                    operand_ty: VirType::big_int(),
+                    lhs: Box::new(var("x")),
+                    rhs: Box::new(VirExpr::IntLit("0".to_string())),
+                }),
+                then_branch: Box::new(VirExpr::CheckedFromProved {
+                    inner_ty: VirType::big_int(),
+                    pred_fn: "is_nonneg".to_string(),
+                    expr: Box::new(var("x")),
+                }),
+                else_branch: Some(Box::new(VirExpr::CheckedFromProved {
+                    inner_ty: VirType::big_int(),
+                    pred_fn: "is_nonneg".to_string(),
+                    expr: Box::new(VirExpr::IntLit("0".to_string())),
+                })),
+            },
+        };
+
+        // `add_nonneg(a: &Checked<Int, is_nonneg>, b: &Checked<Int, is_nonneg>) -> Checked<Int, is_nonneg>`
+        let add_nonneg_fn = VirFn {
+            is_pub: true,
+            name: "add_nonneg".to_string(),
+            params: vec![
+                VirParam {
+                    name: "a".to_string(),
+                    ty: checked_int_ty.clone(),
+                    mode: VirPassMode::ByRef,
+                },
+                VirParam {
+                    name: "b".to_string(),
+                    ty: checked_int_ty.clone(),
+                    mode: VirPassMode::ByRef,
+                },
+            ],
+            ret_ty: checked_int_ty.clone(),
+            body: VirExpr::CheckedFromProved {
+                inner_ty: VirType::big_int(),
+                pred_fn: "is_nonneg".to_string(),
+                expr: Box::new(VirExpr::Binary {
+                    op: VirBinOp::Add,
+                    operand_ty: VirType::big_int(),
+                    lhs: Box::new(VirExpr::CheckedValue {
+                        inner_ty: VirType::big_int(),
+                        pred_fn: "is_nonneg".to_string(),
+                        expr: Box::new(var("a")),
+                    }),
+                    rhs: Box::new(VirExpr::CheckedValue {
+                        inner_ty: VirType::big_int(),
+                        pred_fn: "is_nonneg".to_string(),
+                        expr: Box::new(var("b")),
+                    }),
+                }),
+            },
+        };
+
+        // `div_u64_by_checked(n: u64, d: Checked<u64, is_nonzero_u64>) -> u64` (ByVal Copy Checked!)
+        let div_u64_fn = VirFn {
+            is_pub: true,
+            name: "div_u64_by_checked".to_string(),
+            params: vec![
+                VirParam {
+                    name: "n".to_string(),
+                    ty: VirType::u64(),
+                    mode: VirPassMode::ByVal,
+                },
+                VirParam {
+                    name: "d".to_string(),
+                    ty: checked_u64_ty.clone(),
+                    mode: VirPassMode::ByVal,
+                },
+            ],
+            ret_ty: VirType::u64(),
+            body: VirExpr::Binary {
+                op: VirBinOp::Div,
+                operand_ty: VirType::u64(),
+                lhs: Box::new(var("n")),
+                rhs: Box::new(VirExpr::CheckedValue {
+                    inner_ty: VirType::u64(),
+                    pred_fn: "is_nonzero_u64".to_string(),
+                    expr: Box::new(var("d")),
+                }),
+            },
+        };
+
+        // `unwrap_sorted_and_ledger` testing owned `.value()` returns for `Vec` and `BTreeMap`
+        let unwrap_containers_fn = VirFn {
+            is_pub: true,
+            name: "unwrap_sorted_and_ledger".to_string(),
+            params: vec![
+                VirParam {
+                    name: "s".to_string(),
+                    ty: checked_sorted_ty,
+                    mode: VirPassMode::ByRef,
+                },
+                VirParam {
+                    name: "l".to_string(),
+                    ty: checked_ledger_ty.clone(),
+                    mode: VirPassMode::ByRef,
+                },
+            ],
+            ret_ty: VirType::Tuple(vec![
+                int_list_ty,
+                ledger_ty(),
+                VirType::Option(Box::new(checked_ledger_ty)),
+            ]),
+            body: VirExpr::TupleLit(vec![
+                VirExpr::CheckedValue {
+                    inner_ty: VirType::List(Box::new(VirType::big_int())),
+                    pred_fn: "is_sorted".to_string(),
+                    expr: Box::new(var("s")),
+                },
+                VirExpr::CheckedValue {
+                    inner_ty: ledger_ty(),
+                    pred_fn: "nonnegative_ledger".to_string(),
+                    expr: Box::new(var("l")),
+                },
+                VirExpr::CheckedCheck {
+                    inner_ty: ledger_ty(),
+                    pred_fn: "nonnegative_ledger".to_string(),
+                    expr: Box::new(VirExpr::CheckedValue {
+                        inner_ty: ledger_ty(),
+                        pred_fn: "nonnegative_ledger".to_string(),
+                        expr: Box::new(var("l")),
+                    }),
+                },
+            ]),
+        };
+
+        VirModule::new(
+            vec![],
+            vec![],
+            vec![
+                is_nonzero_u64_fn,
+                is_nonneg_fn,
+                is_sorted_fn,
+                nonneg_ledger_fn,
+                head_if_sorted_fn,
+                clamp_nonneg_fn,
+                add_nonneg_fn,
+                div_u64_fn,
+                unwrap_containers_fn,
+            ],
+        )
+    }
+
+    #[test]
+    fn emit_compile_and_run_checked_types_and_zero_cost_from_proved_e2e() {
+        assert_eq!(vouch_rt::int(0), vouch_rt::Int::from(0));
+
+        let module = build_checked_codegen_test_module();
+        let rust_src = emit_rust(&module);
+
+        assert!(rust_src.contains("pub mod __vouch_checked"));
+        assert!(rust_src.contains("pub(super) fn __from_proved"));
+        assert!(!rust_src.contains("pub fn from_proved"));
+        assert!(!rust_src.contains("pub value:"));
+
+        // Verify `clamp_nonneg` emits `__from_proved` directly with zero runtime call to `is_nonneg`!
+        let clamp_pos = rust_src
+            .find("pub fn clamp_nonneg")
+            .expect("expected clamp_nonneg in generated Rust");
+        let after_clamp = &rust_src[clamp_pos..];
+        let clamp_end = after_clamp.find("\n}\n").expect("end of clamp_nonneg");
+        let clamp_body = &after_clamp[..clamp_end];
+        assert!(clamp_body.contains("__from_proved"));
+        assert!(
+            !clamp_body.contains("is_nonneg("),
+            "CheckedFromProved must not emit any runtime call to is_nonneg:\n{clamp_body}"
+        );
+
+        let harness = r#"
+#![forbid(unsafe_code)]
+
+use vouch_gen::*;
+use vouch_rt::*;
+
+fn main() {
+    // 1. `Checked::check` on Vec<Int> (`is_sorted`) + `head_if_sorted`
+    assert_eq!(head_if_sorted(&vec![int(4), int(7), int(9)]), Some(int(4)));
+    assert_eq!(head_if_sorted(&vec![int(9), int(2)]), None);
+    assert_eq!(head_if_sorted(&vec![]), None);
+
+    let sorted_ok = __vouch_checked::Checked::<Vec<Int>, __VouchPred_is_sorted>::check(
+        vec![int(1), int(2), int(3)]
+    ).expect("sorted list must pass check");
+    assert_eq!(sorted_ok.value(), &vec![int(1), int(2), int(3)]);
+    assert!(
+        __vouch_checked::Checked::<Vec<Int>, __VouchPred_is_sorted>::check(
+            vec![int(3), int(1)]
+        ).is_none()
+    );
+
+    // 2. `CheckedFromProved` + passing `&Checked<Int, is_nonneg>` across functions
+    let c_pos = clamp_nonneg(&int(15));
+    let c_neg = clamp_nonneg(&int(-99));
+    assert_eq!(c_pos.value(), &int(15));
+    assert_eq!(c_neg.value(), &int(0));
+    let c_sum = add_nonneg(&c_pos, &c_neg);
+    assert_eq!(c_sum.value(), &int(15));
+    assert_eq!(c_sum.clone().into_value(), int(15));
+
+    // 3. `Checked<u64, is_nonzero_u64>` implements `Copy` and passes `ByVal`!
+    assert!(
+        __vouch_checked::Checked::<u64, __VouchPred_is_nonzero_u64>::check(0u64).is_none()
+    );
+    let nz = __vouch_checked::Checked::<u64, __VouchPred_is_nonzero_u64>::check(5u64)
+        .expect("5u64 is nonzero");
+    // Use `nz` twice by value WITHOUT `.clone()` to prove `Checked<u64, P>: Copy`!
+    assert_eq!(div_u64_by_checked(100u64, nz), 20u64);
+    assert_eq!(div_u64_by_checked(35u64, nz), 7u64);
+    assert_eq!(*nz.value(), 5u64);
+
+    // 4. `Checked<BTreeMap<u64, Int>, nonnegative_ledger>`
+    let mut good_m = BTreeMap::new();
+    good_m.insert(1u64, int(10));
+    good_m.insert(2u64, int(0));
+    let checked_m = __vouch_checked::Checked::<BTreeMap<u64, Int>, __VouchPred_nonnegative_ledger>::check(
+        good_m.clone()
+    ).expect("nonnegative map must pass check");
+
+    let mut bad_m = good_m.clone();
+    bad_m.insert(3u64, int(-1));
+    assert!(
+        __vouch_checked::Checked::<BTreeMap<u64, Int>, __VouchPred_nonnegative_ledger>::check(
+            bad_m
+        ).is_none()
+    );
+
+    let (unwrapped_s, unwrapped_m, rechecked_m) = unwrap_sorted_and_ledger(&sorted_ok, &checked_m);
+    assert_eq!(unwrapped_s, vec![int(1), int(2), int(3)]);
+    assert_eq!(unwrapped_m, good_m);
+    assert_eq!(rechecked_m, Some(checked_m));
+
+    println!("CHECKED_CODEGEN_E2E_PASSED");
+}
+"#;
+
+        let run = compile_and_run_rust_harness(&rust_src, harness).unwrap_or_else(|e| {
+            panic!("Checked codegen E2E failed:\n{e}\n--- Source ---\n{rust_src}")
+        });
+        assert_eq!(run.exit_code, 0, "stderr:\n{}", run.stderr);
+        assert!(run.stdout.contains("CHECKED_CODEGEN_E2E_PASSED"));
+    }
+
+    #[test]
+    fn checked_private_field_and_from_proved_encapsulation_rejected_by_rustc() {
+        assert_eq!(vouch_rt::int(0), vouch_rt::Int::from(0));
+
+        let module = build_checked_codegen_test_module();
+        let rust_src = emit_rust(&module);
+
+        // 1. Forging `__vouch_checked::Checked { value: ..., _pred: ... }` directly MUST fail `rustc`!
+        let forge_struct_literal_harness = r#"
+#![forbid(unsafe_code)]
+
+use core::marker::PhantomData;
+use vouch_gen::*;
+use vouch_rt::*;
+
+fn main() {
+    let forged: __vouch_checked::Checked<Int, __VouchPred_is_nonneg> =
+        __vouch_checked::Checked {
+            value: int(-42),
+            _pred: PhantomData,
+        };
+    let _ = forged.value();
+}
+"#;
+        match compile_and_run_rust_harness(&rust_src, forge_struct_literal_harness) {
+            Err(RustCompileError::CompileFailed { stage, stderr, .. }) => {
+                assert_eq!(stage, "harness compilation");
+                assert!(
+                    stderr.contains("private"),
+                    "expected privacy error on struct literal forgery, got:\n{stderr}"
+                );
+            }
+            other => panic!(
+                "expected harness compilation failure for struct literal forgery, got: {other:?}"
+            ),
+        }
+
+        // 2. Calling `pub(super) __vouch_checked::Checked::__from_proved(...)` externally MUST fail `rustc`!
+        let forge_from_proved_harness = r#"
+#![forbid(unsafe_code)]
+
+use vouch_gen::*;
+use vouch_rt::*;
+
+fn main() {
+    let forged = __vouch_checked::Checked::<Int, __VouchPred_is_nonneg>::__from_proved(int(-42));
+    let _ = forged.value();
+}
+"#;
+        match compile_and_run_rust_harness(&rust_src, forge_from_proved_harness) {
+            Err(RustCompileError::CompileFailed { stage, stderr, .. }) => {
+                assert_eq!(stage, "harness compilation");
+                assert!(
+                    stderr.contains("private"),
+                    "expected privacy error on __from_proved call, got:\n{stderr}"
+                );
+            }
+            other => panic!(
+                "expected harness compilation failure for external __from_proved call, got: {other:?}"
+            ),
+        }
+
+        // 3. Mutating `.value` field directly on a valid `Checked` instance MUST fail `rustc`!
+        let mutate_private_field_harness = r#"
+#![forbid(unsafe_code)]
+
+use vouch_gen::*;
+use vouch_rt::*;
+
+fn main() {
+    let mut c = clamp_nonneg(&int(10));
+    c.value = int(-10);
+    let _ = c;
+}
+"#;
+        match compile_and_run_rust_harness(&rust_src, mutate_private_field_harness) {
+            Err(RustCompileError::CompileFailed { stage, stderr, .. }) => {
+                assert_eq!(stage, "harness compilation");
+                assert!(
+                    stderr.contains("private"),
+                    "expected privacy error on private field mutation, got:\n{stderr}"
+                );
+            }
+            other => panic!(
+                "expected harness compilation failure for private field mutation, got: {other:?}"
+            ),
+        }
     }
 }

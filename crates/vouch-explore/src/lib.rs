@@ -58,6 +58,11 @@ pub enum SirValue {
         variant_name: String,
         payload: Option<Box<SirValue>>,
     },
+    Checked {
+        pred_id: FnId,
+        pred_name: String,
+        value: Box<SirValue>,
+    },
 }
 
 impl fmt::Display for SirValue {
@@ -97,6 +102,9 @@ impl fmt::Display for SirValue {
                 payload: None,
                 ..
             } => write!(f, "{variant_name}"),
+            SirValue::Checked {
+                pred_name, value, ..
+            } => write!(f, "Checked<{pred_name}>({value})"),
         }
     }
 }
@@ -154,6 +162,11 @@ impl Serialize for SirValue {
                 payload: None,
                 ..
             } => serializer.serialize_str(variant_name),
+            SirValue::Checked { value, .. } => {
+                let mut m = serializer.serialize_map(Some(1))?;
+                m.serialize_entry("Checked", value)?;
+                m.end()
+            }
         }
     }
 }
@@ -295,7 +308,123 @@ impl SamplingProfile {
                 }
                 out
             }
+            ValType::Option(inner_ty) => {
+                let mut out = vec![SirValue::Option(None)];
+                for v in self.sample_type(module, inner_ty, max_items.saturating_sub(1)) {
+                    if out.len() >= max_items {
+                        break;
+                    }
+                    out.push(SirValue::Option(Some(Box::new(v))));
+                }
+                out
+            }
+            ValType::Tuple(elem_tys) => {
+                if elem_tys.is_empty() {
+                    return vec![SirValue::Tuple(vec![])];
+                }
+                let per_slot = if elem_tys.len() >= 3 { 4 } else { 8 };
+                let mut acc: Vec<Vec<SirValue>> = vec![Vec::new()];
+                for ety in elem_tys {
+                    let evals = self.sample_type(module, ety, per_slot);
+                    if evals.is_empty() {
+                        return vec![];
+                    }
+                    let mut next = Vec::new();
+                    'tup: for prefix in &acc {
+                        for ev in &evals {
+                            if next.len() >= max_items {
+                                break 'tup;
+                            }
+                            let mut row = prefix.clone();
+                            row.push(ev.clone());
+                            next.push(row);
+                        }
+                    }
+                    acc = next;
+                }
+                acc.into_iter().map(SirValue::Tuple).collect()
+            }
+            ValType::Checked {
+                inner,
+                pred_id,
+                pred_name,
+            } => {
+                if max_items == 0 {
+                    return vec![];
+                }
+                let inner_cap = max_items.saturating_mul(8).max(32);
+                let fuel = SearchBudget::default().fuel_per_eval;
+                let resolved_pred_id = module
+                    .function(*pred_id)
+                    .or_else(|| module.find_function(pred_name))
+                    .map_or(*pred_id, |f| f.id);
+                let mut out = Vec::new();
+                for cand in self.sample_type(module, inner, inner_cap) {
+                    if eval_checked_predicate(module, resolved_pred_id, pred_name, &cand, fuel) {
+                        out.push(SirValue::Checked {
+                            pred_id: resolved_pred_id,
+                            pred_name: pred_name.clone(),
+                            value: Box::new(cand),
+                        });
+                        if out.len() >= max_items {
+                            break;
+                        }
+                    }
+                }
+                out
+            }
             _ => vec![],
+        }
+    }
+
+    /// Build a bounded `InputDomainSpec::ExplicitPoints` over `params` by sampling each
+    /// parameter's `ValType` (including `ValType::Checked`, filtering by predicate `P`).
+    pub fn sample_input_domain(
+        &self,
+        module: &SirModule,
+        params: &[vouch_sir::SirParam],
+        max_points: usize,
+    ) -> InputDomainSpec {
+        let param_names: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
+        if params.is_empty() {
+            return InputDomainSpec::ExplicitPoints {
+                param_names,
+                points: vec![vec![]],
+                display: "1 sampled point(s)".to_string(),
+            };
+        }
+        let per_slot = if params.len() >= 4 {
+            4
+        } else if params.len() >= 2 {
+            16
+        } else {
+            max_points
+        };
+        let mut acc: Vec<Vec<SirValue>> = vec![Vec::new()];
+        for p in params {
+            let pvals = self.sample_type(module, &p.ty, per_slot);
+            if pvals.is_empty() {
+                acc.clear();
+                break;
+            }
+            let mut next = Vec::new();
+            'outer: for prefix in &acc {
+                for v in &pvals {
+                    if next.len() >= max_points {
+                        break 'outer;
+                    }
+                    let mut row = prefix.clone();
+                    row.push(v.clone());
+                    next.push(row);
+                }
+            }
+            acc = next;
+        }
+        let display = format!("{} sampled point(s)", acc.len());
+        InputDomainSpec::ExplicitPoints {
+            param_names,
+            points: acc,
+            display,
         }
     }
 }
@@ -731,6 +860,32 @@ fn evaluate_function_stateful_with_fuel(
         inout_after_by_id,
         steps_used: start_fuel - *fuel,
     })
+}
+
+/// Evaluate a `Checked<T, P>` predicate function on `candidate` with a fresh `fuel_per_eval`
+/// step budget, returning `true` iff evaluation succeeds with `SirValue::Bool(true)`.
+pub(crate) fn eval_checked_predicate(
+    module: &SirModule,
+    pred_id: FnId,
+    pred_name: &str,
+    candidate: &SirValue,
+    fuel_per_eval: u64,
+) -> bool {
+    let Some(func) = module
+        .function(pred_id)
+        .or_else(|| module.find_function(pred_name))
+    else {
+        return false;
+    };
+    matches!(
+        evaluate_function(
+            module,
+            func.id,
+            std::slice::from_ref(candidate),
+            fuel_per_eval
+        ),
+        Ok((SirValue::Bool(true), _))
+    )
 }
 
 /// Evaluate a `SirFunction` on closed arguments using the independent imperative SIR interpreter.
@@ -1714,6 +1869,107 @@ fn eval_expr_imp(
             restore_block_scope(env, &outer_snapshot, &block_declared);
             Ok(out)
         }
+        TypedExprKind::CheckedCheck {
+            pred_id,
+            pred_name,
+            expr: inner,
+            ..
+        } => {
+            let v = match eval_expr_imp(module, inner, env, fuel, limit, contract_override)? {
+                Control::Val(v) => v,
+                ret @ Control::Return(_) => return Ok(ret),
+                Control::Void => unreachable!(),
+            };
+            let pred_ok =
+                eval_checked_pred_imp(module, *pred_id, pred_name, &v, fuel, limit, expr.span)?;
+            if pred_ok {
+                Ok(Control::Val(SirValue::Option(Some(Box::new(
+                    SirValue::Checked {
+                        pred_id: *pred_id,
+                        pred_name: pred_name.clone(),
+                        value: Box::new(v),
+                    },
+                )))))
+            } else {
+                Ok(Control::Val(SirValue::Option(None)))
+            }
+        }
+        TypedExprKind::CheckedFromProved {
+            pred_id,
+            pred_name,
+            expr: inner,
+            ..
+        } => {
+            let v = match eval_expr_imp(module, inner, env, fuel, limit, contract_override)? {
+                Control::Val(v) => v,
+                ret @ Control::Return(_) => return Ok(ret),
+                Control::Void => unreachable!(),
+            };
+            let pred_ok =
+                eval_checked_pred_imp(module, *pred_id, pred_name, &v, fuel, limit, expr.span)?;
+            if !pred_ok {
+                return Err(SirEvalError::DomainError {
+                    op: "checked_from_proved",
+                    message: format!("Checked::from_proved predicate '{pred_name}' violated"),
+                    span: expr.span,
+                });
+            }
+            Ok(Control::Val(SirValue::Checked {
+                pred_id: *pred_id,
+                pred_name: pred_name.clone(),
+                value: Box::new(v),
+            }))
+        }
+        TypedExprKind::CheckedValue { expr: inner, .. } => {
+            match eval_expr_imp(module, inner, env, fuel, limit, contract_override)? {
+                Control::Val(SirValue::Checked { value, .. }) => Ok(Control::Val(*value)),
+                ret @ Control::Return(_) => Ok(ret),
+                _ => Err(SirEvalError::InternalError {
+                    message: "Checked::value() receiver did not evaluate to Checked".to_string(),
+                    span: expr.span,
+                }),
+            }
+        }
+    }
+}
+
+fn eval_checked_pred_imp(
+    module: &SirModule,
+    pred_id: FnId,
+    pred_name: &str,
+    candidate: &SirValue,
+    fuel: &mut u64,
+    limit: u64,
+    span: Span,
+) -> Result<bool, SirEvalError> {
+    let pred_fn = module
+        .function(pred_id)
+        .or_else(|| module.find_function(pred_name))
+        .ok_or_else(|| SirEvalError::InternalError {
+            message: format!("unknown Checked predicate '{pred_name}' ({})", pred_id.0),
+            span,
+        })?;
+    if pred_fn.params.len() != 1 {
+        return Err(SirEvalError::InternalError {
+            message: format!(
+                "Checked predicate '{}' expects 1 parameter, got {}",
+                pred_fn.name,
+                pred_fn.params.len()
+            ),
+            span,
+        });
+    }
+    let mut pred_env = BTreeMap::new();
+    pred_env.insert(pred_fn.params[0].id, candidate.clone());
+    match eval_expr_imp(module, &pred_fn.body, &mut pred_env, fuel, limit, None)? {
+        Control::Val(SirValue::Bool(b)) | Control::Return(SirValue::Bool(b)) => Ok(b),
+        _ => Err(SirEvalError::InternalError {
+            message: format!(
+                "Checked predicate '{}' did not evaluate to Bool",
+                pred_fn.name
+            ),
+            span,
+        }),
     }
 }
 
@@ -3961,6 +4217,18 @@ fn sir_values_structurally_equal(a: &SirValue, b: &SirValue) -> bool {
                     _ => false,
                 }
         }
+        (
+            SirValue::Checked {
+                pred_name: px,
+                value: vx,
+                ..
+            },
+            SirValue::Checked {
+                pred_name: py,
+                value: vy,
+                ..
+            },
+        ) => px == py && sir_values_structurally_equal(vx, vy),
         _ => false,
     }
 }
@@ -4029,6 +4297,20 @@ pub(crate) fn remap_sir_value_for_module(val: &SirValue, target_mod: &SirModule)
                 payload: payload
                     .as_ref()
                     .map(|p| Box::new(remap_sir_value_for_module(p, target_mod))),
+            }
+        }
+        SirValue::Checked {
+            pred_id,
+            pred_name,
+            value,
+        } => {
+            let new_pred_id = target_mod
+                .find_function(pred_name)
+                .map_or(*pred_id, |f| f.id);
+            SirValue::Checked {
+                pred_id: new_pred_id,
+                pred_name: pred_name.clone(),
+                value: Box::new(remap_sir_value_for_module(value, target_mod)),
             }
         }
     }

@@ -236,38 +236,45 @@ impl std::error::Error for VirLowerError {}
 /// private `<name>__raw` implementation plus a `VirWitnessWrapper` (and deduplicated private
 /// `<fn>__staged` variants for `inout` fallbacks and reachable `inout` helpers).
 pub fn lower_sir_to_vir(module: &SirModule) -> Result<VirModule, VirLowerError> {
-    let structs: Vec<VirStructDecl> = module
-        .structs
-        .iter()
-        .map(|s| VirStructDecl {
-            is_pub: s.vis == Visibility::Public,
-            name: s.name.clone(),
-            fields: s
-                .fields
-                .iter()
-                .map(|(fname, fty)| (fname.clone(), lower_type(fty)))
-                .collect(),
-        })
-        .collect();
-
-    let enums: Vec<VirEnumDecl> = module
-        .enums
-        .iter()
-        .map(|e| VirEnumDecl {
-            is_pub: e.vis == Visibility::Public,
-            name: e.name.clone(),
-            variants: e
-                .variants
-                .iter()
-                .map(|(vname, payload)| (vname.clone(), payload.as_ref().map(lower_type)))
-                .collect(),
-        })
-        .collect();
-
     let (fn_names, mut used_fn_names) = build_fn_name_table(&module.functions);
-    let fn_param_modes = build_fn_param_mode_table(&module.functions);
     let fn_by_id: BTreeMap<FnId, &SirFunction> =
         module.functions.iter().map(|f| (f.id, f)).collect();
+
+    // Collect and validate reachability of every `Checked<T, P>` predicate across types,
+    // signatures, statements, expressions, and `via` adapters.
+    let reachable_checked_preds = validate_and_collect_checked_preds(module, &fn_by_id)?;
+
+    let mut structs = Vec::with_capacity(module.structs.len());
+    for s in &module.structs {
+        let mut fields = Vec::with_capacity(s.fields.len());
+        for (fname, fty) in &s.fields {
+            fields.push((fname.clone(), lower_type(fty, &fn_names, &s.name)?));
+        }
+        structs.push(VirStructDecl {
+            is_pub: s.vis == Visibility::Public,
+            name: s.name.clone(),
+            fields,
+        });
+    }
+
+    let mut enums = Vec::with_capacity(module.enums.len());
+    for e in &module.enums {
+        let mut variants = Vec::with_capacity(e.variants.len());
+        for (vname, payload) in &e.variants {
+            let lowered_payload = match payload {
+                Some(pty) => Some(lower_type(pty, &fn_names, &e.name)?),
+                None => None,
+            };
+            variants.push((vname.clone(), lowered_payload));
+        }
+        enums.push(VirEnumDecl {
+            is_pub: e.vis == Visibility::Public,
+            name: e.name.clone(),
+            variants,
+        });
+    }
+
+    let fn_param_modes = build_fn_param_mode_table(&module.functions, &fn_names)?;
 
     // Pre-allocate private `<name>__raw` names for every `@verify`-annotated function.
     let mut raw_fn_names: BTreeMap<FnId, String> = BTreeMap::new();
@@ -373,7 +380,7 @@ pub fn lower_sir_to_vir(module: &SirModule) -> Result<VirModule, VirLowerError> 
                 is_pub: func.vis == Visibility::Public,
                 name: vir_name.clone(),
                 params: public_params,
-                ret_ty: lower_type(&func.ret_ty),
+                ret_ty: lower_type(&func.ret_ty, &fn_names, vir_name)?,
                 raw_fn_name: raw_name,
                 fallback_fn_name,
                 fallback_staged_fn_name,
@@ -429,29 +436,583 @@ pub fn lower_sir_to_vir(module: &SirModule) -> Result<VirModule, VirLowerError> 
         functions.push(staged_vir_fn);
     }
 
+    // Ensure every reachable `Checked<T, P>` predicate function has a direct executable entry
+    // in `functions` (or `wrappers`) under its canonical VIR name.
+    for pred_id in reachable_checked_preds {
+        let expected_name = &fn_names[&pred_id];
+        let present = functions.iter().any(|f| &f.name == expected_name)
+            || wrappers.iter().any(|w| &w.name == expected_name);
+        if !present {
+            let pred_fn = fn_by_id[&pred_id];
+            let mut lowerer = FnLowerer {
+                module,
+                fn_by_id: &fn_by_id,
+                fn_names: &fn_names,
+                fn_param_modes: &fn_param_modes,
+                current_fn_id: Some(pred_id),
+                fn_name: expected_name.clone(),
+                self_raw_name: None,
+                staged_locals: BTreeMap::new(),
+                old_local_to_param_name: BTreeMap::new(),
+                staged_registry: None,
+                local_names: BTreeMap::new(),
+                used_names: BTreeSet::new(),
+                fresh_counter: 0,
+            };
+            functions.push(lowerer.lower_function(pred_fn, expected_name.clone())?);
+        }
+    }
+
     Ok(VirModule::with_wrappers(
         structs, enums, functions, wrappers,
     ))
 }
 
-/// Map a SIR `ValType` to its explicit executable `VirType`.
-fn lower_type(ty: &ValType) -> VirType {
-    match ty {
-        ValType::Bool => VirType::Bool,
-        ValType::Int => VirType::big_int(),
-        ValType::U64 => VirType::u64(),
-        ValType::Tuple(ts) => {
-            if ts.is_empty() {
-                VirType::Unit
-            } else {
-                VirType::Tuple(ts.iter().map(lower_type).collect())
+fn validate_and_collect_checked_preds(
+    module: &SirModule,
+    fn_by_id: &BTreeMap<FnId, &SirFunction>,
+) -> Result<BTreeSet<FnId>, VirLowerError> {
+    let mut raw_refs: Vec<(String, FnId, String)> = Vec::new();
+
+    for s in &module.structs {
+        for (_, fty) in &s.fields {
+            collect_checked_preds_in_type(fty, &s.name, &mut raw_refs);
+        }
+    }
+    for e in &module.enums {
+        for (_, payload) in &e.variants {
+            if let Some(pty) = payload {
+                collect_checked_preds_in_type(pty, &e.name, &mut raw_refs);
             }
         }
-        ValType::Option(inner) => VirType::Option(Box::new(lower_type(inner))),
-        ValType::List(inner) => VirType::List(Box::new(lower_type(inner))),
-        ValType::Map(k, v) => VirType::Map(Box::new(lower_type(k)), Box::new(lower_type(v))),
-        ValType::Struct(_, name) => VirType::Struct(name.clone()),
-        ValType::Enum(_, name) => VirType::Enum(name.clone()),
+    }
+    for f in &module.functions {
+        for p in &f.params {
+            collect_checked_preds_in_type(&p.ty, &f.name, &mut raw_refs);
+        }
+        collect_checked_preds_in_type(&f.ret_ty, &f.name, &mut raw_refs);
+        collect_checked_preds_in_expr(&f.body, &f.name, &mut raw_refs);
+        if let Some(via) = &f.via {
+            for arm in &via.arms {
+                collect_checked_preds_in_pattern(&arm.pattern, &f.name, &mut raw_refs);
+                if let Some(g) = &arm.guard {
+                    collect_checked_preds_in_expr(g, &f.name, &mut raw_refs);
+                }
+                collect_checked_preds_in_expr(&arm.body, &f.name, &mut raw_refs);
+            }
+        }
+    }
+
+    let mut reachable = BTreeSet::new();
+    let mut worklist = VecDeque::new();
+    for (owner, pred_id, pred_name) in raw_refs {
+        if !fn_by_id.contains_key(&pred_id) {
+            return Err(VirLowerError::UnknownFunction {
+                fn_name: owner,
+                callee_id: pred_id,
+                callee_name: pred_name,
+            });
+        }
+        if reachable.insert(pred_id) {
+            worklist.push_back(pred_id);
+        }
+    }
+
+    // Transitively close over any helper functions or nested `Checked` predicates called by `P`.
+    while let Some(fid) = worklist.pop_front() {
+        if let Some(func) = fn_by_id.get(&fid) {
+            let mut nested_callees = Vec::new();
+            collect_callees_and_preds_in_expr(&func.body, &mut nested_callees);
+            for (callee_id, callee_name) in nested_callees {
+                if !fn_by_id.contains_key(&callee_id) {
+                    return Err(VirLowerError::UnknownFunction {
+                        fn_name: func.name.clone(),
+                        callee_id,
+                        callee_name,
+                    });
+                }
+                if reachable.insert(callee_id) {
+                    worklist.push_back(callee_id);
+                }
+            }
+        }
+    }
+
+    Ok(reachable)
+}
+
+fn collect_checked_preds_in_type(ty: &ValType, owner: &str, out: &mut Vec<(String, FnId, String)>) {
+    match ty {
+        ValType::Bool
+        | ValType::Int
+        | ValType::U64
+        | ValType::Struct(_, _)
+        | ValType::Enum(_, _) => {}
+        ValType::Tuple(ts) => {
+            for t in ts {
+                collect_checked_preds_in_type(t, owner, out);
+            }
+        }
+        ValType::Option(inner) | ValType::List(inner) => {
+            collect_checked_preds_in_type(inner, owner, out);
+        }
+        ValType::Map(k, v) => {
+            collect_checked_preds_in_type(k, owner, out);
+            collect_checked_preds_in_type(v, owner, out);
+        }
+        ValType::Checked {
+            inner,
+            pred_id,
+            pred_name,
+        } => {
+            out.push((owner.to_string(), *pred_id, pred_name.clone()));
+            collect_checked_preds_in_type(inner, owner, out);
+        }
+    }
+}
+
+fn collect_checked_preds_in_pattern(
+    pat: &TypedPattern,
+    owner: &str,
+    out: &mut Vec<(String, FnId, String)>,
+) {
+    match pat {
+        TypedPattern::Wildcard(_)
+        | TypedPattern::BoolLit(_, _)
+        | TypedPattern::IntLit(_, _)
+        | TypedPattern::U64Lit(_, _)
+        | TypedPattern::OptionNone(_) => {}
+        TypedPattern::Bind { ty, .. } => collect_checked_preds_in_type(ty, owner, out),
+        TypedPattern::Tuple(ps, _) => {
+            for p in ps {
+                collect_checked_preds_in_pattern(p, owner, out);
+            }
+        }
+        TypedPattern::OptionSome(inner, _) => collect_checked_preds_in_pattern(inner, owner, out),
+        TypedPattern::EnumVariant { payload, .. } => {
+            if let Some(p) = payload {
+                collect_checked_preds_in_pattern(p, owner, out);
+            }
+        }
+    }
+}
+
+fn collect_checked_preds_in_stmt(
+    stmt: &TypedStmt,
+    owner: &str,
+    out: &mut Vec<(String, FnId, String)>,
+) {
+    match stmt {
+        TypedStmt::Let { ty, value, .. } => {
+            collect_checked_preds_in_type(ty, owner, out);
+            collect_checked_preds_in_expr(value, owner, out);
+        }
+        TypedStmt::Assign { value, .. } | TypedStmt::Expr { expr: value, .. } => {
+            collect_checked_preds_in_expr(value, owner, out);
+        }
+        TypedStmt::For {
+            pattern,
+            elem_ty,
+            iter,
+            body,
+            ..
+        } => {
+            collect_checked_preds_in_pattern(pattern, owner, out);
+            collect_checked_preds_in_type(elem_ty, owner, out);
+            collect_checked_preds_in_expr(iter, owner, out);
+            for s in body {
+                collect_checked_preds_in_stmt(s, owner, out);
+            }
+        }
+    }
+}
+
+fn collect_checked_preds_in_expr(
+    expr: &TypedExpr,
+    owner: &str,
+    out: &mut Vec<(String, FnId, String)>,
+) {
+    if let Some(ty) = &expr.ty {
+        collect_checked_preds_in_type(ty, owner, out);
+    }
+    match &expr.kind {
+        TypedExprKind::IntLit(_)
+        | TypedExprKind::U64Lit(_)
+        | TypedExprKind::BoolLit(_)
+        | TypedExprKind::Local { .. } => {}
+        TypedExprKind::OptionNone { elem_ty } => collect_checked_preds_in_type(elem_ty, owner, out),
+        TypedExprKind::OptionSome { elem_ty, value } => {
+            collect_checked_preds_in_type(elem_ty, owner, out);
+            collect_checked_preds_in_expr(value, owner, out);
+        }
+        TypedExprKind::TupleLit(items) | TypedExprKind::StructLit { fields: items, .. } => {
+            for it in items {
+                collect_checked_preds_in_expr(it, owner, out);
+            }
+        }
+        TypedExprKind::ListLit { elem_ty, items } => {
+            collect_checked_preds_in_type(elem_ty, owner, out);
+            for it in items {
+                collect_checked_preds_in_expr(it, owner, out);
+            }
+        }
+        TypedExprKind::MapLit {
+            key_ty,
+            val_ty,
+            entries,
+        } => {
+            collect_checked_preds_in_type(key_ty, owner, out);
+            collect_checked_preds_in_type(val_ty, owner, out);
+            for (k, v) in entries {
+                collect_checked_preds_in_expr(k, owner, out);
+                collect_checked_preds_in_expr(v, owner, out);
+            }
+        }
+        TypedExprKind::TupleProj { tuple: inner, .. }
+        | TypedExprKind::FieldProj { base: inner, .. }
+        | TypedExprKind::Unary { expr: inner, .. }
+        | TypedExprKind::Return { value: inner } => {
+            collect_checked_preds_in_expr(inner, owner, out)
+        }
+        TypedExprKind::EnumLit { payload, .. } => {
+            if let Some(p) = payload {
+                collect_checked_preds_in_expr(p, owner, out);
+            }
+        }
+        TypedExprKind::Binary { lhs, rhs, .. } => {
+            collect_checked_preds_in_expr(lhs, owner, out);
+            collect_checked_preds_in_expr(rhs, owner, out);
+        }
+        TypedExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            collect_checked_preds_in_expr(cond, owner, out);
+            collect_checked_preds_in_expr(then_branch, owner, out);
+            if let Some(eb) = else_branch {
+                collect_checked_preds_in_expr(eb, owner, out);
+            }
+        }
+        TypedExprKind::Match { scrutinee, arms } => {
+            collect_checked_preds_in_expr(scrutinee, owner, out);
+            for arm in arms {
+                collect_checked_preds_in_pattern(&arm.pattern, owner, out);
+                if let Some(g) = &arm.guard {
+                    collect_checked_preds_in_expr(g, owner, out);
+                }
+                collect_checked_preds_in_expr(&arm.body, owner, out);
+            }
+        }
+        TypedExprKind::Call { args, .. } => {
+            for a in args {
+                collect_checked_preds_in_expr(&a.expr, owner, out);
+            }
+        }
+        TypedExprKind::ContainerOp(cop) => match cop {
+            TypedContainerOp::ListLen(a)
+            | TypedContainerOp::ListIsEmpty(a)
+            | TypedContainerOp::ListSumInt(a)
+            | TypedContainerOp::MapLen(a)
+            | TypedContainerOp::MapKeys(a)
+            | TypedContainerOp::MapValues(a) => collect_checked_preds_in_expr(a, owner, out),
+            TypedContainerOp::ListGet { list: a, index: b }
+            | TypedContainerOp::ListContains { list: a, elem: b }
+            | TypedContainerOp::ListPush { list: a, elem: b }
+            | TypedContainerOp::MapContains { map: a, key: b }
+            | TypedContainerOp::MapGet { map: a, key: b }
+            | TypedContainerOp::MapRemove { map: a, key: b } => {
+                collect_checked_preds_in_expr(a, owner, out);
+                collect_checked_preds_in_expr(b, owner, out);
+            }
+            TypedContainerOp::MapInsert { map, key, val } => {
+                collect_checked_preds_in_expr(map, owner, out);
+                collect_checked_preds_in_expr(key, owner, out);
+                collect_checked_preds_in_expr(val, owner, out);
+            }
+            TypedContainerOp::ListMap { list, param, body }
+            | TypedContainerOp::ListFilter { list, param, body } => {
+                collect_checked_preds_in_expr(list, owner, out);
+                collect_checked_preds_in_type(&param.ty, owner, out);
+                collect_checked_preds_in_expr(body, owner, out);
+            }
+            TypedContainerOp::ListFold {
+                list,
+                init,
+                acc_param,
+                elem_param,
+                body,
+            } => {
+                collect_checked_preds_in_expr(list, owner, out);
+                collect_checked_preds_in_expr(init, owner, out);
+                collect_checked_preds_in_type(&acc_param.ty, owner, out);
+                collect_checked_preds_in_type(&elem_param.ty, owner, out);
+                collect_checked_preds_in_expr(body, owner, out);
+            }
+            TypedContainerOp::MapMapValues {
+                map,
+                key_param,
+                val_param,
+                body,
+            } => {
+                collect_checked_preds_in_expr(map, owner, out);
+                collect_checked_preds_in_type(&key_param.ty, owner, out);
+                collect_checked_preds_in_type(&val_param.ty, owner, out);
+                collect_checked_preds_in_expr(body, owner, out);
+            }
+        },
+        TypedExprKind::Quantifier {
+            pattern,
+            elem_ty,
+            coll,
+            body,
+            ..
+        } => {
+            collect_checked_preds_in_pattern(pattern, owner, out);
+            collect_checked_preds_in_type(elem_ty, owner, out);
+            collect_checked_preds_in_expr(coll, owner, out);
+            collect_checked_preds_in_expr(body, owner, out);
+        }
+        TypedExprKind::Block { stmts, tail } => {
+            for s in stmts {
+                collect_checked_preds_in_stmt(s, owner, out);
+            }
+            if let Some(t) = tail {
+                collect_checked_preds_in_expr(t, owner, out);
+            }
+        }
+        TypedExprKind::CheckedCheck {
+            inner_ty,
+            pred_id,
+            pred_name,
+            expr: inner,
+        }
+        | TypedExprKind::CheckedFromProved {
+            inner_ty,
+            pred_id,
+            pred_name,
+            expr: inner,
+        }
+        | TypedExprKind::CheckedValue {
+            inner_ty,
+            pred_id,
+            pred_name,
+            expr: inner,
+        } => {
+            out.push((owner.to_string(), *pred_id, pred_name.clone()));
+            collect_checked_preds_in_type(inner_ty, owner, out);
+            collect_checked_preds_in_expr(inner, owner, out);
+        }
+    }
+}
+
+fn collect_callees_and_preds_in_expr(expr: &TypedExpr, out: &mut Vec<(FnId, String)>) {
+    let mut preds = Vec::new();
+    collect_checked_preds_in_expr(expr, "", &mut preds);
+    for (_, pid, pname) in preds {
+        out.push((pid, pname));
+    }
+    collect_direct_fn_callees_in_expr(expr, out);
+}
+
+fn collect_direct_fn_callees_in_expr(expr: &TypedExpr, out: &mut Vec<(FnId, String)>) {
+    match &expr.kind {
+        TypedExprKind::IntLit(_)
+        | TypedExprKind::U64Lit(_)
+        | TypedExprKind::BoolLit(_)
+        | TypedExprKind::Local { .. }
+        | TypedExprKind::OptionNone { .. } => {}
+        TypedExprKind::TupleLit(items)
+        | TypedExprKind::ListLit { items, .. }
+        | TypedExprKind::StructLit { fields: items, .. } => {
+            for it in items {
+                collect_direct_fn_callees_in_expr(it, out);
+            }
+        }
+        TypedExprKind::MapLit { entries, .. } => {
+            for (k, v) in entries {
+                collect_direct_fn_callees_in_expr(k, out);
+                collect_direct_fn_callees_in_expr(v, out);
+            }
+        }
+        TypedExprKind::TupleProj { tuple: inner, .. }
+        | TypedExprKind::OptionSome { value: inner, .. }
+        | TypedExprKind::FieldProj { base: inner, .. }
+        | TypedExprKind::Unary { expr: inner, .. }
+        | TypedExprKind::Return { value: inner }
+        | TypedExprKind::CheckedCheck { expr: inner, .. }
+        | TypedExprKind::CheckedFromProved { expr: inner, .. }
+        | TypedExprKind::CheckedValue { expr: inner, .. } => {
+            collect_direct_fn_callees_in_expr(inner, out);
+        }
+        TypedExprKind::EnumLit { payload, .. } => {
+            if let Some(p) = payload {
+                collect_direct_fn_callees_in_expr(p, out);
+            }
+        }
+        TypedExprKind::Binary { lhs, rhs, .. } => {
+            collect_direct_fn_callees_in_expr(lhs, out);
+            collect_direct_fn_callees_in_expr(rhs, out);
+        }
+        TypedExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            collect_direct_fn_callees_in_expr(cond, out);
+            collect_direct_fn_callees_in_expr(then_branch, out);
+            if let Some(eb) = else_branch {
+                collect_direct_fn_callees_in_expr(eb, out);
+            }
+        }
+        TypedExprKind::Match { scrutinee, arms } => {
+            collect_direct_fn_callees_in_expr(scrutinee, out);
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    collect_direct_fn_callees_in_expr(g, out);
+                }
+                collect_direct_fn_callees_in_expr(&arm.body, out);
+            }
+        }
+        TypedExprKind::Call {
+            target,
+            callee_name,
+            args,
+            ..
+        } => {
+            if let CallTarget::Function(fid) = target {
+                out.push((*fid, callee_name.clone()));
+            }
+            for a in args {
+                collect_direct_fn_callees_in_expr(&a.expr, out);
+            }
+        }
+        TypedExprKind::ContainerOp(cop) => match cop {
+            TypedContainerOp::ListLen(a)
+            | TypedContainerOp::ListIsEmpty(a)
+            | TypedContainerOp::ListSumInt(a)
+            | TypedContainerOp::MapLen(a)
+            | TypedContainerOp::MapKeys(a)
+            | TypedContainerOp::MapValues(a) => collect_direct_fn_callees_in_expr(a, out),
+            TypedContainerOp::ListGet { list: a, index: b }
+            | TypedContainerOp::ListContains { list: a, elem: b }
+            | TypedContainerOp::ListPush { list: a, elem: b }
+            | TypedContainerOp::MapContains { map: a, key: b }
+            | TypedContainerOp::MapGet { map: a, key: b }
+            | TypedContainerOp::MapRemove { map: a, key: b } => {
+                collect_direct_fn_callees_in_expr(a, out);
+                collect_direct_fn_callees_in_expr(b, out);
+            }
+            TypedContainerOp::MapInsert { map, key, val } => {
+                collect_direct_fn_callees_in_expr(map, out);
+                collect_direct_fn_callees_in_expr(key, out);
+                collect_direct_fn_callees_in_expr(val, out);
+            }
+            TypedContainerOp::ListMap { list, body, .. }
+            | TypedContainerOp::ListFilter { list, body, .. } => {
+                collect_direct_fn_callees_in_expr(list, out);
+                collect_direct_fn_callees_in_expr(body, out);
+            }
+            TypedContainerOp::ListFold {
+                list, init, body, ..
+            } => {
+                collect_direct_fn_callees_in_expr(list, out);
+                collect_direct_fn_callees_in_expr(init, out);
+                collect_direct_fn_callees_in_expr(body, out);
+            }
+            TypedContainerOp::MapMapValues { map, body, .. } => {
+                collect_direct_fn_callees_in_expr(map, out);
+                collect_direct_fn_callees_in_expr(body, out);
+            }
+        },
+        TypedExprKind::Quantifier { coll, body, .. } => {
+            collect_direct_fn_callees_in_expr(coll, out);
+            collect_direct_fn_callees_in_expr(body, out);
+        }
+        TypedExprKind::Block { stmts, tail } => {
+            for s in stmts {
+                match s {
+                    TypedStmt::Let { value, .. }
+                    | TypedStmt::Assign { value, .. }
+                    | TypedStmt::Expr { expr: value, .. } => {
+                        collect_direct_fn_callees_in_expr(value, out);
+                    }
+                    TypedStmt::For { iter, body, .. } => {
+                        collect_direct_fn_callees_in_expr(iter, out);
+                        for bs in body {
+                            let block_expr = TypedExpr {
+                                kind: TypedExprKind::Block {
+                                    stmts: vec![bs.clone()],
+                                    tail: None,
+                                },
+                                ty: None,
+                                diverges: false,
+                                span: iter.span,
+                            };
+                            collect_direct_fn_callees_in_expr(&block_expr, out);
+                        }
+                    }
+                }
+            }
+            if let Some(t) = tail {
+                collect_direct_fn_callees_in_expr(t, out);
+            }
+        }
+    }
+}
+
+/// Map a SIR `ValType` to its explicit executable `VirType`.
+fn lower_type(
+    ty: &ValType,
+    fn_names: &BTreeMap<FnId, String>,
+    owner_name: &str,
+) -> Result<VirType, VirLowerError> {
+    match ty {
+        ValType::Bool => Ok(VirType::Bool),
+        ValType::Int => Ok(VirType::big_int()),
+        ValType::U64 => Ok(VirType::u64()),
+        ValType::Tuple(ts) => {
+            if ts.is_empty() {
+                Ok(VirType::Unit)
+            } else {
+                let mut elems = Vec::with_capacity(ts.len());
+                for t in ts {
+                    elems.push(lower_type(t, fn_names, owner_name)?);
+                }
+                Ok(VirType::Tuple(elems))
+            }
+        }
+        ValType::Option(inner) => Ok(VirType::Option(Box::new(lower_type(
+            inner, fn_names, owner_name,
+        )?))),
+        ValType::List(inner) => Ok(VirType::List(Box::new(lower_type(
+            inner, fn_names, owner_name,
+        )?))),
+        ValType::Map(k, v) => Ok(VirType::Map(
+            Box::new(lower_type(k, fn_names, owner_name)?),
+            Box::new(lower_type(v, fn_names, owner_name)?),
+        )),
+        ValType::Struct(_, name) => Ok(VirType::Struct(name.clone())),
+        ValType::Enum(_, name) => Ok(VirType::Enum(name.clone())),
+        ValType::Checked {
+            inner,
+            pred_id,
+            pred_name,
+        } => {
+            let pred_fn =
+                fn_names
+                    .get(pred_id)
+                    .cloned()
+                    .ok_or_else(|| VirLowerError::UnknownFunction {
+                        fn_name: owner_name.to_string(),
+                        callee_id: *pred_id,
+                        callee_name: pred_name.clone(),
+                    })?;
+            Ok(VirType::Checked {
+                inner: Box::new(lower_type(inner, fn_names, owner_name)?),
+                pred_fn,
+            })
+        }
     }
 }
 
@@ -520,20 +1081,20 @@ fn build_fn_name_table(functions: &[SirFunction]) -> (BTreeMap<FnId, String>, BT
     (table, used)
 }
 
-fn build_fn_param_mode_table(functions: &[SirFunction]) -> BTreeMap<FnId, Vec<VirPassMode>> {
+fn build_fn_param_mode_table(
+    functions: &[SirFunction],
+    fn_names: &BTreeMap<FnId, String>,
+) -> Result<BTreeMap<FnId, Vec<VirPassMode>>, VirLowerError> {
     let mut table = BTreeMap::new();
     for f in functions {
-        let modes = f
-            .params
-            .iter()
-            .map(|p| {
-                let vir_ty = lower_type(&p.ty);
-                param_pass_mode(p.mode, &vir_ty)
-            })
-            .collect();
+        let mut modes = Vec::with_capacity(f.params.len());
+        for p in &f.params {
+            let vir_ty = lower_type(&p.ty, fn_names, &f.name)?;
+            modes.push(param_pass_mode(p.mode, &vir_ty));
+        }
         table.insert(f.id, modes);
     }
-    table
+    Ok(table)
 }
 
 struct StagedRegistry<'a> {
@@ -732,7 +1293,7 @@ impl<'a, 'r> FnLowerer<'a, 'r> {
         let mut staged_params = Vec::new();
 
         for p in &func.params {
-            let vir_ty = lower_type(&p.ty);
+            let vir_ty = self.lower_val_type(&p.ty)?;
             let public_mode = param_pass_mode(p.mode, &vir_ty);
             let effective_mode = if stage_inouts {
                 staged_param_pass_mode(p.mode, &vir_ty)
@@ -763,7 +1324,7 @@ impl<'a, 'r> FnLowerer<'a, 'r> {
             });
         }
 
-        let ret_ty = lower_type(&func.ret_ty);
+        let ret_ty = self.lower_val_type(&func.ret_ty)?;
         let body = self.lower_expr(&func.body)?;
 
         Ok((
@@ -838,6 +1399,21 @@ impl<'a, 'r> FnLowerer<'a, 'r> {
             })
     }
 
+    fn lower_val_type(&self, ty: &ValType) -> Result<VirType, VirLowerError> {
+        lower_type(ty, self.fn_names, &self.fn_name)
+    }
+
+    fn resolve_pred_fn(&self, pred_id: FnId, pred_name: &str) -> Result<String, VirLowerError> {
+        self.fn_names
+            .get(&pred_id)
+            .cloned()
+            .ok_or_else(|| VirLowerError::UnknownFunction {
+                fn_name: self.fn_name.clone(),
+                callee_id: pred_id,
+                callee_name: pred_name.to_string(),
+            })
+    }
+
     fn lower_stmts(&mut self, stmts: &[TypedStmt]) -> Result<Vec<VirStmt>, VirLowerError> {
         let mut out = Vec::with_capacity(stmts.len());
         for s in stmts {
@@ -862,7 +1438,7 @@ impl<'a, 'r> FnLowerer<'a, 'r> {
                 Ok(VirStmt::Let {
                     name: unique,
                     mutable: *mutable,
-                    ty: lower_type(ty),
+                    ty: self.lower_val_type(ty)?,
                     value: vir_value,
                 })
             }
@@ -963,7 +1539,7 @@ impl<'a, 'r> FnLowerer<'a, 'r> {
                             vir_body.push(VirStmt::Let {
                                 name: bound_name,
                                 mutable: false,
-                                ty: lower_type(ty),
+                                ty: self.lower_val_type(ty)?,
                                 value: VirExpr::TupleLit(vec![
                                     VirExpr::Var(k_name.clone()),
                                     VirExpr::Var(v_name.clone()),
@@ -1075,7 +1651,7 @@ impl<'a, 'r> FnLowerer<'a, 'r> {
                 Ok(VirExpr::OptionSome(Box::new(self.lower_expr(value)?)))
             }
             TypedExprKind::OptionNone { elem_ty } => Ok(VirExpr::OptionNone {
-                elem_ty: lower_type(elem_ty),
+                elem_ty: self.lower_val_type(elem_ty)?,
             }),
             TypedExprKind::ListLit { elem_ty, items } => {
                 let mut lowered = Vec::with_capacity(items.len());
@@ -1083,7 +1659,7 @@ impl<'a, 'r> FnLowerer<'a, 'r> {
                     lowered.push(self.lower_expr(item)?);
                 }
                 Ok(VirExpr::ListLit {
-                    elem_ty: lower_type(elem_ty),
+                    elem_ty: self.lower_val_type(elem_ty)?,
                     items: lowered,
                 })
             }
@@ -1097,8 +1673,8 @@ impl<'a, 'r> FnLowerer<'a, 'r> {
                     lowered.push((self.lower_expr(k)?, self.lower_expr(v)?));
                 }
                 Ok(VirExpr::MapLit {
-                    key_ty: lower_type(key_ty),
-                    val_ty: lower_type(val_ty),
+                    key_ty: self.lower_val_type(key_ty)?,
+                    val_ty: self.lower_val_type(val_ty)?,
                     entries: lowered,
                 })
             }
@@ -1177,15 +1753,18 @@ impl<'a, 'r> FnLowerer<'a, 'r> {
                     UnaryOp::Not => VirUnaryOp::Not,
                 };
                 let operand_ty = match inner.ty.as_ref() {
-                    Some(t) => lower_type(t),
+                    Some(t) => self.lower_val_type(t)?,
                     None => match op {
                         UnaryOp::Not => VirType::Bool,
-                        UnaryOp::Neg => expr.ty.as_ref().map(lower_type).ok_or_else(|| {
-                            VirLowerError::MissingExprType {
-                                fn_name: self.fn_name.to_string(),
-                                context: "unary negation operand".to_string(),
+                        UnaryOp::Neg => match expr.ty.as_ref() {
+                            Some(t) => self.lower_val_type(t)?,
+                            None => {
+                                return Err(VirLowerError::MissingExprType {
+                                    fn_name: self.fn_name.to_string(),
+                                    context: "unary negation operand".to_string(),
+                                });
                             }
-                        })?,
+                        },
                     },
                 };
                 Ok(VirExpr::Unary {
@@ -1221,25 +1800,27 @@ impl<'a, 'r> FnLowerer<'a, 'r> {
 
                 let operand_ty = match op {
                     BinOp::And | BinOp::Or => VirType::Bool,
-                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => lhs
-                        .ty
-                        .as_ref()
-                        .or(rhs.ty.as_ref())
-                        .or(expr.ty.as_ref())
-                        .map(lower_type)
-                        .ok_or_else(|| VirLowerError::MissingExprType {
-                            fn_name: self.fn_name.to_string(),
-                            context: format!("binary arithmetic operator `{op:?}`"),
-                        })?,
-                    BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => lhs
-                        .ty
-                        .as_ref()
-                        .or(rhs.ty.as_ref())
-                        .map(lower_type)
-                        .ok_or_else(|| VirLowerError::MissingExprType {
-                            fn_name: self.fn_name.to_string(),
-                            context: format!("binary comparison operator `{op:?}`"),
-                        })?,
+                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
+                        let ty = lhs
+                            .ty
+                            .as_ref()
+                            .or(rhs.ty.as_ref())
+                            .or(expr.ty.as_ref())
+                            .ok_or_else(|| VirLowerError::MissingExprType {
+                                fn_name: self.fn_name.to_string(),
+                                context: format!("binary arithmetic operator `{op:?}`"),
+                            })?;
+                        self.lower_val_type(ty)?
+                    }
+                    BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                        let ty = lhs.ty.as_ref().or(rhs.ty.as_ref()).ok_or_else(|| {
+                            VirLowerError::MissingExprType {
+                                fn_name: self.fn_name.to_string(),
+                                context: format!("binary comparison operator `{op:?}`"),
+                            }
+                        })?;
+                        self.lower_val_type(ty)?
+                    }
                     BinOp::Concat => unreachable!(),
                 };
 
@@ -1372,7 +1953,7 @@ impl<'a, 'r> FnLowerer<'a, 'r> {
 
                         let mut vir_args = Vec::with_capacity(args.len());
                         for (arg, callee_param) in args.iter().zip(callee_fn.params.iter()) {
-                            let vir_ty = lower_type(&callee_param.ty);
+                            let vir_ty = self.lower_val_type(&callee_param.ty)?;
                             let pass_mode = staged_param_pass_mode(callee_param.mode, &vir_ty);
                             vir_args.push(VirCallArg {
                                 is_inout: arg.is_inout,
@@ -1443,6 +2024,36 @@ impl<'a, 'r> FnLowerer<'a, 'r> {
                     tail: vir_tail,
                 })
             }
+            TypedExprKind::CheckedCheck {
+                inner_ty,
+                pred_id,
+                pred_name,
+                expr: inner,
+            } => Ok(VirExpr::CheckedCheck {
+                inner_ty: self.lower_val_type(inner_ty)?,
+                pred_fn: self.resolve_pred_fn(*pred_id, pred_name)?,
+                expr: Box::new(self.lower_expr(inner)?),
+            }),
+            TypedExprKind::CheckedFromProved {
+                inner_ty,
+                pred_id,
+                pred_name,
+                expr: inner,
+            } => Ok(VirExpr::CheckedFromProved {
+                inner_ty: self.lower_val_type(inner_ty)?,
+                pred_fn: self.resolve_pred_fn(*pred_id, pred_name)?,
+                expr: Box::new(self.lower_expr(inner)?),
+            }),
+            TypedExprKind::CheckedValue {
+                inner_ty,
+                pred_id,
+                pred_name,
+                expr: inner,
+            } => Ok(VirExpr::CheckedValue {
+                inner_ty: self.lower_val_type(inner_ty)?,
+                pred_fn: self.resolve_pred_fn(*pred_id, pred_name)?,
+                expr: Box::new(self.lower_expr(inner)?),
+            }),
         }
     }
 
@@ -1475,7 +2086,7 @@ impl<'a, 'r> FnLowerer<'a, 'r> {
             TypedContainerOp::ListMap { list, param, body } => {
                 let vir_list = self.lower_expr(list)?;
                 let param_name = self.bind_local(param.id, &param.name, false);
-                let param_ty = lower_type(&param.ty);
+                let param_ty = self.lower_val_type(&param.ty)?;
                 let vir_body = self.lower_expr(body)?;
                 Ok(VirContainerOp::ListMap {
                     list: Box::new(vir_list),
@@ -1487,7 +2098,7 @@ impl<'a, 'r> FnLowerer<'a, 'r> {
             TypedContainerOp::ListFilter { list, param, body } => {
                 let vir_list = self.lower_expr(list)?;
                 let param_name = self.bind_local(param.id, &param.name, false);
-                let param_ty = lower_type(&param.ty);
+                let param_ty = self.lower_val_type(&param.ty)?;
                 let vir_body = self.lower_expr(body)?;
                 Ok(VirContainerOp::ListFilter {
                     list: Box::new(vir_list),
@@ -1506,9 +2117,9 @@ impl<'a, 'r> FnLowerer<'a, 'r> {
                 let vir_list = self.lower_expr(list)?;
                 let vir_init = self.lower_expr(init)?;
                 let acc_name = self.bind_local(acc_param.id, &acc_param.name, false);
-                let acc_ty = lower_type(&acc_param.ty);
+                let acc_ty = self.lower_val_type(&acc_param.ty)?;
                 let elem_name = self.bind_local(elem_param.id, &elem_param.name, false);
-                let elem_ty = lower_type(&elem_param.ty);
+                let elem_ty = self.lower_val_type(&elem_param.ty)?;
                 let vir_body = self.lower_expr(body)?;
                 Ok(VirContainerOp::ListFold {
                     list: Box::new(vir_list),
@@ -1554,9 +2165,9 @@ impl<'a, 'r> FnLowerer<'a, 'r> {
             } => {
                 let vir_map = self.lower_expr(map)?;
                 let key_name = self.bind_local(key_param.id, &key_param.name, false);
-                let key_ty = lower_type(&key_param.ty);
+                let key_ty = self.lower_val_type(&key_param.ty)?;
                 let val_name = self.bind_local(val_param.id, &val_param.name, false);
-                let val_ty = lower_type(&val_param.ty);
+                let val_ty = self.lower_val_type(&val_param.ty)?;
                 let vir_body = self.lower_expr(body)?;
                 Ok(VirContainerOp::MapMapValues {
                     map: Box::new(vir_map),
@@ -1633,7 +2244,7 @@ impl<'a, 'r> FnLowerer<'a, 'r> {
                     let bind_stmt = VirStmt::Let {
                         name: bound_name,
                         mutable: false,
-                        ty: lower_type(ty),
+                        ty: self.lower_val_type(ty)?,
                         value: VirExpr::TupleLit(vec![
                             VirExpr::Var(k_name.clone()),
                             VirExpr::Var(v_name.clone()),
@@ -1788,7 +2399,10 @@ mod tests {
             | VirExpr::TupleProj { tuple: inner, .. }
             | VirExpr::OptionSome(inner)
             | VirExpr::FieldAccess { base: inner, .. }
-            | VirExpr::Return(inner) => walk_expr_stmts(inner, f),
+            | VirExpr::Return(inner)
+            | VirExpr::CheckedCheck { expr: inner, .. }
+            | VirExpr::CheckedFromProved { expr: inner, .. }
+            | VirExpr::CheckedValue { expr: inner, .. } => walk_expr_stmts(inner, f),
             VirExpr::Binary { lhs, rhs, .. } => {
                 walk_expr_stmts(lhs, f);
                 walk_expr_stmts(rhs, f);
@@ -1980,7 +2594,10 @@ mod tests {
             | VirExpr::TupleProj { tuple: inner, .. }
             | VirExpr::OptionSome(inner)
             | VirExpr::FieldAccess { base: inner, .. }
-            | VirExpr::Return(inner) => expr_contains_container_op(inner, pred),
+            | VirExpr::Return(inner)
+            | VirExpr::CheckedCheck { expr: inner, .. }
+            | VirExpr::CheckedFromProved { expr: inner, .. }
+            | VirExpr::CheckedValue { expr: inner, .. } => expr_contains_container_op(inner, pred),
             VirExpr::Binary { lhs, rhs, .. } => {
                 expr_contains_container_op(lhs, pred) || expr_contains_container_op(rhs, pred)
             }
@@ -3173,5 +3790,169 @@ pub total fn calls_verified_staged(inout m: Ledger) -> St
             ),
             "unexpected error: {err2:?}"
         );
+    }
+
+    #[test]
+    fn lower_checked_types_exprs_spec_predicates_and_pass_modes() {
+        let src = r#"
+pub total fn is_sorted(xs: List<Int>) -> bool {
+    let mut i = 0;
+    for _ in xs {
+        if i + 1 < xs.len() {
+            match (xs.get(i), xs.get(i + 1)) {
+                (Some(a), Some(b)) if a > b => return false,
+                _ => {}
+            }
+        }
+        i = i + 1;
+    }
+    true
+}
+
+pub total fn is_nonneg(x: Int) -> bool {
+    x >= 0
+}
+
+pub spec is_nonzero_u64(x: u64) -> bool {
+    x != 0u64
+}
+
+pub type SortedInts = Checked<List<Int>, is_sorted>
+pub type NonNegInt = Checked<Int, is_nonneg>
+pub type NonZeroU64 = Checked<u64, is_nonzero_u64>
+
+pub struct CheckedHolder {
+    pub count: NonZeroU64,
+    pub val: NonNegInt,
+}
+
+pub total fn head_if_sorted(xs: List<Int>) -> Option<Int> {
+    match SortedInts::check(xs) {
+        Some(s) => s.value().get(0),
+        None => None,
+    }
+}
+
+pub total fn pair_sorted(a: Int, b: Int) -> SortedInts {
+    if a <= b {
+        SortedInts::from_proved([a, b])
+    } else {
+        Checked::<List<Int>, is_sorted>::from_proved([b, a])
+    }
+}
+
+pub total fn scale_u64(x: NonZeroU64, n: NonNegInt) -> u64 {
+    100u64 / x.value()
+}
+"#;
+
+        let vir = compile_and_lower_single("checked_vir.vch", src);
+        assert_eq!(vir.vir_version, "vir-s2-v1");
+
+        // Reachability: all predicate functions (including `spec` body `is_nonzero_u64__body`)
+        // must be lowered into `vir.functions`!
+        assert!(vir.find_function("is_sorted").is_some());
+        assert!(vir.find_function("is_nonneg").is_some());
+        assert!(vir.find_function("is_nonzero_u64__body").is_some());
+
+        // Struct fields lower `Checked<u64, spec_pred>` with sanitized `pred_fn`!
+        let holder = vir.find_struct("CheckedHolder").unwrap();
+        assert_eq!(
+            holder.fields[0].1,
+            VirType::Checked {
+                inner: Box::new(VirType::u64()),
+                pred_fn: "is_nonzero_u64__body".to_string(),
+            }
+        );
+        assert!(holder.fields[0].1.is_copy_scalar());
+        assert_eq!(
+            holder.fields[1].1,
+            VirType::Checked {
+                inner: Box::new(VirType::big_int()),
+                pred_fn: "is_nonneg".to_string(),
+            }
+        );
+        assert!(!holder.fields[1].1.is_copy_scalar());
+
+        // Pass modes: `Checked<u64, P>` is `ByVal`, while `Checked<Int, P>` is `ByRef`.
+        let scale = vir.find_function("scale_u64").unwrap();
+        assert_eq!(scale.params[0].mode, VirPassMode::ByVal);
+        assert_eq!(scale.params[1].mode, VirPassMode::ByRef);
+
+        // `head_if_sorted` uses `VirExpr::CheckedCheck` and `VirExpr::CheckedValue`.
+        let head_fn = vir.find_function("head_if_sorted").unwrap();
+        let head_dbg = format!("{:?}", head_fn.body);
+        assert!(head_dbg.contains("CheckedCheck"));
+        assert!(head_dbg.contains("CheckedValue"));
+
+        // `pair_sorted` returns `VirType::Checked` and uses `VirExpr::CheckedFromProved`.
+        let pair_fn = vir.find_function("pair_sorted").unwrap();
+        assert_eq!(
+            pair_fn.ret_ty,
+            VirType::Checked {
+                inner: Box::new(VirType::List(Box::new(VirType::big_int()))),
+                pred_fn: "is_sorted".to_string(),
+            }
+        );
+        assert!(!pair_fn.ret_ty.is_copy_scalar());
+        let pair_dbg = format!("{:?}", pair_fn.body);
+        assert!(pair_dbg.contains("CheckedFromProved"));
+
+        // Unknown `pred_id` in `ValType::Checked` fails closed with `VirLowerError::UnknownFunction`.
+        let bad_pred_sir = SirModule {
+            structs: vec![],
+            enums: vec![],
+            contracts: vec![],
+            functions: vec![SirFunction {
+                id: FnId(0),
+                name: "bad_checked".to_string(),
+                version: None,
+                vis: Visibility::Public,
+                flavor: FnFlavor::Total,
+                role: FnRole::Standalone,
+                params: vec![],
+                ret_ty: ValType::Checked {
+                    inner: Box::new(ValType::Int),
+                    pred_id: FnId(999),
+                    pred_name: "missing_pred".to_string(),
+                },
+                requires: vec![],
+                body: TypedExpr {
+                    kind: TypedExprKind::CheckedFromProved {
+                        inner_ty: ValType::Int,
+                        pred_id: FnId(999),
+                        pred_name: "missing_pred".to_string(),
+                        expr: Box::new(TypedExpr {
+                            kind: TypedExprKind::IntLit(0.into()),
+                            ty: Some(ValType::Int),
+                            diverges: false,
+                            span: Span::new(FileId(0), 0, 0),
+                        }),
+                    },
+                    ty: None,
+                    diverges: false,
+                    span: Span::new(FileId(0), 0, 0),
+                },
+                via: None,
+                verify_policy: None,
+                semantic_digest: String::new(),
+                span: Span::new(FileId(0), 0, 0),
+            }],
+            laws: vec![],
+            decisions: vec![],
+        };
+        assert_eq!(
+            lower_sir_to_vir(&bad_pred_sir).unwrap_err(),
+            VirLowerError::UnknownFunction {
+                fn_name: "bad_checked".to_string(),
+                callee_id: FnId(999),
+                callee_name: "missing_pred".to_string(),
+            }
+        );
+
+        // Digest sensitivity when swapping `from_proved` vs `check` or changing predicate
+        let src_alt = src.replace("x >= 0", "x >= 1");
+        let vir_alt = compile_and_lower_single("checked_vir_alt.vch", &src_alt);
+        assert_ne!(vir.digest(), vir_alt.digest());
     }
 }

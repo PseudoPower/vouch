@@ -1,10 +1,12 @@
+#![forbid(unsafe_code)]
+
 pub mod admit;
 pub mod eval;
 pub mod pretty;
 pub mod proof;
 pub mod types;
 
-pub use admit::admit_env;
+pub use admit::{admit_env, compute_vcl_env_digests};
 pub use eval::{check_eval_eq, check_eval_pred, eval_closed};
 pub use pretty::{format_def, format_prop, format_term};
 pub use proof::*;
@@ -377,7 +379,7 @@ mod tests {
     fn map_remove_semantics_pretty_serde_and_admit() {
         use std::collections::BTreeMap;
 
-        assert_eq!(VCL_VERSION, "vcl-k2-v1");
+        assert_eq!(VCL_VERSION, "vcl-k2-v2");
 
         let ledger_ty = VclType::Map(Box::new(VclType::U64), Box::new(VclType::Int));
         let remove_def = VclDef {
@@ -1322,7 +1324,7 @@ mod tests {
             rhs: expected_rhs.clone(),
         };
         let cert = check_eval_eq(&env, &ok_goal, 500).expect("batch_ok passes DEC-003");
-        assert_eq!(cert.vcl_version, "vcl-k2-v1");
+        assert_eq!(cert.vcl_version, "vcl-k2-v2");
         assert_eq!(
             cert.canonical_value,
             VclValue::Tuple(vec![VclValue::Bool(true), outcome_reject_val.clone()])
@@ -1654,7 +1656,7 @@ mod tests {
         let certs = check_proof(&env, &proof_mod, 1000).expect("abs_ok proof must verify");
         assert_eq!(certs.len(), 1);
         let cert = &certs[0];
-        assert_eq!(cert.vcl_version, "vcl-k2-v1");
+        assert_eq!(cert.vcl_version, "vcl-k2-v2");
         assert_eq!(cert.theorem_id, "abs_ok::nonneg");
         assert_eq!(cert.target_def, DefId(0));
         assert_eq!(cert.target_name, "abs_ok");
@@ -6077,7 +6079,7 @@ mod tests {
             check_proof_against_obligations(&env, std::slice::from_ref(&ob_x), &good_pm, 1000)
                 .expect("matching ContractLaw proof must verify");
         assert_eq!(certs.len(), 1);
-        assert_eq!(certs[0].vcl_version, "vcl-k2-v1");
+        assert_eq!(certs[0].vcl_version, "vcl-k2-v2");
         assert_eq!(certs[0].property_kind, PropertyKind::ContractLaw);
         assert_eq!(certs[0].obligation_id.as_ref(), Some(&ob_id));
         assert_eq!(
@@ -7560,7 +7562,7 @@ mod tests {
         let cert = check_eval_pred(&env, &mk_pred_goal(DefId(0), ok_pred.clone()), 1_000)
             .expect("valid expect_where predicate must verify");
         assert_eq!(cert.vcl_version, VCL_VERSION);
-        assert_eq!(cert.vcl_version, "vcl-k2-v1");
+        assert_eq!(cert.vcl_version, "vcl-k2-v2");
         assert_eq!(cert.target_def, DefId(0));
         assert_eq!(cert.target_name, "target");
         assert_eq!(cert.target_version.as_deref(), Some("v1"));
@@ -8018,7 +8020,7 @@ mod tests {
             .expect("ContractEnsures, AdapterOk, and CheckerSoundness must all verify");
         assert_eq!(certs.len(), 3);
 
-        assert_eq!(certs[0].vcl_version, "vcl-k2-v1");
+        assert_eq!(certs[0].vcl_version, "vcl-k2-v2");
         assert_eq!(certs[0].property_kind, PropertyKind::ContractEnsures);
         assert_eq!(certs[0].obligation_id.as_ref(), Some(&ensures_id));
         assert_eq!(
@@ -8830,6 +8832,1485 @@ mod tests {
         assert!(matches!(
             check_proof(&env, &bad_anti, 1_000),
             Err(KernelError::ProofRejected { .. })
+        ));
+    }
+
+    // =========================================================================
+    // K2.2 Unit Tests: First-Class Witness `Checked<T, P>`, `CheckedConstruct`,
+    // `CheckedPred`, `CheckedValueFromProved`, and Two-Stage Anti-Circularity
+    // =========================================================================
+
+    fn make_is_nonzero_def(id: DefId) -> VclDef {
+        VclDef {
+            id,
+            name: "is_nonzero".to_string(),
+            version: None,
+            params: vec![(VarId(0), "x".to_string(), VclType::Int)],
+            ret_ty: VclType::Bool,
+            requires: None,
+            body: bin(VclBinOp::Ne, VclTerm::var(VarId(0)), VclTerm::int_lit(0)),
+            origin: None,
+        }
+    }
+
+    fn make_is_nonneg_def(id: DefId) -> VclDef {
+        VclDef {
+            id,
+            name: "is_nonneg".to_string(),
+            version: None,
+            params: vec![(VarId(0), "x".to_string(), VclType::Int)],
+            ret_ty: VclType::Bool,
+            requires: None,
+            body: bin(VclBinOp::Ge, VclTerm::var(VarId(0)), VclTerm::int_lit(0)),
+            origin: None,
+        }
+    }
+
+    #[test]
+    fn k2_2_checked_eval_display_serde_and_defense_in_depth() {
+        use std::collections::BTreeMap;
+
+        assert_eq!(VCL_VERSION, "vcl-k2-v2");
+
+        let pred_id = DefId(0);
+        let checked_ty = VclType::Checked {
+            inner: Box::new(VclType::Int),
+            pred: pred_id,
+        };
+        assert_eq!(checked_ty.to_string(), "Checked<Int, Def#0>");
+        assert!(
+            !checked_ty.is_valid_map_key(),
+            "Checked<T, P> must never be an ordered Map key"
+        );
+
+        let raw_env = VclEnv {
+            defs: vec![make_is_nonzero_def(pred_id)],
+            ..Default::default()
+        };
+        let env = admit_env(&raw_env).expect("is_nonzero admits cleanly");
+
+        // 1. CheckedCheck returns Some(Checked(7)) for 7, and None for 0.
+        let check_seven = VclTerm::CheckedCheck {
+            inner_ty: VclType::Int,
+            pred: pred_id,
+            expr: Box::new(VclTerm::int_lit(7)),
+            origin: None,
+        };
+        let (v_some, _) = eval_closed(&env, &check_seven, 100).unwrap();
+        let expected_checked_seven = VclValue::Checked {
+            inner_ty: VclType::Int,
+            pred: pred_id,
+            value: Box::new(VclValue::Int(BigInt::from(7))),
+        };
+        assert_eq!(expected_checked_seven.ty(), checked_ty);
+        assert_eq!(expected_checked_seven.to_string(), "Checked<Int, Def#0>(7)");
+        assert_eq!(
+            v_some,
+            VclValue::Option {
+                elem_ty: checked_ty.clone(),
+                value: Some(Box::new(expected_checked_seven.clone())),
+            }
+        );
+
+        let check_zero = VclTerm::CheckedCheck {
+            inner_ty: VclType::Int,
+            pred: pred_id,
+            expr: Box::new(VclTerm::int_lit(0)),
+            origin: None,
+        };
+        let (v_none, _) = eval_closed(&env, &check_zero, 100).unwrap();
+        assert_eq!(
+            v_none,
+            VclValue::Option {
+                elem_ty: checked_ty.clone(),
+                value: None,
+            }
+        );
+
+        // 2. CheckedFromProved + CheckedValue evaluate cleanly when pred holds...
+        let from_proved_ok = VclTerm::CheckedFromProved {
+            site_id: 0,
+            inner_ty: VclType::Int,
+            pred: pred_id,
+            expr: Box::new(VclTerm::int_lit(-42)),
+            origin: None,
+        };
+        let (v_proved, _) = eval_closed(&env, &from_proved_ok, 100).unwrap();
+        assert_eq!(
+            v_proved,
+            VclValue::Checked {
+                inner_ty: VclType::Int,
+                pred: pred_id,
+                value: Box::new(VclValue::Int(BigInt::from(-42))),
+            }
+        );
+        let unwrap_ok = VclTerm::CheckedValue {
+            expr: Box::new(from_proved_ok.clone()),
+            origin: None,
+        };
+        let (v_unwrapped, _) = eval_closed(&env, &unwrap_ok, 100).unwrap();
+        assert_eq!(v_unwrapped, VclValue::Int(BigInt::from(-42)));
+
+        // 3. ...AND defense-in-depth in `eval_closed` catches bogus CheckedFromProved(0)!
+        let bogus_from_proved = VclTerm::CheckedFromProved {
+            site_id: 9,
+            inner_ty: VclType::Int,
+            pred: pred_id,
+            expr: Box::new(VclTerm::int_lit(0)),
+            origin: None,
+        };
+        assert!(matches!(
+            eval_closed(&env, &bogus_from_proved, 100),
+            Err(KernelError::StuckDomainError {
+                op: "checked_from_proved",
+                ..
+            })
+        ));
+
+        // 4. Pretty-printing, structural PartialEq, Clone, Display, and Serde round-trips.
+        let mut names = BTreeMap::new();
+        names.insert(VarId(5), "nz".to_string());
+        assert_eq!(
+            format_term(&check_seven, &raw_env, &names),
+            "checked_check<Int, is_nonzero>(7)"
+        );
+        assert_eq!(
+            format_term(&from_proved_ok, &raw_env, &names),
+            "checked_from_proved<Int, is_nonzero>(-42)"
+        );
+        assert_eq!(
+            format_term(
+                &VclTerm::CheckedValue {
+                    expr: Box::new(VclTerm::var(VarId(5))),
+                    origin: None,
+                },
+                &raw_env,
+                &names
+            ),
+            "checked_value(nz)"
+        );
+        assert_ne!(from_proved_ok, bogus_from_proved);
+        assert_eq!(from_proved_ok.clone(), from_proved_ok);
+
+        let json_term = serde_json::to_string(&unwrap_ok).unwrap();
+        let back_term: VclTerm = serde_json::from_str(&json_term).unwrap();
+        assert_eq!(back_term, unwrap_ok);
+
+        let json_val = serde_json::to_string(&expected_checked_seven).unwrap();
+        let back_val: VclValue = serde_json::from_str(&json_val).unwrap();
+        assert_eq!(back_val, expected_checked_seven);
+
+        let err = KernelError::UnresolvedCheckedConstruct {
+            def: "make_nz".to_string(),
+            pred: "is_nonzero".to_string(),
+            site_id: 3,
+            origin: None,
+        };
+        assert_eq!(
+            err.to_string(),
+            "unresolved Checked::from_proved obligation (site #3, predicate 'is_nonzero') in 'make_nz'"
+        );
+    }
+
+    #[test]
+    fn k2_2_validate_type_cycles_and_check_value_forged_checked_rejection() {
+        let pred_id = DefId(0);
+        let env = admit_env(&VclEnv {
+            defs: vec![make_is_nonzero_def(pred_id)],
+            ..Default::default()
+        })
+        .unwrap();
+
+        let reg = crate::admit::TypeRegistry::from_admitted(&env);
+        let checked_nz_ty = VclType::Checked {
+            inner: Box::new(VclType::Int),
+            pred: pred_id,
+        };
+
+        // 1. Valid Checked value passes `TypeRegistry::check_value`.
+        let valid_val = VclValue::Checked {
+            inner_ty: VclType::Int,
+            pred: pred_id,
+            value: Box::new(VclValue::Int(BigInt::from(19))),
+        };
+        assert_eq!(
+            reg.check_value(&valid_val, Some(&checked_nz_ty), "test", &None)
+                .unwrap(),
+            checked_nz_ty
+        );
+
+        // 2. Forged Checked value (0 violates is_nonzero) is REJECTED by `check_value`!
+        let forged_val = VclValue::Checked {
+            inner_ty: VclType::Int,
+            pred: pred_id,
+            value: Box::new(VclValue::Int(BigInt::from(0))),
+        };
+        assert!(matches!(
+            reg.check_value(&forged_val, Some(&checked_nz_ty), "test", &None),
+            Err(KernelError::TypeMismatch { .. })
+        ));
+
+        // 3. Forged Checked literal inside `eval_closed`, inside `VclDef`, and inside `ProofStep`
+        //    (including literal pattern in `VclDef`) MUST all be rejected!
+        assert!(matches!(
+            eval_closed(
+                &env,
+                &VclTerm::Lit {
+                    value: forged_val.clone(),
+                    origin: None,
+                },
+                100
+            ),
+            Err(KernelError::TypeMismatch { .. })
+        ));
+
+        let bad_lit_def_env = VclEnv {
+            defs: vec![
+                make_is_nonzero_def(pred_id),
+                VclDef {
+                    id: DefId(1),
+                    name: "smuggle_lit".to_string(),
+                    version: None,
+                    params: vec![],
+                    ret_ty: checked_nz_ty.clone(),
+                    requires: None,
+                    body: VclTerm::Lit {
+                        value: forged_val.clone(),
+                        origin: None,
+                    },
+                    origin: None,
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(matches!(
+            admit_env(&bad_lit_def_env),
+            Err(KernelError::TypeMismatch { .. })
+        ));
+
+        let bad_proof = ProofModule {
+            module_name: "forged_checked_lit".into(),
+            helper_defs: vec![],
+            lemmas: vec![],
+            theorems: vec![TheoremDecl {
+                theorem_id: "is_nonzero::forged".into(),
+                target_def: pred_id,
+                expected_target_digest: None,
+                params: vec![],
+                statement: VclProp::BoolTrue(VclTerm::Call {
+                    callee: pred_id,
+                    args: vec![VclTerm::CheckedValue {
+                        expr: Box::new(VclTerm::Lit {
+                            value: forged_val,
+                            origin: None,
+                        }),
+                        origin: None,
+                    }],
+                    origin: None,
+                }),
+                proof: ProofStep::CheckedPred(VclTerm::Lit {
+                    value: VclValue::Checked {
+                        inner_ty: VclType::Int,
+                        pred: pred_id,
+                        value: Box::new(VclValue::Int(BigInt::from(0))),
+                    },
+                    origin: None,
+                }),
+            }],
+        };
+        assert!(matches!(
+            check_proof(&env, &bad_proof, 1_000),
+            Err(KernelError::ProofRejected { .. })
+        ));
+
+        // 4. Invalid Checked<T, P> predicate signatures & Map<Checked, _> rejected.
+        assert!(matches!(
+            admit_env(&VclEnv {
+                defs: vec![
+                    make_is_nonzero_def(pred_id),
+                    VclDef {
+                        id: DefId(1),
+                        name: "bad_map_key".into(),
+                        version: None,
+                        params: vec![(
+                            VarId(0),
+                            "m".into(),
+                            VclType::Map(Box::new(checked_nz_ty.clone()), Box::new(VclType::Int)),
+                        )],
+                        ret_ty: VclType::Int,
+                        requires: None,
+                        body: VclTerm::int_lit(0),
+                        origin: None,
+                    },
+                ],
+                ..Default::default()
+            }),
+            Err(KernelError::InvalidMapKeyType { .. })
+        ));
+
+        // Predicate with `requires` rejected.
+        let pred_with_req = VclDef {
+            id: DefId(0),
+            name: "partial_pred".into(),
+            version: None,
+            params: vec![(VarId(0), "x".into(), VclType::Int)],
+            ret_ty: VclType::Bool,
+            requires: Some(bin(
+                VclBinOp::Gt,
+                VclTerm::var(VarId(0)),
+                VclTerm::int_lit(0),
+            )),
+            body: VclTerm::bool_lit(true),
+            origin: None,
+        };
+        assert!(matches!(
+            admit_env(&VclEnv {
+                defs: vec![
+                    pred_with_req,
+                    VclDef {
+                        id: DefId(1),
+                        name: "use_partial".into(),
+                        version: None,
+                        params: vec![(
+                            VarId(1),
+                            "c".into(),
+                            VclType::Checked {
+                                inner: Box::new(VclType::Int),
+                                pred: DefId(0),
+                            },
+                        )],
+                        ret_ty: VclType::Int,
+                        requires: None,
+                        body: VclTerm::int_lit(0),
+                        origin: None,
+                    },
+                ],
+                ..Default::default()
+            }),
+            Err(KernelError::TypeMismatch { .. })
+        ));
+
+        // 5. Cyclic predicate types (direct, via Struct, and via predicate body) rejected as CyclicDefinition!
+        let self_pred = VclDef {
+            id: DefId(0),
+            name: "cyc_pred".into(),
+            version: None,
+            params: vec![(
+                VarId(0),
+                "c".into(),
+                VclType::Checked {
+                    inner: Box::new(VclType::Int),
+                    pred: DefId(0),
+                },
+            )],
+            ret_ty: VclType::Bool,
+            requires: None,
+            body: VclTerm::bool_lit(true),
+            origin: None,
+        };
+        assert!(matches!(
+            admit_env(&VclEnv {
+                defs: vec![self_pred],
+                ..Default::default()
+            }),
+            Err(KernelError::CyclicDefinition { .. })
+        ));
+
+        let struct_cycle_env = VclEnv {
+            structs: vec![VclStructDecl {
+                id: StructId(0),
+                name: "Wrap".into(),
+                fields: vec![(
+                    "inner".into(),
+                    VclType::Checked {
+                        inner: Box::new(VclType::Struct(StructId(0))),
+                        pred: DefId(0),
+                    },
+                )],
+            }],
+            enums: vec![],
+            defs: vec![VclDef {
+                id: DefId(0),
+                name: "is_good_wrap".into(),
+                version: None,
+                params: vec![(VarId(0), "w".into(), VclType::Struct(StructId(0)))],
+                ret_ty: VclType::Bool,
+                requires: None,
+                body: VclTerm::bool_lit(true),
+                origin: None,
+            }],
+            source_policy_digest: None,
+        };
+        assert!(matches!(
+            admit_env(&struct_cycle_env),
+            Err(KernelError::CyclicDefinition { .. })
+        ));
+
+        let body_cycle_env = VclEnv {
+            defs: vec![VclDef {
+                id: DefId(0),
+                name: "body_cyc".into(),
+                version: None,
+                params: vec![(VarId(0), "x".into(), VclType::Int)],
+                ret_ty: VclType::Bool,
+                requires: None,
+                body: VclTerm::Match {
+                    scrutinee: Box::new(VclTerm::CheckedCheck {
+                        inner_ty: VclType::Int,
+                        pred: DefId(0),
+                        expr: Box::new(VclTerm::var(VarId(0))),
+                        origin: None,
+                    }),
+                    arms: vec![
+                        VclMatchArm {
+                            pattern: VclPattern::OptionSome(Box::new(VclPattern::Wildcard)),
+                            guard: None,
+                            body: VclTerm::bool_lit(true),
+                        },
+                        VclMatchArm {
+                            pattern: VclPattern::OptionNone,
+                            guard: None,
+                            body: VclTerm::bool_lit(false),
+                        },
+                    ],
+                    origin: None,
+                },
+                origin: None,
+            }],
+            ..Default::default()
+        };
+        assert!(matches!(
+            admit_env(&body_cycle_env),
+            Err(KernelError::CyclicDefinition { .. })
+        ));
+    }
+
+    #[test]
+    fn k2_2_path_facts_auto_discharge_arithmetic_propagation_and_digest_transitivity() {
+        //Note: declare `safe_div` with DefId(0) BEFORE `is_nonzero` with DefId(5)
+        // to also test topological ordering when `Checked<Int, DefId(5)>` has higher DefId!
+        let pred_nz = DefId(5);
+        let pred_pct = DefId(6);
+        let nz_ty = VclType::Checked {
+            inner: Box::new(VclType::Int),
+            pred: pred_nz,
+        };
+        let pct_ty = VclType::Checked {
+            inner: Box::new(VclType::U64),
+            pred: pred_pct,
+        };
+
+        let is_pct_def = VclDef {
+            id: pred_pct,
+            name: "is_pct".into(),
+            version: None,
+            params: vec![(VarId(0), "u".into(), VclType::U64)],
+            ret_ty: VclType::Bool,
+            requires: None,
+            body: VclTerm::and_short_circuit(
+                bin(VclBinOp::Ge, VclTerm::var(VarId(0)), VclTerm::u64_lit(1)),
+                bin(VclBinOp::Le, VclTerm::var(VarId(0)), VclTerm::u64_lit(100)),
+                None,
+            ),
+            origin: None,
+        };
+
+        // 1. `safe_div(a, nz) = a / nz.value()` discharges division-by-zero from Checked param!
+        let safe_div = VclDef {
+            id: DefId(0),
+            name: "safe_div".into(),
+            version: None,
+            params: vec![
+                (VarId(1), "a".into(), VclType::Int),
+                (VarId(2), "nz".into(), nz_ty.clone()),
+            ],
+            ret_ty: VclType::Int,
+            requires: None,
+            body: bin(
+                VclBinOp::Div,
+                VclTerm::var(VarId(1)),
+                VclTerm::CheckedValue {
+                    expr: Box::new(VclTerm::var(VarId(2))),
+                    origin: None,
+                },
+            ),
+            origin: None,
+        };
+
+        // 2. `nonzero_reciprocal_bound(x)` auto-discharges `Checked::from_proved(x)` in `else` branch!
+        let make_nz = VclDef {
+            id: DefId(1),
+            name: "nonzero_reciprocal_bound".into(),
+            version: None,
+            params: vec![(VarId(10), "x".into(), VclType::Int)],
+            ret_ty: VclType::Option(Box::new(nz_ty.clone())),
+            requires: None,
+            body: VclTerm::If {
+                cond: Box::new(bin(
+                    VclBinOp::Eq,
+                    VclTerm::var(VarId(10)),
+                    VclTerm::int_lit(0),
+                )),
+                then_branch: Box::new(VclTerm::NoneLit {
+                    elem_ty: nz_ty.clone(),
+                    origin: None,
+                }),
+                else_branch: Box::new(VclTerm::SomeLit {
+                    elem_ty: nz_ty.clone(),
+                    value: Box::new(VclTerm::CheckedFromProved {
+                        site_id: 0,
+                        inner_ty: VclType::Int,
+                        pred: pred_nz,
+                        expr: Box::new(VclTerm::var(VarId(10))),
+                        origin: None,
+                    }),
+                    origin: None,
+                }),
+                origin: None,
+            },
+            origin: None,
+        };
+
+        // 3. Pattern-bound `Some(s)` from `Checked::check` + u64 bounds from `is_pct(p.value())`.
+        let check_and_div = VclDef {
+            id: DefId(2),
+            name: "check_and_div".into(),
+            version: None,
+            params: vec![(VarId(20), "x".into(), VclType::Int)],
+            ret_ty: VclType::Int,
+            requires: None,
+            body: VclTerm::Match {
+                scrutinee: Box::new(VclTerm::CheckedCheck {
+                    inner_ty: VclType::Int,
+                    pred: pred_nz,
+                    expr: Box::new(VclTerm::var(VarId(20))),
+                    origin: None,
+                }),
+                arms: vec![
+                    VclMatchArm {
+                        pattern: VclPattern::OptionSome(Box::new(VclPattern::Bind(VarId(21)))),
+                        guard: None,
+                        body: bin(
+                            VclBinOp::Div,
+                            VclTerm::int_lit(100),
+                            VclTerm::CheckedValue {
+                                expr: Box::new(VclTerm::var(VarId(21))),
+                                origin: None,
+                            },
+                        ),
+                    },
+                    VclMatchArm {
+                        pattern: VclPattern::OptionNone,
+                        guard: None,
+                        body: VclTerm::int_lit(0),
+                    },
+                ],
+                origin: None,
+            },
+            origin: None,
+        };
+
+        let scale_pct = VclDef {
+            id: DefId(3),
+            name: "scale_pct".into(),
+            version: None,
+            params: vec![(VarId(30), "p".into(), pct_ty)],
+            ret_ty: VclType::U64,
+            requires: None,
+            body: {
+                let pv = VclTerm::CheckedValue {
+                    expr: Box::new(VclTerm::var(VarId(30))),
+                    origin: None,
+                };
+                bin(
+                    VclBinOp::Add,
+                    bin(VclBinOp::Div, VclTerm::u64_lit(1_000), pv.clone()),
+                    bin(VclBinOp::Sub, VclTerm::u64_lit(100), pv),
+                )
+            },
+            origin: None,
+        };
+
+        let env_v1 = VclEnv {
+            defs: vec![
+                safe_div.clone(),
+                make_nz,
+                check_and_div,
+                scale_pct,
+                make_is_nonzero_def(pred_nz),
+                is_pct_def.clone(),
+            ],
+            ..Default::default()
+        };
+        let admitted =
+            admit_env(&env_v1).expect("PathFacts must auto-discharge all Checked invariants");
+
+        let (div_res, _) = eval_closed(
+            &admitted,
+            &VclTerm::Call {
+                callee: DefId(2),
+                args: vec![VclTerm::int_lit(25)],
+                origin: None,
+            },
+            200,
+        )
+        .unwrap();
+        assert_eq!(div_res, VclValue::Int(BigInt::from(4)));
+
+        // 4. Removing guard on `from_proved(x)` MUST fail with `UnresolvedCheckedConstruct`.
+        let unguarded_env = VclEnv {
+            defs: vec![
+                make_is_nonzero_def(pred_nz),
+                VclDef {
+                    id: DefId(10),
+                    name: "unguarded_nz".into(),
+                    version: None,
+                    params: vec![(VarId(1), "x".into(), VclType::Int)],
+                    ret_ty: nz_ty,
+                    requires: None,
+                    body: VclTerm::CheckedFromProved {
+                        site_id: 7,
+                        inner_ty: VclType::Int,
+                        pred: pred_nz,
+                        expr: Box::new(VclTerm::var(VarId(1))),
+                        origin: None,
+                    },
+                    origin: None,
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(matches!(
+            admit_env(&unguarded_env),
+            Err(KernelError::UnresolvedCheckedConstruct {
+                ref def,
+                ref pred,
+                site_id: 7,
+                ..
+            }) if def == "unguarded_nz" && pred == "is_nonzero"
+        ));
+
+        // `compute_vcl_env_digests` succeeds on `unguarded_env`, but still rejects `100 / 0`!
+        let (pre_digests, pre_env_digest) = compute_vcl_env_digests(&unguarded_env).unwrap();
+        assert!(pre_digests.contains_key(&DefId(10)));
+        assert!(!pre_env_digest.is_empty());
+
+        let broken_div_env = VclEnv {
+            defs: vec![
+                make_is_nonzero_def(pred_nz),
+                VclDef {
+                    id: DefId(11),
+                    name: "unguarded_plus_div0".into(),
+                    version: None,
+                    params: vec![(VarId(1), "x".into(), VclType::Int)],
+                    ret_ty: VclType::Int,
+                    requires: None,
+                    body: bin(
+                        VclBinOp::Add,
+                        VclTerm::CheckedValue {
+                            expr: Box::new(VclTerm::CheckedFromProved {
+                                site_id: 0,
+                                inner_ty: VclType::Int,
+                                pred: pred_nz,
+                                expr: Box::new(VclTerm::var(VarId(1))),
+                                origin: None,
+                            }),
+                            origin: None,
+                        },
+                        bin(VclBinOp::Div, VclTerm::int_lit(100), VclTerm::int_lit(0)),
+                    ),
+                    origin: None,
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(matches!(
+            compute_vcl_env_digests(&broken_div_env),
+            Err(KernelError::UnresolvedDomainCheck { op: "div", .. })
+        ));
+
+        // 5. Tampering with `is_nonzero` body MUST change `safe_div`'s digest even though
+        //    `safe_div`'s body only mentions `nz.value()` and not `Call(is_nonzero, ...)`!
+        let modified_pred = VclDef {
+            id: pred_nz,
+            name: "is_nonzero".into(),
+            version: None,
+            params: vec![(VarId(0), "x".into(), VclType::Int)],
+            ret_ty: VclType::Bool,
+            requires: None,
+            body: bin(VclBinOp::Gt, VclTerm::var(VarId(0)), VclTerm::int_lit(0)),
+            origin: None,
+        };
+        let env_v2 = VclEnv {
+            defs: vec![safe_div, modified_pred, is_pct_def],
+            ..Default::default()
+        };
+        let admitted_v2 = admit_env(&env_v2).unwrap();
+        assert_ne!(
+            admitted.get(DefId(0)).unwrap().digest,
+            admitted_v2.get(DefId(0)).unwrap().digest,
+            "modifying predicate P must change target_digest of functions taking Checked<T, P>"
+        );
+    }
+
+    #[test]
+    fn k2_2_two_stage_admit_env_with_proof_module_checked_pred_reduce_and_anti_circularity() {
+        let pred_nn = DefId(0);
+        let add_nn = DefId(1);
+        let clamp_nn = DefId(2);
+        let nonneg_ty = VclType::Checked {
+            inner: Box::new(VclType::Int),
+            pred: pred_nn,
+        };
+
+        // `add_nonneg(a: NonNegInt, b: NonNegInt) -> NonNegInt { NonNegInt::from_proved#0(a.value() + b.value()) }`
+        let a_var = VarId(10);
+        let b_var = VarId(11);
+        let a_val = VclTerm::CheckedValue {
+            expr: Box::new(VclTerm::var(a_var)),
+            origin: None,
+        };
+        let b_val = VclTerm::CheckedValue {
+            expr: Box::new(VclTerm::var(b_var)),
+            origin: None,
+        };
+        let sum_ab = bin(VclBinOp::Add, a_val.clone(), b_val.clone());
+
+        let add_nonneg_def = VclDef {
+            id: add_nn,
+            name: "add_nonneg".into(),
+            version: None,
+            params: vec![
+                (a_var, "a".into(), nonneg_ty.clone()),
+                (b_var, "b".into(), nonneg_ty.clone()),
+            ],
+            ret_ty: nonneg_ty.clone(),
+            requires: None,
+            body: VclTerm::CheckedFromProved {
+                site_id: 0,
+                inner_ty: VclType::Int,
+                pred: pred_nn,
+                expr: Box::new(sum_ab.clone()),
+                origin: None,
+            },
+            origin: None,
+        };
+
+        // `clamp_abs(x: Int) -> NonNegInt { if x >= 0 { NonNegInt::from_proved#0(x) } else { NonNegInt::from_proved#1(-x) } }`
+        // Note: site #0 (`x >= 0 => x >= 0`) IS auto-discharged by PathFacts, while site #1
+        // (`!(x >= 0) => -x >= 0`) requires LIA / CheckedConstruct proof!
+        let x_var = VarId(20);
+        let neg_x = VclTerm::Unary {
+            op: VclUnaryOp::Neg,
+            expr: Box::new(VclTerm::var(x_var)),
+            origin: None,
+        };
+        let clamp_def = VclDef {
+            id: clamp_nn,
+            name: "clamp_abs".into(),
+            version: None,
+            params: vec![(x_var, "x".into(), VclType::Int)],
+            ret_ty: nonneg_ty.clone(),
+            requires: None,
+            body: VclTerm::If {
+                cond: Box::new(bin(VclBinOp::Ge, VclTerm::var(x_var), VclTerm::int_lit(0))),
+                then_branch: Box::new(VclTerm::CheckedFromProved {
+                    site_id: 0,
+                    inner_ty: VclType::Int,
+                    pred: pred_nn,
+                    expr: Box::new(VclTerm::var(x_var)),
+                    origin: None,
+                }),
+                else_branch: Box::new(VclTerm::CheckedFromProved {
+                    site_id: 1,
+                    inner_ty: VclType::Int,
+                    pred: pred_nn,
+                    expr: Box::new(neg_x.clone()),
+                    origin: None,
+                }),
+                origin: None,
+            },
+            origin: None,
+        };
+
+        let raw_env = VclEnv {
+            defs: vec![make_is_nonneg_def(pred_nn), add_nonneg_def, clamp_def],
+            ..Default::default()
+        };
+
+        // 1. Plain `admit_env` rejects unproved CheckedFromProved.
+        assert!(matches!(
+            admit_env(&raw_env),
+            Err(KernelError::UnresolvedCheckedConstruct { .. })
+        ));
+
+        // 2. `unproved_checked_sites_in_env` reports ONLY add_nonneg#0 and clamp_abs#1
+        //    (clamp_abs#0 was auto-discharged by PathFacts!), and `admit_prefix_for_obligations`
+        //    admits `is_nonneg` while omitting `add_nonneg` and `clamp_abs`.
+        let unproved = unproved_checked_sites_in_env(&raw_env).unwrap();
+        assert_eq!(unproved.len(), 2);
+        assert_eq!(unproved[0].0, add_nn);
+        assert_eq!(unproved[0].1, "add_nonneg");
+        assert_eq!(unproved[0].2, 0);
+        assert_eq!(unproved[0].3, pred_nn);
+        assert_eq!(unproved[1].0, clamp_nn);
+        assert_eq!(unproved[1].1, "clamp_abs");
+        assert_eq!(unproved[1].2, 1);
+        assert_eq!(unproved[1].3, pred_nn);
+
+        let prefix = admit_prefix_for_obligations(&raw_env).unwrap();
+        assert!(prefix.get(pred_nn).is_some());
+        assert!(prefix.get(add_nn).is_none());
+        assert!(prefix.get(clamp_nn).is_none());
+
+        // 3. Build ProofModule proving:
+        //    (a) `add_nonneg::checked::checked_0` using `ProofStep::CheckedPred(a)` + `CheckedPred(b)` + `LinearArith`,
+        //    (b) `clamp_abs::checked::checked_1` using `CaseSplit(x >= 0)` + `IfTrue`/`IfFalse` + `LinearArith`,
+        //    (c) `add_nonneg::ensures::ensures_0`: `add_nonneg(a, b).value() == a.value() + b.value()`
+        //        using `DefUnfold(add_nonneg)` + `Cong(.value())` + `ReduceRule::CheckedValueFromProved`!
+        let call_is_nn = |arg: VclTerm| VclTerm::Call {
+            callee: pred_nn,
+            args: vec![arg],
+            origin: None,
+        };
+        let ge_zero = |arg: VclTerm| bin(VclBinOp::Ge, arg, VclTerm::int_lit(0));
+
+        // Proof of `add_nonneg::checked::checked_0`: `BoolTrue(is_nonneg(a.value() + b.value()))`
+        let add_checked_stmt = VclProp::BoolTrue(call_is_nn(sum_ab.clone()));
+        let add_checked_proof = ProofStep::Cut {
+            name: "ha_pred".into(),
+            prop: VclProp::BoolTrue(call_is_nn(a_val.clone())),
+            proof: Box::new(ProofStep::CheckedPred(VclTerm::var(a_var))),
+            cont: Box::new(ProofStep::Cut {
+                name: "ha_ge".into(),
+                prop: VclProp::BoolTrue(ge_zero(a_val.clone())),
+                proof: Box::new(ProofStep::Rewrite {
+                    eq_proof: Box::new(ProofStep::DefUnfold {
+                        callee: pred_nn,
+                        args: vec![a_val.clone()],
+                        precond_proofs: vec![],
+                    }),
+                    dir: RewriteDir::LeftToRight,
+                    base_proof: Box::new(ProofStep::Assume("ha_pred".into())),
+                    result_prop: VclProp::BoolTrue(ge_zero(a_val.clone())),
+                }),
+                cont: Box::new(ProofStep::Cut {
+                    name: "hb_pred".into(),
+                    prop: VclProp::BoolTrue(call_is_nn(b_val.clone())),
+                    proof: Box::new(ProofStep::CheckedPred(VclTerm::var(b_var))),
+                    cont: Box::new(ProofStep::Cut {
+                        name: "hb_ge".into(),
+                        prop: VclProp::BoolTrue(ge_zero(b_val.clone())),
+                        proof: Box::new(ProofStep::Rewrite {
+                            eq_proof: Box::new(ProofStep::DefUnfold {
+                                callee: pred_nn,
+                                args: vec![b_val.clone()],
+                                precond_proofs: vec![],
+                            }),
+                            dir: RewriteDir::LeftToRight,
+                            base_proof: Box::new(ProofStep::Assume("hb_pred".into())),
+                            result_prop: VclProp::BoolTrue(ge_zero(b_val.clone())),
+                        }),
+                        cont: Box::new(ProofStep::Cut {
+                            name: "hsum_ge".into(),
+                            prop: VclProp::BoolTrue(ge_zero(sum_ab.clone())),
+                            proof: Box::new(ProofStep::LinearArith {
+                                goal: VclProp::BoolTrue(ge_zero(sum_ab.clone())),
+                                hyps: vec![
+                                    ("ha_ge".into(), BigInt::from(1)),
+                                    ("hb_ge".into(), BigInt::from(1)),
+                                ],
+                            }),
+                            cont: Box::new(ProofStep::Rewrite {
+                                eq_proof: Box::new(ProofStep::DefUnfold {
+                                    callee: pred_nn,
+                                    args: vec![sum_ab.clone()],
+                                    precond_proofs: vec![],
+                                }),
+                                dir: RewriteDir::RightToLeft,
+                                base_proof: Box::new(ProofStep::Assume("hsum_ge".into())),
+                                result_prop: add_checked_stmt.clone(),
+                            }),
+                        }),
+                    }),
+                }),
+            }),
+        };
+
+        // Proof of `clamp_abs::checked::checked_1`:
+        // `BoolTrue(if x >= 0 then true else is_nonneg(-x))`
+        let cond_x_ge_0 = ge_zero(VclTerm::var(x_var));
+        let clamp_vc_term = VclTerm::If {
+            cond: Box::new(cond_x_ge_0.clone()),
+            then_branch: Box::new(VclTerm::bool_lit(true)),
+            else_branch: Box::new(call_is_nn(neg_x.clone())),
+            origin: None,
+        };
+        let clamp_checked_stmt = VclProp::BoolTrue(clamp_vc_term.clone());
+        let if_true_term = VclTerm::If {
+            cond: Box::new(VclTerm::bool_lit(true)),
+            then_branch: Box::new(VclTerm::bool_lit(true)),
+            else_branch: Box::new(call_is_nn(neg_x.clone())),
+            origin: None,
+        };
+        let if_false_term = VclTerm::If {
+            cond: Box::new(VclTerm::bool_lit(false)),
+            then_branch: Box::new(VclTerm::bool_lit(true)),
+            else_branch: Box::new(call_is_nn(neg_x.clone())),
+            origin: None,
+        };
+        let clamp_checked_proof = ProofStep::CaseSplit {
+            cond: cond_x_ge_0.clone(),
+            true_hyp: "hx_pos".into(),
+            then_proof: Box::new(ProofStep::BoolTrueIntro(Box::new(ProofStep::Trans(
+                Box::new(ProofStep::Cong {
+                    template: VclTerm::If {
+                        cond: Box::new(VclTerm::var(VarId(99))),
+                        then_branch: Box::new(VclTerm::bool_lit(true)),
+                        else_branch: Box::new(call_is_nn(neg_x.clone())),
+                        origin: None,
+                    },
+                    holes: vec![(VarId(99), ProofStep::Assume("hx_pos".into()))],
+                }),
+                Box::new(ProofStep::StepReduce {
+                    from: if_true_term,
+                    to: VclTerm::bool_lit(true),
+                    rule: ReduceRule::IfTrue,
+                }),
+            )))),
+            false_hyp: "hx_neg".into(),
+            else_proof: Box::new(ProofStep::Cut {
+                name: "h_negx_ge".into(),
+                prop: VclProp::BoolTrue(ge_zero(neg_x.clone())),
+                proof: Box::new(ProofStep::LinearArith {
+                    goal: VclProp::BoolTrue(ge_zero(neg_x.clone())),
+                    hyps: vec![("hx_neg".into(), BigInt::from(1))],
+                }),
+                cont: Box::new(ProofStep::Cut {
+                    name: "h_nn_negx".into(),
+                    prop: VclProp::BoolTrue(call_is_nn(neg_x.clone())),
+                    proof: Box::new(ProofStep::Rewrite {
+                        eq_proof: Box::new(ProofStep::DefUnfold {
+                            callee: pred_nn,
+                            args: vec![neg_x.clone()],
+                            precond_proofs: vec![],
+                        }),
+                        dir: RewriteDir::RightToLeft,
+                        base_proof: Box::new(ProofStep::Assume("h_negx_ge".into())),
+                        result_prop: VclProp::BoolTrue(call_is_nn(neg_x.clone())),
+                    }),
+                    cont: Box::new(ProofStep::Rewrite {
+                        eq_proof: Box::new(ProofStep::Trans(
+                            Box::new(ProofStep::Cong {
+                                template: VclTerm::If {
+                                    cond: Box::new(VclTerm::var(VarId(99))),
+                                    then_branch: Box::new(VclTerm::bool_lit(true)),
+                                    else_branch: Box::new(call_is_nn(neg_x.clone())),
+                                    origin: None,
+                                },
+                                holes: vec![(VarId(99), ProofStep::Assume("hx_neg".into()))],
+                            }),
+                            Box::new(ProofStep::StepReduce {
+                                from: if_false_term,
+                                to: call_is_nn(neg_x.clone()),
+                                rule: ReduceRule::IfFalse,
+                            }),
+                        )),
+                        dir: RewriteDir::RightToLeft,
+                        base_proof: Box::new(ProofStep::Assume("h_nn_negx".into())),
+                        result_prop: clamp_checked_stmt.clone(),
+                    }),
+                }),
+            }),
+        };
+
+        // Proof of `add_nonneg::ensures::ensures_0`:
+        // `(add_nonneg(a, b)).value() == a.value() + b.value()`
+        let call_add = VclTerm::Call {
+            callee: add_nn,
+            args: vec![VclTerm::var(a_var), VclTerm::var(b_var)],
+            origin: None,
+        };
+        let lhs_ens = VclTerm::CheckedValue {
+            expr: Box::new(call_add),
+            origin: None,
+        };
+        let unfolded_checked = VclTerm::CheckedValue {
+            expr: Box::new(VclTerm::CheckedFromProved {
+                site_id: 0,
+                inner_ty: VclType::Int,
+                pred: pred_nn,
+                expr: Box::new(sum_ab.clone()),
+                origin: None,
+            }),
+            origin: None,
+        };
+        let add_ensures_stmt = VclProp::Eq(lhs_ens, sum_ab.clone());
+        let add_ensures_proof = ProofStep::Trans(
+            Box::new(ProofStep::Cong {
+                template: VclTerm::CheckedValue {
+                    expr: Box::new(VclTerm::var(VarId(98))),
+                    origin: None,
+                },
+                holes: vec![(
+                    VarId(98),
+                    ProofStep::DefUnfold {
+                        callee: add_nn,
+                        args: vec![VclTerm::var(a_var), VclTerm::var(b_var)],
+                        precond_proofs: vec![],
+                    },
+                )],
+            }),
+            Box::new(ProofStep::StepReduce {
+                from: unfolded_checked,
+                to: sum_ab.clone(),
+                rule: ReduceRule::CheckedValueFromProved,
+            }),
+        );
+
+        let ensures_ob = ProofObligation {
+            id: ObligationId {
+                property_kind: PropertyKind::ContractEnsures,
+                target_name: "add_nonneg".into(),
+                target_version: None,
+                contract_name: "AddNonNegSpec".into(),
+                contract_version: None,
+                law_name: "ensures_0".into(),
+            },
+            target_def: add_nn,
+            goal: close_theorem_prop(
+                &[
+                    (a_var, "a".into(), nonneg_ty.clone()),
+                    (b_var, "b".into(), nonneg_ty.clone()),
+                ],
+                &add_ensures_stmt,
+            ),
+        };
+        let checked_ob_0 = ProofObligation {
+            id: ObligationId {
+                property_kind: PropertyKind::CheckedConstruct,
+                target_name: "add_nonneg".into(),
+                target_version: None,
+                contract_name: "add_nonneg".into(),
+                contract_version: None,
+                law_name: "checked_0".into(),
+            },
+            target_def: add_nn,
+            goal: checked_site_vc_prop(&raw_env.defs[1], 0).unwrap(),
+        };
+        assert_eq!(
+            checked_ob_0.id.theorem_key(),
+            "add_nonneg::checked::checked_0"
+        );
+        assert_eq!(
+            checked_ob_0.id.display_id(),
+            "checked:add_nonneg/checked_0@add_nonneg"
+        );
+
+        let pm = ProofModule {
+            module_name: "checked_k22".into(),
+            helper_defs: vec![],
+            lemmas: vec![],
+            theorems: vec![
+                TheoremDecl {
+                    theorem_id: "add_nonneg::checked::checked_0".into(),
+                    target_def: add_nn,
+                    expected_target_digest: None,
+                    params: vec![
+                        (a_var, "a".into(), nonneg_ty.clone()),
+                        (b_var, "b".into(), nonneg_ty.clone()),
+                    ],
+                    statement: add_checked_stmt,
+                    proof: add_checked_proof,
+                },
+                TheoremDecl {
+                    theorem_id: "checked:clamp_abs/checked_1@clamp_abs".into(),
+                    target_def: clamp_nn,
+                    expected_target_digest: None,
+                    params: vec![(x_var, "x".into(), VclType::Int)],
+                    statement: clamp_checked_stmt,
+                    proof: clamp_checked_proof,
+                },
+                TheoremDecl {
+                    theorem_id: "add_nonneg::ensures::ensures_0".into(),
+                    target_def: add_nn,
+                    expected_target_digest: None,
+                    params: vec![
+                        (a_var, "a".into(), nonneg_ty.clone()),
+                        (b_var, "b".into(), nonneg_ty.clone()),
+                    ],
+                    statement: add_ensures_stmt,
+                    proof: add_ensures_proof,
+                },
+            ],
+        };
+
+        let (pre_def_digests, pre_env_digest) = compute_vcl_env_digests(&raw_env).unwrap();
+        let (full_admitted, certs) =
+            admit_env_with_proof_module(&raw_env, &[checked_ob_0, ensures_ob], &pm, 5_000, "vpf")
+                .expect("two-stage CheckedConstruct + ContractEnsures proof must verify");
+
+        assert_eq!(full_admitted.env_digest(), pre_env_digest);
+        for (&did, d_hash) in &pre_def_digests {
+            assert_eq!(&full_admitted.get(did).unwrap().digest, d_hash);
+        }
+        assert_eq!(certs.len(), 3);
+        assert_eq!(certs[0].vcl_version, "vcl-k2-v2");
+        assert_eq!(certs[0].property_kind, PropertyKind::CheckedConstruct);
+        assert!(certs[0].rules_used.iter().any(|r| r == "CheckedPred"));
+        assert_eq!(certs[1].property_kind, PropertyKind::CheckedConstruct);
+        assert_eq!(certs[2].property_kind, PropertyKind::ContractEnsures);
+        assert!(
+            certs[2]
+                .rules_used
+                .iter()
+                .any(|r| r == "StepReduce::CheckedValueFromProved")
+        );
+
+        // 4. ANTI-CIRCULARITY: A bogus function `bad_self(x: Int) -> NonNegInt { NonNegInt::from_proved(x) }`
+        //    attempting to prove `is_nonneg(x)` by unfolding `bad_self(x)` itself (either directly or via a lemma!)
+        //    MUST be rejected!
+        let bad_id = DefId(1);
+        let bad_env = VclEnv {
+            defs: vec![
+                make_is_nonneg_def(pred_nn),
+                VclDef {
+                    id: bad_id,
+                    name: "bad_self".into(),
+                    version: None,
+                    params: vec![(x_var, "x".into(), VclType::Int)],
+                    ret_ty: nonneg_ty.clone(),
+                    requires: None,
+                    body: VclTerm::CheckedFromProved {
+                        site_id: 0,
+                        inner_ty: VclType::Int,
+                        pred: pred_nn,
+                        expr: Box::new(VclTerm::var(x_var)),
+                        origin: None,
+                    },
+                    origin: None,
+                },
+            ],
+            ..Default::default()
+        };
+        let call_bad = VclTerm::Call {
+            callee: bad_id,
+            args: vec![VclTerm::var(x_var)],
+            origin: None,
+        };
+        let circular_step = ProofStep::Rewrite {
+            eq_proof: Box::new(ProofStep::Trans(
+                Box::new(ProofStep::Cong {
+                    template: VclTerm::CheckedValue {
+                        expr: Box::new(VclTerm::var(VarId(77))),
+                        origin: None,
+                    },
+                    holes: vec![(
+                        VarId(77),
+                        ProofStep::DefUnfold {
+                            callee: bad_id,
+                            args: vec![VclTerm::var(x_var)],
+                            precond_proofs: vec![],
+                        },
+                    )],
+                }),
+                Box::new(ProofStep::StepReduce {
+                    from: VclTerm::CheckedValue {
+                        expr: Box::new(VclTerm::CheckedFromProved {
+                            site_id: 0,
+                            inner_ty: VclType::Int,
+                            pred: pred_nn,
+                            expr: Box::new(VclTerm::var(x_var)),
+                            origin: None,
+                        }),
+                        origin: None,
+                    },
+                    to: VclTerm::var(x_var),
+                    rule: ReduceRule::CheckedValueFromProved,
+                }),
+            )),
+            dir: RewriteDir::LeftToRight,
+            base_proof: Box::new(ProofStep::CheckedPred(call_bad)),
+            result_prop: VclProp::BoolTrue(call_is_nn(VclTerm::var(x_var))),
+        };
+
+        let direct_circular_pm = ProofModule {
+            module_name: "circular_direct".into(),
+            helper_defs: vec![],
+            lemmas: vec![],
+            theorems: vec![TheoremDecl {
+                theorem_id: "bad_self::checked::checked_0".into(),
+                target_def: bad_id,
+                expected_target_digest: None,
+                params: vec![(x_var, "x".into(), VclType::Int)],
+                statement: VclProp::BoolTrue(call_is_nn(VclTerm::var(x_var))),
+                proof: circular_step.clone(),
+            }],
+        };
+        assert!(matches!(
+            admit_env_with_proof_module(&bad_env, &[], &direct_circular_pm, 1_000, "vpf"),
+            Err(KernelError::ProofRejected { .. })
+        ));
+
+        let lemma_circular_pm = ProofModule {
+            module_name: "circular_via_lemma".into(),
+            helper_defs: vec![],
+            lemmas: vec![LemmaDecl {
+                name: "sneaky".into(),
+                params: vec![(x_var, "x".into(), VclType::Int)],
+                statement: VclProp::BoolTrue(call_is_nn(VclTerm::var(x_var))),
+                proof: circular_step,
+            }],
+            theorems: vec![TheoremDecl {
+                theorem_id: "bad_self::checked::checked_0".into(),
+                target_def: bad_id,
+                expected_target_digest: None,
+                params: vec![(x_var, "x".into(), VclType::Int)],
+                statement: VclProp::BoolTrue(call_is_nn(VclTerm::var(x_var))),
+                proof: ProofStep::UseLemma {
+                    name: "sneaky".into(),
+                    args: vec![VclTerm::var(x_var)],
+                },
+            }],
+        };
+        assert!(matches!(
+            admit_env_with_proof_module(&bad_env, &[], &lemma_circular_pm, 1_000, "vpf"),
+            Err(KernelError::ProofRejected { .. })
+        ));
+
+        // 5. Forging `CheckedPred(CheckedFromProved(-5))` directly in a proof step MUST be rejected!
+        let forged_from_proved_pm = ProofModule {
+            module_name: "forged_from_proved_step".into(),
+            helper_defs: vec![],
+            lemmas: vec![],
+            theorems: vec![TheoremDecl {
+                theorem_id: "is_nonneg::forged_fp".into(),
+                target_def: pred_nn,
+                expected_target_digest: None,
+                params: vec![],
+                statement: VclProp::BoolTrue(call_is_nn(VclTerm::CheckedValue {
+                    expr: Box::new(VclTerm::CheckedFromProved {
+                        site_id: 0,
+                        inner_ty: VclType::Int,
+                        pred: pred_nn,
+                        expr: Box::new(VclTerm::int_lit(-5)),
+                        origin: None,
+                    }),
+                    origin: None,
+                })),
+                proof: ProofStep::CheckedPred(VclTerm::CheckedFromProved {
+                    site_id: 0,
+                    inner_ty: VclType::Int,
+                    pred: pred_nn,
+                    expr: Box::new(VclTerm::int_lit(-5)),
+                    origin: None,
+                }),
+            }],
+        };
+        assert!(matches!(
+            check_proof(&full_admitted, &forged_from_proved_pm, 1_000),
+            Err(KernelError::ProofRejected { .. })
+        ));
+    }
+
+    #[test]
+    fn k2_2_closed_constant_auto_discharge_and_multi_site_pair_sorted() {
+        // Predicate `is_pair_sorted(xs: List<Int>) -> Bool`:
+        // `match list_get(xs, 0) { Some(x0) => match list_get(xs, 1) { Some(x1) => x0 <= x1, None => true }, None => true }`
+        let pred_sorted = DefId(0);
+        let list_int = VclType::List(Box::new(VclType::Int));
+        let sorted_ty = VclType::Checked {
+            inner: Box::new(list_int.clone()),
+            pred: pred_sorted,
+        };
+        let xs_var = VarId(0);
+        let x0_var = VarId(1);
+        let x1_var = VarId(2);
+
+        let is_pair_sorted = VclDef {
+            id: pred_sorted,
+            name: "is_pair_sorted".into(),
+            version: None,
+            params: vec![(xs_var, "xs".into(), list_int.clone())],
+            ret_ty: VclType::Bool,
+            requires: None,
+            body: VclTerm::Match {
+                scrutinee: Box::new(VclTerm::Container {
+                    op: VclContainerOp::ListGet {
+                        list: Box::new(VclTerm::var(xs_var)),
+                        index: Box::new(VclTerm::int_lit(0)),
+                    },
+                    origin: None,
+                }),
+                arms: vec![
+                    VclMatchArm {
+                        pattern: VclPattern::OptionSome(Box::new(VclPattern::Bind(x0_var))),
+                        guard: None,
+                        body: VclTerm::Match {
+                            scrutinee: Box::new(VclTerm::Container {
+                                op: VclContainerOp::ListGet {
+                                    list: Box::new(VclTerm::var(xs_var)),
+                                    index: Box::new(VclTerm::int_lit(1)),
+                                },
+                                origin: None,
+                            }),
+                            arms: vec![
+                                VclMatchArm {
+                                    pattern: VclPattern::OptionSome(Box::new(VclPattern::Bind(
+                                        x1_var,
+                                    ))),
+                                    guard: None,
+                                    body: bin(
+                                        VclBinOp::Le,
+                                        VclTerm::var(x0_var),
+                                        VclTerm::var(x1_var),
+                                    ),
+                                },
+                                VclMatchArm {
+                                    pattern: VclPattern::OptionNone,
+                                    guard: None,
+                                    body: VclTerm::bool_lit(true),
+                                },
+                            ],
+                            origin: None,
+                        },
+                    },
+                    VclMatchArm {
+                        pattern: VclPattern::OptionNone,
+                        guard: None,
+                        body: VclTerm::bool_lit(true),
+                    },
+                ],
+                origin: None,
+            },
+            origin: None,
+        };
+
+        // 1. Closed constant `[1, 2]` auto-discharges via bounded closed evaluation (`eval_closed`),
+        //    whereas `[3, 1]` is rejected with `UnresolvedCheckedConstruct`!
+        let closed_ok_env = VclEnv {
+            defs: vec![
+                is_pair_sorted.clone(),
+                VclDef {
+                    id: DefId(1),
+                    name: "const_sorted_ok".into(),
+                    version: None,
+                    params: vec![],
+                    ret_ty: sorted_ty.clone(),
+                    requires: None,
+                    body: VclTerm::CheckedFromProved {
+                        site_id: 0,
+                        inner_ty: list_int.clone(),
+                        pred: pred_sorted,
+                        expr: Box::new(VclTerm::ListLit {
+                            elem_ty: VclType::Int,
+                            items: vec![VclTerm::int_lit(1), VclTerm::int_lit(2)],
+                            origin: None,
+                        }),
+                        origin: None,
+                    },
+                    origin: None,
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(admit_env(&closed_ok_env).is_ok());
+
+        let closed_bad_env = VclEnv {
+            defs: vec![
+                is_pair_sorted.clone(),
+                VclDef {
+                    id: DefId(1),
+                    name: "const_sorted_bad".into(),
+                    version: None,
+                    params: vec![],
+                    ret_ty: sorted_ty.clone(),
+                    requires: None,
+                    body: VclTerm::CheckedFromProved {
+                        site_id: 4,
+                        inner_ty: list_int.clone(),
+                        pred: pred_sorted,
+                        expr: Box::new(VclTerm::ListLit {
+                            elem_ty: VclType::Int,
+                            items: vec![VclTerm::int_lit(3), VclTerm::int_lit(1)],
+                            origin: None,
+                        }),
+                        origin: None,
+                    },
+                    origin: None,
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(matches!(
+            admit_env(&closed_bad_env),
+            Err(KernelError::UnresolvedCheckedConstruct { site_id: 4, .. })
+        ));
+
+        // 2. Multi-site `pair_sorted(a, b)`: BOTH site #0 (`[a, b]`) and site #1 (`[b, a]`)
+        //    are un-auto-discharged; omitting site #1 MUST fail with `UnresolvedCheckedConstruct { site_id: 1 }`!
+        let a_var = VarId(10);
+        let b_var = VarId(11);
+        let pair_ab = VclTerm::ListLit {
+            elem_ty: VclType::Int,
+            items: vec![VclTerm::var(a_var), VclTerm::var(b_var)],
+            origin: None,
+        };
+        let pair_ba = VclTerm::ListLit {
+            elem_ty: VclType::Int,
+            items: vec![VclTerm::var(b_var), VclTerm::var(a_var)],
+            origin: None,
+        };
+        let pair_def_id = DefId(1);
+        let pair_sorted_def = VclDef {
+            id: pair_def_id,
+            name: "pair_sorted".into(),
+            version: None,
+            params: vec![
+                (a_var, "a".into(), VclType::Int),
+                (b_var, "b".into(), VclType::Int),
+            ],
+            ret_ty: sorted_ty,
+            requires: None,
+            body: VclTerm::If {
+                cond: Box::new(bin(VclBinOp::Le, VclTerm::var(a_var), VclTerm::var(b_var))),
+                then_branch: Box::new(VclTerm::CheckedFromProved {
+                    site_id: 0,
+                    inner_ty: list_int.clone(),
+                    pred: pred_sorted,
+                    expr: Box::new(pair_ab.clone()),
+                    origin: None,
+                }),
+                else_branch: Box::new(VclTerm::CheckedFromProved {
+                    site_id: 1,
+                    inner_ty: list_int,
+                    pred: pred_sorted,
+                    expr: Box::new(pair_ba.clone()),
+                    origin: None,
+                }),
+                origin: None,
+            },
+            origin: None,
+        };
+
+        let pair_env = VclEnv {
+            defs: vec![is_pair_sorted, pair_sorted_def],
+            ..Default::default()
+        };
+        let sites = unproved_checked_sites_in_env(&pair_env).unwrap();
+        assert_eq!(sites.len(), 2);
+        assert_eq!(sites[0].2, 0);
+        assert_eq!(sites[1].2, 1);
+
+        let empty_pm = ProofModule {
+            module_name: "missing_sites".into(),
+            helper_defs: vec![],
+            lemmas: vec![],
+            theorems: vec![],
+        };
+        assert!(matches!(
+            admit_env_with_proof_module(&pair_env, &[], &empty_pm, 1_000, "vpf"),
+            Err(KernelError::UnresolvedCheckedConstruct { site_id: 0, .. })
         ));
     }
 }

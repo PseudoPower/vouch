@@ -883,6 +883,11 @@ fn encode_type_canon(ty: &VclType, out: &mut Vec<u8>) {
             encode_type_canon(ret_ty, out);
             encode_type_canon(state_ty, out);
         }
+        VclType::Checked { inner, pred } => {
+            out.push(11);
+            encode_type_canon(inner, out);
+            push_u32(out, pred.0);
+        }
     }
 }
 
@@ -976,6 +981,16 @@ fn encode_value_canon(val: &VclValue, out: &mut Vec<u8>) {
             encode_type_canon(state_ty, out);
             out.push(u8::from(*is_return));
             encode_value_canon(payload, out);
+        }
+        VclValue::Checked {
+            inner_ty,
+            pred,
+            value,
+        } => {
+            out.push(11);
+            encode_type_canon(inner_ty, out);
+            push_u32(out, pred.0);
+            encode_value_canon(value, out);
         }
     }
 }
@@ -1364,6 +1379,32 @@ fn encode_term_canon(
             for a in env_args {
                 encode_term_canon(a, bound, next_idx, out);
             }
+        }
+        VclTerm::CheckedCheck {
+            inner_ty,
+            pred,
+            expr,
+            ..
+        } => {
+            out.push(27);
+            encode_type_canon(inner_ty, out);
+            push_u32(out, pred.0);
+            encode_term_canon(expr, bound, next_idx, out);
+        }
+        VclTerm::CheckedFromProved {
+            inner_ty,
+            pred,
+            expr,
+            ..
+        } => {
+            out.push(28);
+            encode_type_canon(inner_ty, out);
+            push_u32(out, pred.0);
+            encode_term_canon(expr, bound, next_idx, out);
+        }
+        VclTerm::CheckedValue { expr, .. } => {
+            out.push(29);
+            encode_term_canon(expr, bound, next_idx, out);
         }
     }
 }

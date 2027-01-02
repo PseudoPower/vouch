@@ -12,11 +12,7 @@ pub fn eval_closed(
     term: &VclTerm,
     max_steps: u64,
 ) -> Result<(VclValue, u64), KernelError> {
-    let reg = TypeRegistry {
-        structs: env.structs.iter().map(|(&k, v)| (k, v)).collect(),
-        enums: env.enums.iter().map(|(&k, v)| (k, v)).collect(),
-        defs: env.defs.iter().map(|(&k, v)| (k, &v.def)).collect(),
-    };
+    let reg = TypeRegistry::from_admitted(env);
     let _ = typecheck_term(term, &BTreeMap::new(), &reg, "closed term")?;
     let mut fuel = max_steps;
     let mut empty = BTreeMap::new();
@@ -963,6 +959,81 @@ fn eval_term_mut(
                         key_ty,
                         val_ty: out_val_ty,
                         entries: out_entries,
+                    }),
+                };
+            }
+            VclTerm::CheckedCheck {
+                inner_ty,
+                pred,
+                expr,
+                origin,
+            } => {
+                let v = match eval_term_mut(env, expr, locals, fuel, limit) {
+                    Ok(v) => v,
+                    Err(e) => break Err(e),
+                };
+                let checked_ty = VclType::Checked {
+                    inner: Box::new(inner_ty.clone()),
+                    pred: *pred,
+                };
+                break match invoke_def(env, *pred, std::slice::from_ref(&v), fuel, limit, origin) {
+                    Ok(VclValue::Bool(true)) => Ok(VclValue::Option {
+                        elem_ty: checked_ty,
+                        value: Some(Box::new(VclValue::Checked {
+                            inner_ty: inner_ty.clone(),
+                            pred: *pred,
+                            value: Box::new(v),
+                        })),
+                    }),
+                    Ok(VclValue::Bool(false)) => Ok(VclValue::Option {
+                        elem_ty: checked_ty,
+                        value: None,
+                    }),
+                    Ok(other) => Err(KernelError::TypeMismatch {
+                        context: "Checked::check predicate evaluation".to_string(),
+                        expected: "Bool".to_string(),
+                        actual: other.ty().to_string(),
+                        origin: origin.clone(),
+                    }),
+                    Err(e) => Err(e),
+                };
+            }
+            VclTerm::CheckedFromProved {
+                inner_ty,
+                pred,
+                expr,
+                origin,
+                ..
+            } => {
+                let v = match eval_term_mut(env, expr, locals, fuel, limit) {
+                    Ok(v) => v,
+                    Err(e) => break Err(e),
+                };
+                break match invoke_def(env, *pred, std::slice::from_ref(&v), fuel, limit, origin) {
+                    Ok(VclValue::Bool(true)) => Ok(VclValue::Checked {
+                        inner_ty: inner_ty.clone(),
+                        pred: *pred,
+                        value: Box::new(v),
+                    }),
+                    Ok(_) => Err(KernelError::StuckDomainError {
+                        op: "checked_from_proved",
+                        origin: origin.clone(),
+                    }),
+                    Err(e) => Err(e),
+                };
+            }
+            VclTerm::CheckedValue { expr, origin } => {
+                let v = match eval_term_mut(env, expr, locals, fuel, limit) {
+                    Ok(v) => v,
+                    Err(e) => break Err(e),
+                };
+                break match v {
+                    VclValue::Checked { value, .. } => Ok(*value),
+                    other => Err(KernelError::TypeMismatch {
+                        context: "Checked::value evaluation".to_string(),
+                        expected: "Checked<T, P>".to_string(),
+                        actual: other.ty().to_string(),
+                        origin: origin.clone(),
                     }),
                 };
             }

@@ -104,8 +104,10 @@ pub fn compile_module_with_obligations(
     }
 
     // 5. Compile theorems
-    let target_def = lowered.target_def;
-    let target_digest = admitted.get(target_def).map(|a| a.digest.clone());
+    let default_target_def = lowered.target_def;
+    let precomputed_digests = vouch_kernel::compute_vcl_env_digests(&lowered.env)
+        .ok()
+        .map(|(m, _)| m);
     let mut theorems = Vec::with_capacity(ast.theorems.len());
     for thm in &ast.theorems {
         let mut scope = BTreeMap::new();
@@ -127,14 +129,49 @@ pub fn compile_module_with_obligations(
         let statement = ctx.compile_prop(&thm.statement, &scope, &names)?;
         let closed_script_stmt = close_theorem_prop(&params, &statement);
 
-        // If `thm.theorem_id` targets a unique ContractLaw obligation whose goal has
-        // contract/law preconditions `P_1 ==> ... ==> Q` and the script proves the exact
+        let all_id_matches: Vec<&ProofObligation> = obligations
+            .iter()
+            .filter(|ob| {
+                ob.id.theorem_key() == thm.theorem_id || ob.id.display_id() == thm.theorem_id
+            })
+            .collect();
+        let thm_target_def = if all_id_matches.len() == 1 {
+            all_id_matches[0].target_def
+        } else if all_id_matches
+            .iter()
+            .any(|ob| ob.target_def == default_target_def)
+        {
+            default_target_def
+        } else if let Some((fn_name, _)) = thm.theorem_id.split_once("::checked::")
+            && let Some(&did) = ctx.defs_by_name.get(fn_name)
+        {
+            did
+        } else if let Some(rest) = thm.theorem_id.strip_prefix("checked:")
+            && let Some((fn_name, _)) = rest.split_once('/')
+            && let Some(&did) = ctx.defs_by_name.get(fn_name)
+        {
+            did
+        } else {
+            default_target_def
+        };
+
+        let target_digest = admitted
+            .get(thm_target_def)
+            .map(|a| a.digest.clone())
+            .or_else(|| {
+                precomputed_digests
+                    .as_ref()
+                    .and_then(|m| m.get(&thm_target_def).cloned())
+            });
+
+        // If `thm.theorem_id` targets a unique source obligation whose goal has
+        // contract/law/fn preconditions `P_1 ==> ... ==> Q` and the script proves the exact
         // consequent `Q` (with matching parameter order and types), introduce `P_i` via
         // kernel `ImplIntro` so the kernel replays every step to derive exact `ob.goal`.
         let matched_obs: Vec<&ProofObligation> = obligations
             .iter()
             .filter(|ob| {
-                ob.target_def == target_def
+                ob.target_def == thm_target_def
                     && (ob.id.theorem_key() == thm.theorem_id
                         || ob.id.display_id() == thm.theorem_id)
             })
@@ -181,8 +218,8 @@ pub fn compile_module_with_obligations(
 
         theorems.push(TheoremDecl {
             theorem_id: thm.theorem_id.clone(),
-            target_def,
-            expected_target_digest: target_digest.clone(),
+            target_def: thm_target_def,
+            expected_target_digest: target_digest,
             params,
             statement: final_statement,
             proof: final_proof,
@@ -375,13 +412,9 @@ impl CompileCtx {
                         id.0
                     ))
                 })?;
-                let admitted_def = admitted.get(id).ok_or_else(|| {
-                    VpfError::new(format!(
-                        "lifted closure @lifted({kind}, {idx}) -> DefId({}) is missing from admitted environment",
-                        id.0
-                    ))
-                })?;
-                if admitted_def.def != *lowered_def {
+                if let Some(admitted_def) = admitted.get(id)
+                    && admitted_def.def != *lowered_def
+                {
                     return Err(VpfError::new(format!(
                         "lifted closure @lifted({kind}, {idx}) -> DefId({}) differs between lowered and admitted environments",
                         id.0
@@ -552,6 +585,34 @@ impl CompileCtx {
                 ret_ty: Box::new(self.resolve_type(r)?),
                 state_ty: Box::new(self.resolve_type(s)?),
             }),
+            TypeExpr::Checked { inner, pred, pos } => {
+                let inner_ty = self.resolve_type(inner)?;
+                let &pred_id = self.defs_by_name.get(pred).ok_or_else(|| {
+                    VpfError::at(
+                        format!("unknown Checked predicate '{pred}'"),
+                        pos.line,
+                        pos.column,
+                    )
+                })?;
+                let pred_def = &self.defs_by_id[&pred_id];
+                if pred_def.params.len() != 1
+                    || pred_def.params[0].2 != inner_ty
+                    || pred_def.ret_ty != VclType::Bool
+                    || pred_def.requires.is_some()
+                {
+                    return Err(VpfError::at(
+                        format!(
+                            "invalid Checked predicate '{pred}': expected total unary predicate `({inner_ty}) -> Bool` without `requires`"
+                        ),
+                        pos.line,
+                        pos.column,
+                    ));
+                }
+                Ok(VclType::Checked {
+                    inner: Box::new(inner_ty),
+                    pred: pred_id,
+                })
+            }
             TypeExpr::Named(name, pos) => {
                 if let Some(aliased) = self.type_aliases.get(name) {
                     return Ok(aliased.clone());
@@ -1334,11 +1395,32 @@ impl CompileCtx {
                     VclType::Struct(sid),
                 ))
             }
+            TermKind::CheckedConstruct {
+                target,
+                is_check,
+                arg,
+            } => {
+                self.compile_checked_construct(target, *is_check, arg, scope, names, expected, pos)
+            }
             TermKind::EnumLit {
                 enum_name,
                 variant_name,
                 payload,
             } => {
+                if let (Some(en), Some(pexpr)) = (enum_name.as_deref(), payload.as_deref())
+                    && matches!(variant_name.as_str(), "check" | "from_proved")
+                    && !self.enums_by_name.contains_key(en)
+                {
+                    return self.compile_checked_construct(
+                        &CheckedTargetAst::Alias(en.to_string(), pos),
+                        variant_name == "check",
+                        pexpr,
+                        scope,
+                        names,
+                        expected,
+                        pos,
+                    );
+                }
                 let (eid, vidx, expected_pty) =
                     self.resolve_enum_variant(enum_name.as_deref(), variant_name, expected, pos)?;
                 let vpayload = match (expected_pty, payload) {
@@ -2226,6 +2308,24 @@ impl CompileCtx {
                     ty,
                 )))
             }
+            "checked_value" => {
+                expect_arity(1)?;
+                let (c, ty) = self.compile_term(&args[0], scope, names, None)?;
+                let VclType::Checked { inner, .. } = ty else {
+                    return Err(VpfError::at(
+                        format!("checked_value expects Checked<T, P>, got {ty}"),
+                        pos.line,
+                        pos.column,
+                    ));
+                };
+                Ok(Some((
+                    VclTerm::CheckedValue {
+                        expr: Box::new(c),
+                        origin: None,
+                    },
+                    *inner,
+                )))
+            }
             _ => Ok(None),
         }
     }
@@ -2409,6 +2509,33 @@ impl CompileCtx {
                     VclType::List(elem_ty),
                 ))
             }
+            (VclType::List(elem_ty), "get") if args.len() == 1 => {
+                let (i, ity) = self.compile_term(&args[0], scope, names, Some(&VclType::Int))?;
+                if ity != VclType::Int {
+                    return Err(VpfError::at(
+                        format!(".get index mismatch: expected Int, got {ity}"),
+                        pos.line,
+                        pos.column,
+                    ));
+                }
+                Ok((
+                    VclTerm::Container {
+                        op: VclContainerOp::ListGet {
+                            list: Box::new(recv),
+                            index: Box::new(i),
+                        },
+                        origin: None,
+                    },
+                    VclType::Option(elem_ty),
+                ))
+            }
+            (VclType::Checked { inner, .. }, "value") if args.is_empty() => Ok((
+                VclTerm::CheckedValue {
+                    expr: Box::new(recv),
+                    origin: None,
+                },
+                *inner,
+            )),
             (ty, m) => Err(VpfError::at(
                 format!(
                     "unsupported method '.{m}' with {} arg(s) on type {ty}",
@@ -2417,6 +2544,114 @@ impl CompileCtx {
                 pos.line,
                 pos.column,
             )),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compile_checked_construct(
+        &mut self,
+        target: &CheckedTargetAst,
+        is_check: bool,
+        arg: &TermExpr,
+        scope: &BTreeMap<VarId, VclType>,
+        names: &BTreeMap<String, VarId>,
+        expected: Option<&VclType>,
+        pos: SpanPos,
+    ) -> Result<(VclTerm, VclType), VpfError> {
+        let checked_ty = match target {
+            CheckedTargetAst::Explicit { inner, pred, pos } => {
+                self.resolve_type(&TypeExpr::Checked {
+                    inner: inner.clone(),
+                    pred: pred.clone(),
+                    pos: *pos,
+                })?
+            }
+            CheckedTargetAst::Alias(alias, apos) => {
+                let ty = self.type_aliases.get(alias).cloned().ok_or_else(|| {
+                    VpfError::at(
+                        format!(
+                            "unknown Checked type alias '{alias}' (declare `type {alias} = Checked<T, P>;` in proof_module)"
+                        ),
+                        apos.line,
+                        apos.column,
+                    )
+                })?;
+                if !matches!(ty, VclType::Checked { .. }) {
+                    return Err(VpfError::at(
+                        format!("type alias '{alias}' resolves to {ty}, expected Checked<T, P>"),
+                        apos.line,
+                        apos.column,
+                    ));
+                }
+                ty
+            }
+            CheckedTargetAst::Inferred => {
+                if is_check {
+                    match expected {
+                        Some(VclType::Option(inner_opt))
+                            if matches!(inner_opt.as_ref(), VclType::Checked { .. }) =>
+                        {
+                            (**inner_opt).clone()
+                        }
+                        _ => {
+                            return Err(VpfError::at(
+                                "cannot infer `Checked<T, P>` type for `Checked::check(...)`; use `Checked::<T, P>::check(...)` or `<Alias>::check(...)`",
+                                pos.line,
+                                pos.column,
+                            ));
+                        }
+                    }
+                } else {
+                    match expected {
+                        Some(cty @ VclType::Checked { .. }) => cty.clone(),
+                        _ => {
+                            return Err(VpfError::at(
+                                "cannot infer `Checked<T, P>` type for `Checked::from_proved(...)`; use `Checked::<T, P>::from_proved(...)` or `<Alias>::from_proved(...)`",
+                                pos.line,
+                                pos.column,
+                            ));
+                        }
+                    }
+                }
+            }
+        };
+
+        let VclType::Checked { inner, pred } = &checked_ty else {
+            unreachable!("checked_ty is guaranteed to be VclType::Checked")
+        };
+        let (varg, actual_ty) = self.compile_term(arg, scope, names, Some(inner))?;
+        if &actual_ty != inner.as_ref() {
+            return Err(VpfError::at(
+                format!(
+                    "Checked::{} argument type mismatch: expected {inner}, got {actual_ty}",
+                    if is_check { "check" } else { "from_proved" }
+                ),
+                arg.pos.line,
+                arg.pos.column,
+            ));
+        }
+
+        if is_check {
+            Ok((
+                VclTerm::CheckedCheck {
+                    inner_ty: (**inner).clone(),
+                    pred: *pred,
+                    expr: Box::new(varg),
+                    origin: None,
+                },
+                VclType::Option(Box::new(checked_ty)),
+            ))
+        } else {
+            Ok((
+                VclTerm::CheckedFromProved {
+                    site_id: 0,
+                    inner_ty: (**inner).clone(),
+                    pred: *pred,
+                    expr: Box::new(varg),
+                    origin: None,
+                },
+                checked_ty,
+            ))
         }
     }
 
@@ -2726,6 +2961,22 @@ impl CompileCtx {
                 };
                 let v = self.defs_by_id.get(map_def)?.ret_ty.clone();
                 Some(VclType::Map(k, Box::new(v)))
+            }
+            VclTerm::CheckedCheck { inner_ty, pred, .. } => {
+                Some(VclType::Option(Box::new(VclType::Checked {
+                    inner: Box::new(inner_ty.clone()),
+                    pred: *pred,
+                })))
+            }
+            VclTerm::CheckedFromProved { inner_ty, pred, .. } => Some(VclType::Checked {
+                inner: Box::new(inner_ty.clone()),
+                pred: *pred,
+            }),
+            VclTerm::CheckedValue { expr, .. } => {
+                let VclType::Checked { inner, .. } = self.infer_vcl_type(expr, scope)? else {
+                    return None;
+                };
+                Some(*inner)
             }
         }
     }
@@ -3112,6 +3363,37 @@ impl CompileCtx {
                         hyp_b: Box::new(ProofStep::Assume(hb.to_string())),
                         target: state.goal.clone(),
                     };
+                }
+
+                TacticKind::CheckedPred { term, as_name } => {
+                    let (vt, ty) = self.compile_term(term, &state.scope, &state.names, None)?;
+                    let VclType::Checked { pred, .. } = ty else {
+                        return Err(VpfError::at(
+                            format!("checked_pred expects a term of type Checked<T, P>, got {ty}"),
+                            pos.line,
+                            pos.column,
+                        ));
+                    };
+                    let step = ProofStep::CheckedPred(vt.clone());
+                    let derived_prop = VclProp::BoolTrue(VclTerm::Call {
+                        callee: pred,
+                        args: vec![VclTerm::CheckedValue {
+                            expr: Box::new(vt),
+                            origin: None,
+                        }],
+                        origin: None,
+                    });
+                    if rest.is_empty() && as_name.is_none() {
+                        break adapt_proof_to_goal(step, &derived_prop, &state.goal);
+                    }
+                    let out_name = as_name.clone().unwrap_or_else(|| "h_checked".to_string());
+                    state.hyps.insert(out_name.clone(), derived_prop.clone());
+                    frames.push(WrapFrame::Cut {
+                        name: out_name,
+                        prop: derived_prop,
+                        proof: step,
+                    });
+                    idx += 1;
                 }
             }
         };
@@ -5295,6 +5577,66 @@ impl CompileCtx {
                     },
                 )
             }
+            VclTerm::CheckedCheck {
+                inner_ty,
+                pred,
+                expr,
+                origin,
+            } => {
+                let (te, ne) = sub(expr, self, &mut holes, pending_cuts, fresh_cache);
+                (
+                    VclTerm::CheckedCheck {
+                        inner_ty: inner_ty.clone(),
+                        pred: *pred,
+                        expr: Box::new(te),
+                        origin: origin.clone(),
+                    },
+                    VclTerm::CheckedCheck {
+                        inner_ty: inner_ty.clone(),
+                        pred: *pred,
+                        expr: Box::new(ne),
+                        origin: origin.clone(),
+                    },
+                )
+            }
+            VclTerm::CheckedFromProved {
+                site_id,
+                inner_ty,
+                pred,
+                expr,
+                origin,
+            } => {
+                let (te, ne) = sub(expr, self, &mut holes, pending_cuts, fresh_cache);
+                (
+                    VclTerm::CheckedFromProved {
+                        site_id: *site_id,
+                        inner_ty: inner_ty.clone(),
+                        pred: *pred,
+                        expr: Box::new(te),
+                        origin: origin.clone(),
+                    },
+                    VclTerm::CheckedFromProved {
+                        site_id: *site_id,
+                        inner_ty: inner_ty.clone(),
+                        pred: *pred,
+                        expr: Box::new(ne),
+                        origin: origin.clone(),
+                    },
+                )
+            }
+            VclTerm::CheckedValue { expr, origin } => {
+                let (te, ne) = sub(expr, self, &mut holes, pending_cuts, fresh_cache);
+                (
+                    VclTerm::CheckedValue {
+                        expr: Box::new(te),
+                        origin: origin.clone(),
+                    },
+                    VclTerm::CheckedValue {
+                        expr: Box::new(ne),
+                        origin: origin.clone(),
+                    },
+                )
+            }
         };
 
         if holes.is_empty() {
@@ -5813,6 +6155,12 @@ impl CompileCtx {
                     None
                 }
             }
+            VclTerm::CheckedValue { expr, .. } => match expr.as_ref() {
+                VclTerm::CheckedFromProved { expr: inner, .. } => {
+                    mk((**inner).clone(), ReduceRule::CheckedValueFromProved)
+                }
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -6796,6 +7144,34 @@ fn replace_term_inner(
                 .collect(),
             origin: origin.clone(),
         },
+        VclTerm::CheckedCheck {
+            inner_ty,
+            pred,
+            expr,
+            origin,
+        } => VclTerm::CheckedCheck {
+            inner_ty: inner_ty.clone(),
+            pred: *pred,
+            expr: Box::new(replace_term_inner(expr, src, dst, bound)),
+            origin: origin.clone(),
+        },
+        VclTerm::CheckedFromProved {
+            site_id,
+            inner_ty,
+            pred,
+            expr,
+            origin,
+        } => VclTerm::CheckedFromProved {
+            site_id: *site_id,
+            inner_ty: inner_ty.clone(),
+            pred: *pred,
+            expr: Box::new(replace_term_inner(expr, src, dst, bound)),
+            origin: origin.clone(),
+        },
+        VclTerm::CheckedValue { expr, origin } => VclTerm::CheckedValue {
+            expr: Box::new(replace_term_inner(expr, src, dst, bound)),
+            origin: origin.clone(),
+        },
     }
 }
 
@@ -6846,7 +7222,10 @@ fn collect_fv_term(term: &VclTerm, bound: &BTreeSet<VarId>, out: &mut BTreeSet<V
         | VclTerm::SomeLit { value: expr, .. }
         | VclTerm::FieldProj { base: expr, .. }
         | VclTerm::StepContinue { state: expr, .. }
-        | VclTerm::StepReturn { value: expr, .. } => collect_fv_term(expr, bound, out),
+        | VclTerm::StepReturn { value: expr, .. }
+        | VclTerm::CheckedCheck { expr, .. }
+        | VclTerm::CheckedFromProved { expr, .. }
+        | VclTerm::CheckedValue { expr, .. } => collect_fv_term(expr, bound, out),
         VclTerm::Binary { lhs, rhs, .. }
         | VclTerm::ListCons {
             head: lhs,
@@ -7000,7 +7379,10 @@ fn collect_all_vars_in_term(root: &VclTerm, out: &mut BTreeSet<VarId>) {
             | VclTerm::SomeLit { value: expr, .. }
             | VclTerm::FieldProj { base: expr, .. }
             | VclTerm::StepContinue { state: expr, .. }
-            | VclTerm::StepReturn { value: expr, .. } => stack.push(expr),
+            | VclTerm::StepReturn { value: expr, .. }
+            | VclTerm::CheckedCheck { expr, .. }
+            | VclTerm::CheckedFromProved { expr, .. }
+            | VclTerm::CheckedValue { expr, .. } => stack.push(expr),
             VclTerm::Binary { lhs, rhs, .. }
             | VclTerm::ListCons {
                 head: lhs,

@@ -921,17 +921,19 @@ pub fn probe_contract_cross_laws(
 }
 
 /// Type-directed candidate value pools extracted from the valid input set `X`.
-struct ValuePools {
+struct ValuePools<'a> {
+    module: &'a SirModule,
     by_type: BTreeMap<ValType, BTreeSet<SirValue>>,
 }
 
-impl ValuePools {
+impl<'a> ValuePools<'a> {
     fn from_valid_inputs(
-        module: &SirModule,
+        module: &'a SirModule,
         contract: &SirContract,
         valid_xs: &[Vec<SirValue>],
     ) -> Self {
         let mut pools = Self {
+            module,
             by_type: BTreeMap::new(),
         };
         pools
@@ -1015,16 +1017,46 @@ impl ValuePools {
                     self.collect_value(module, pty, p);
                 }
             }
+            (ValType::Checked { inner, .. }, SirValue::Checked { value, .. }) => {
+                self.collect_value(module, inner, value);
+            }
             _ => {}
         }
     }
 
     fn values_for_type(&self, ty: &ValType) -> Vec<SirValue> {
-        let mut vals: Vec<SirValue> = self
-            .by_type
-            .get(ty)
-            .map(|set| set.iter().cloned().collect())
-            .unwrap_or_default();
+        let mut set: BTreeSet<SirValue> = self.by_type.get(ty).cloned().unwrap_or_default();
+
+        if let ValType::Checked {
+            inner,
+            pred_id,
+            pred_name,
+        } = ty
+        {
+            let fuel = SearchBudget::default().fuel_per_eval;
+            let resolved_pred_id = self
+                .module
+                .function(*pred_id)
+                .or_else(|| self.module.find_function(pred_name))
+                .map_or(*pred_id, |f| f.id);
+            for inner_cand in self.values_for_type(inner) {
+                if crate::eval_checked_predicate(
+                    self.module,
+                    resolved_pred_id,
+                    pred_name,
+                    &inner_cand,
+                    fuel,
+                ) {
+                    set.insert(SirValue::Checked {
+                        pred_id: resolved_pred_id,
+                        pred_name: pred_name.clone(),
+                        value: Box::new(inner_cand),
+                    });
+                }
+            }
+        }
+
+        let mut vals: Vec<SirValue> = set.into_iter().collect();
 
         if vals.is_empty() && *ty == ValType::Int {
             vals.push(SirValue::Int(BigInt::zero()));
@@ -1124,7 +1156,10 @@ fn collect_expr_call_events(expr: &SirExpr, target: ContractId, out: &mut Vec<Ca
         | TypedExprKind::OptionSome { value: inner, .. }
         | TypedExprKind::FieldProj { base: inner, .. }
         | TypedExprKind::Unary { expr: inner, .. }
-        | TypedExprKind::Return { value: inner } => {
+        | TypedExprKind::Return { value: inner }
+        | TypedExprKind::CheckedCheck { expr: inner, .. }
+        | TypedExprKind::CheckedFromProved { expr: inner, .. }
+        | TypedExprKind::CheckedValue { expr: inner, .. } => {
             collect_expr_call_events(inner, target, out);
         }
         TypedExprKind::EnumLit { payload, .. } => {

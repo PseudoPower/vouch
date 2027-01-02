@@ -1530,22 +1530,63 @@ impl Parser {
                 self.bump();
                 if self.at(&TokenKind::ColonColon) {
                     self.bump();
-                    let (vname, vspan) = self.expect_ident("expected variant name after '::'")?;
-                    if self.at(&TokenKind::LParen) {
+                    if self.at(&TokenKind::Lt) {
+                        let lt_tok = self.bump();
+                        let mut type_args = Vec::new();
+                        while !self.at(&TokenKind::Gt) && !self.at(&TokenKind::Eof) {
+                            type_args.push(self.parse_type()?);
+                            if self.at(&TokenKind::Comma) {
+                                self.bump();
+                            } else {
+                                break;
+                            }
+                        }
+                        let gt_tok = self.expect(
+                            &TokenKind::Gt,
+                            "expected '>' closing turbofish type arguments",
+                        )?;
+                        if type_args.is_empty() {
+                            return Err(Diagnostic::new(
+                                DiagCode::E0102ParseError,
+                                "expected at least one type argument inside '::<...>'",
+                                Some(lt_tok.span.merge(gt_tok.span)),
+                            ));
+                        }
+                        self.expect(
+                            &TokenKind::ColonColon,
+                            "expected '::' after turbofish type arguments",
+                        )?;
+                        let (mname, mspan) =
+                            self.expect_ident("expected method name after turbofish '::'")?;
                         let (args, rp_span) = self.parse_call_args()?;
                         Ok(ExprAst::PathCall {
                             qualifier: Some(name),
-                            name: vname,
-                            name_span: vspan,
+                            type_args,
+                            name: mname,
+                            name_span: mspan,
                             args,
                             span: tok.span.merge(rp_span),
                         })
                     } else {
-                        Ok(ExprAst::PathUnit {
-                            qualifier: name,
-                            name: vname,
-                            span: tok.span.merge(vspan),
-                        })
+                        let (vname, vspan) =
+                            self.expect_ident("expected variant name after '::'")?;
+                        if self.at(&TokenKind::LParen) {
+                            let (args, rp_span) = self.parse_call_args()?;
+                            Ok(ExprAst::PathCall {
+                                qualifier: Some(name),
+                                type_args: vec![],
+                                name: vname,
+                                name_span: vspan,
+                                args,
+                                span: tok.span.merge(rp_span),
+                            })
+                        } else {
+                            Ok(ExprAst::PathUnit {
+                                qualifier: name,
+                                name: vname,
+                                span: tok.span.merge(vspan),
+                            })
+                        }
                     }
                 } else if name == "old" && self.at(&TokenKind::LParen) {
                     self.bump();
@@ -1560,6 +1601,7 @@ impl Parser {
                     let (args, rp_span) = self.parse_call_args()?;
                     Ok(ExprAst::PathCall {
                         qualifier: None,
+                        type_args: vec![],
                         name,
                         name_span: tok.span,
                         args,

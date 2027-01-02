@@ -62,7 +62,23 @@ pub enum TypeExpr {
     List(Box<TypeExpr>),
     Map(Box<TypeExpr>, Box<TypeExpr>),
     Step(Box<TypeExpr>, Box<TypeExpr>),
+    Checked {
+        inner: Box<TypeExpr>,
+        pred: String,
+        pos: SpanPos,
+    },
     Named(String, SpanPos),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CheckedTargetAst {
+    Inferred,
+    Explicit {
+        inner: Box<TypeExpr>,
+        pred: String,
+        pos: SpanPos,
+    },
+    Alias(String, SpanPos),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -197,6 +213,11 @@ pub enum TermKind {
         enum_name: Option<String>,
         variant_name: String,
         payload: Option<Box<TermExpr>>,
+    },
+    CheckedConstruct {
+        target: CheckedTargetAst,
+        is_check: bool,
+        arg: Box<TermExpr>,
     },
     StepContinue(Box<TermExpr>),
     StepReturn(Box<TermExpr>),
@@ -368,5 +389,9 @@ pub enum TacticKind {
     Contradiction {
         hyp_a: String,
         hyp_b: Option<String>,
+    },
+    CheckedPred {
+        term: TermExpr,
+        as_name: Option<String>,
     },
 }

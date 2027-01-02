@@ -3,7 +3,9 @@ use std::collections::BTreeMap;
 use num_bigint::BigInt;
 use serde::Deserialize;
 
-use vouch_explore::{InputDomainSpec, OutputDomainSpec, SamplingProfile, ScalarDomain, SirValue};
+use vouch_explore::{
+    InputDomainSpec, OutputDomainSpec, SamplingProfile, ScalarDomain, SirValue, evaluate_function,
+};
 use vouch_front::ast::ValType;
 use vouch_front::span::{DiagCode, Diagnostic};
 use vouch_sir::{SirModule, SirParam};
@@ -694,6 +696,37 @@ fn toml_value_to_sir(
                 name: sname.clone(),
                 fields,
             })
+        }
+        (
+            ValType::Checked {
+                inner,
+                pred_id,
+                pred_name,
+            },
+            val,
+        ) => {
+            let inner_val = toml_value_to_sir(module, val, inner, name)?;
+            match evaluate_function(module, *pred_id, std::slice::from_ref(&inner_val), 20_000) {
+                Ok((SirValue::Bool(true), _)) => Ok(SirValue::Checked {
+                    pred_id: *pred_id,
+                    pred_name: pred_name.clone(),
+                    value: Box::new(inner_val),
+                }),
+                Ok((SirValue::Bool(false), _)) => Err(Diagnostic::new(
+                    DiagCode::E0002InvalidDomain,
+                    format!(
+                        "TOML input for '{name}' ({inner_val}) violates Checked predicate '{pred_name}'"
+                    ),
+                    None,
+                )),
+                other => Err(Diagnostic::new(
+                    DiagCode::E0002InvalidDomain,
+                    format!(
+                        "failed to evaluate Checked predicate '{pred_name}' for '{name}': {other:?}"
+                    ),
+                    None,
+                )),
+            }
         }
         _ => Err(Diagnostic::new(
             DiagCode::E0002InvalidDomain,

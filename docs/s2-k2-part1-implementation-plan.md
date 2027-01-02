@@ -6,7 +6,7 @@
 
 - **Stage 1（本计划 · `S2.1 + K2.0`）**：`DeltaMap` / `CowStage` 增量隔离运行时、`@verify(witness, fallback)` 运行时包装壳与失败回退、多解 `@nondet` `plan` 与 `expect_where` 裁决、K2 源码独立义务扩展（`ContractEnsures` / `AdapterOk` / `CheckerSoundness` / 确定性跨输入与 `via` `ContractLaw`）、函数内路径值级 Witness（L1）以及 `audit` `RuntimeChecked` 证据账本。
 - **Stage 2（已落地 · `S2.2 + K2.1`）**：新增不受信 crate `crates/vouch-alethe`，支持 Alethe 2.0（Core + QF_UF + QF_LIA）外部证明重建为 VCL `ProofStep` 并交由 `vouch-kernel` 复核。详见 [S2.2/K2.1 实施计划](s2-k2-part2-implementation-plan.md) 与 [评审记录](s2-2-k2-1-review.md)。
-- **Stage 3（后续 · `S2.3 + K2.2`）**：跨函数一等值级 Witness（`Checked<T, P>`），统一接通运行期 `check` 与静态 `from_proved`（由 `.vpf` 或 Alethe 消解）。
+- **Stage 3（已落地 · `S2.3 + K2.2`）**：跨函数一等值级 Witness（`Checked<T, P>`），统一接通运行期 `check` 与两阶段拓扑防环静态 `from_proved`（由 `PathFacts`、`.vpf` 或 `.alethe` 消解，未证静态位点在 `vouch codegen` 中 fail-closed 拒绝），升级 `vcl-k2-v2` / `sir-s2-v1` / `vir-s2-v1`，并由 `examples/settlement/proofs/all_laws.vpf` 补齐清结算 `settle_model` 全部 4 条 Law 的全称证明。详见 [S2.3/K2.2 实施计划](s2-k2-part3-implementation-plan.md) 与 `T84`–`T95`。
 
 ---
 

@@ -5,10 +5,13 @@ use sha2::{Digest, Sha256};
 
 use crate::types::*;
 
+#[derive(Clone)]
 pub(crate) struct TypeRegistry<'a> {
     pub structs: BTreeMap<StructId, &'a VclStructDecl>,
     pub enums: BTreeMap<EnumId, &'a VclEnumDecl>,
     pub defs: BTreeMap<DefId, &'a VclDef>,
+    pub admitted_env: Option<&'a AdmittedEnv>,
+    pub extra_checked_schemas: Vec<VerifiedCheckedSchema>,
 }
 
 impl<'a> TypeRegistry<'a> {
@@ -17,47 +20,226 @@ impl<'a> TypeRegistry<'a> {
             structs: env.structs.iter().map(|(&k, v)| (k, v)).collect(),
             enums: env.enums.iter().map(|(&k, v)| (k, v)).collect(),
             defs: env.defs.iter().map(|(&k, v)| (k, &v.def)).collect(),
+            admitted_env: Some(env),
+            extra_checked_schemas: Vec::new(),
+        }
+    }
+
+    pub(crate) fn with_admitted(&self, env: &'a AdmittedEnv) -> Self {
+        Self {
+            structs: self.structs.clone(),
+            enums: self.enums.clone(),
+            defs: self.defs.clone(),
+            admitted_env: Some(env),
+            extra_checked_schemas: self.extra_checked_schemas.clone(),
         }
     }
 
     pub(crate) fn validate_type(&self, ty: &VclType) -> Result<(), KernelError> {
+        self.validate_type_inner(
+            ty,
+            &mut BTreeSet::new(),
+            &mut Vec::new(),
+            &mut BTreeSet::new(),
+            &mut BTreeSet::new(),
+        )
+    }
+
+    fn validate_type_inner(
+        &self,
+        ty: &VclType,
+        visiting_preds: &mut BTreeSet<DefId>,
+        pred_stack: &mut Vec<DefId>,
+        visiting_structs: &mut BTreeSet<StructId>,
+        visiting_enums: &mut BTreeSet<EnumId>,
+    ) -> Result<(), KernelError> {
         match ty {
             VclType::Unit | VclType::Bool | VclType::Int | VclType::U64 => Ok(()),
             VclType::Tuple(ts) => {
                 for t in ts {
-                    self.validate_type(t)?;
+                    self.validate_type_inner(
+                        t,
+                        visiting_preds,
+                        pred_stack,
+                        visiting_structs,
+                        visiting_enums,
+                    )?;
                 }
                 Ok(())
             }
-            VclType::Option(t) | VclType::List(t) => self.validate_type(t),
+            VclType::Option(t) | VclType::List(t) => self.validate_type_inner(
+                t,
+                visiting_preds,
+                pred_stack,
+                visiting_structs,
+                visiting_enums,
+            ),
             VclType::Map(k, v) => {
-                self.validate_type(k)?;
+                self.validate_type_inner(
+                    k,
+                    visiting_preds,
+                    pred_stack,
+                    visiting_structs,
+                    visiting_enums,
+                )?;
                 if !k.is_valid_map_key() {
                     return Err(KernelError::InvalidMapKeyType { ty: k.to_string() });
                 }
-                self.validate_type(v)
+                self.validate_type_inner(
+                    v,
+                    visiting_preds,
+                    pred_stack,
+                    visiting_structs,
+                    visiting_enums,
+                )
             }
             VclType::Struct(id) => {
-                if !self.structs.contains_key(id) {
-                    return Err(KernelError::UnknownTypeDecl {
+                let sdecl = self
+                    .structs
+                    .get(id)
+                    .copied()
+                    .ok_or(KernelError::UnknownTypeDecl {
                         kind: "struct",
                         id: id.0,
-                    });
+                    })?;
+                if !visiting_preds.is_empty() && visiting_structs.insert(*id) {
+                    let res = (|| {
+                        for (_, fty) in &sdecl.fields {
+                            self.validate_type_inner(
+                                fty,
+                                visiting_preds,
+                                pred_stack,
+                                visiting_structs,
+                                visiting_enums,
+                            )?;
+                        }
+                        Ok(())
+                    })();
+                    visiting_structs.remove(id);
+                    res?;
                 }
                 Ok(())
             }
             VclType::Enum(id) => {
-                if !self.enums.contains_key(id) {
-                    return Err(KernelError::UnknownTypeDecl {
+                let edecl = self
+                    .enums
+                    .get(id)
+                    .copied()
+                    .ok_or(KernelError::UnknownTypeDecl {
                         kind: "enum",
                         id: id.0,
-                    });
+                    })?;
+                if !visiting_preds.is_empty() && visiting_enums.insert(*id) {
+                    let res = (|| {
+                        for (_, pty) in &edecl.variants {
+                            if let Some(t) = pty {
+                                self.validate_type_inner(
+                                    t,
+                                    visiting_preds,
+                                    pred_stack,
+                                    visiting_structs,
+                                    visiting_enums,
+                                )?;
+                            }
+                        }
+                        Ok(())
+                    })();
+                    visiting_enums.remove(id);
+                    res?;
                 }
                 Ok(())
             }
             VclType::Step { ret_ty, state_ty } => {
-                self.validate_type(ret_ty)?;
-                self.validate_type(state_ty)
+                self.validate_type_inner(
+                    ret_ty,
+                    visiting_preds,
+                    pred_stack,
+                    visiting_structs,
+                    visiting_enums,
+                )?;
+                self.validate_type_inner(
+                    state_ty,
+                    visiting_preds,
+                    pred_stack,
+                    visiting_structs,
+                    visiting_enums,
+                )
+            }
+            VclType::Checked { inner, pred } => {
+                let pred_def = self
+                    .defs
+                    .get(pred)
+                    .copied()
+                    .ok_or(KernelError::UnknownDefinition { id: *pred })?;
+                if !visiting_preds.insert(*pred) {
+                    let pos = pred_stack.iter().position(|x| x == pred).unwrap_or(0);
+                    let mut cycle: Vec<String> = pred_stack[pos..]
+                        .iter()
+                        .map(|id| {
+                            self.defs
+                                .get(id)
+                                .map(|d| d.name.clone())
+                                .unwrap_or_else(|| format!("Def#{}", id.0))
+                        })
+                        .collect();
+                    cycle.push(pred_def.name.clone());
+                    return Err(KernelError::CyclicDefinition { cycle });
+                }
+                pred_stack.push(*pred);
+                let res = (|| {
+                    self.validate_type_inner(
+                        inner,
+                        visiting_preds,
+                        pred_stack,
+                        visiting_structs,
+                        visiting_enums,
+                    )?;
+                    if pred_def.params.len() != 1 {
+                        return Err(KernelError::ArityMismatch {
+                            callee: pred_def.name.clone(),
+                            expected: 1,
+                            actual: pred_def.params.len(),
+                        });
+                    }
+                    self.validate_type_inner(
+                        &pred_def.params[0].2,
+                        visiting_preds,
+                        pred_stack,
+                        visiting_structs,
+                        visiting_enums,
+                    )?;
+                    if &pred_def.params[0].2 != inner.as_ref() {
+                        return Err(KernelError::TypeMismatch {
+                            context: format!(
+                                "Checked predicate '{}' parameter type",
+                                pred_def.name
+                            ),
+                            expected: inner.to_string(),
+                            actual: pred_def.params[0].2.to_string(),
+                            origin: pred_def.origin.clone(),
+                        });
+                    }
+                    if pred_def.ret_ty != VclType::Bool {
+                        return Err(KernelError::TypeMismatch {
+                            context: format!("Checked predicate '{}' return type", pred_def.name),
+                            expected: "Bool".to_string(),
+                            actual: pred_def.ret_ty.to_string(),
+                            origin: pred_def.origin.clone(),
+                        });
+                    }
+                    if pred_def.requires.is_some() {
+                        return Err(KernelError::TypeMismatch {
+                            context: format!("Checked predicate '{}' precondition", pred_def.name),
+                            expected: "total predicate without requires".to_string(),
+                            actual: "predicate with requires".to_string(),
+                            origin: pred_def.origin.clone(),
+                        });
+                    }
+                    Ok(())
+                })();
+                pred_stack.pop();
+                visiting_preds.remove(pred);
+                res
             }
         }
     }
@@ -206,6 +388,41 @@ impl<'a> TypeRegistry<'a> {
                 }
                 VclType::Enum(*id)
             }
+            VclValue::Checked {
+                inner_ty,
+                pred,
+                value,
+            } => {
+                let checked_ty = VclType::Checked {
+                    inner: Box::new(inner_ty.clone()),
+                    pred: *pred,
+                };
+                self.validate_type(&checked_ty)?;
+                let inner_ctx = format!("Checked payload of {context}");
+                self.check_value(value, Some(inner_ty), &inner_ctx, origin)?;
+                if let Some(admitted_env) = self.admitted_env {
+                    let call_term = VclTerm::Call {
+                        callee: *pred,
+                        args: vec![VclTerm::Lit {
+                            value: (**value).clone(),
+                            origin: None,
+                        }],
+                        origin: None,
+                    };
+                    match crate::eval::eval_closed(admitted_env, &call_term, 10_000) {
+                        Ok((VclValue::Bool(true), _)) => {}
+                        _ => {
+                            return Err(KernelError::TypeMismatch {
+                                context: format!("Checked value invariant in {context}"),
+                                expected: format!("predicate Def#{} satisfied (== true)", pred.0),
+                                actual: format!("{value} violated predicate Def#{}", pred.0),
+                                origin: origin.clone(),
+                            });
+                        }
+                    }
+                }
+                checked_ty
+            }
         };
 
         if let Some(exp) = expected
@@ -244,6 +461,9 @@ pub(crate) enum CanonTerm {
     StepContinue(VclType, VclType, Box<CanonTerm>),
     StepReturn(VclType, VclType, Box<CanonTerm>),
     Container(u8, Vec<CanonTerm>),
+    CheckedCheck(DefId, Box<CanonTerm>),
+    CheckedFromProved(u32, DefId, Box<CanonTerm>),
+    CheckedValue(Box<CanonTerm>),
 }
 
 enum CanonEnv<'a> {
@@ -520,6 +740,28 @@ impl CanonTerm {
                 };
                 Some(CanonTerm::Container(tag, args))
             }
+            VclTerm::CheckedCheck { pred, expr, .. } => Some(CanonTerm::CheckedCheck(
+                *pred,
+                Box::new(Self::from_term_env(expr, env)?),
+            )),
+            VclTerm::CheckedFromProved {
+                site_id,
+                pred,
+                expr,
+                ..
+            } => Some(CanonTerm::CheckedFromProved(
+                *site_id,
+                *pred,
+                Box::new(Self::from_term_env(expr, env)?),
+            )),
+            VclTerm::CheckedValue { expr, .. } => {
+                let ce = Self::from_term_env(expr, env)?;
+                if let CanonTerm::Lit(VclValue::Checked { value, .. }) = ce {
+                    Some(CanonTerm::Lit((*value).clone()))
+                } else {
+                    Some(CanonTerm::CheckedValue(Box::new(ce)))
+                }
+            }
             // Match and higher-order combinators are conservatively non-canonical.
             VclTerm::Match { .. }
             | VclTerm::FoldUntil { .. }
@@ -542,7 +784,10 @@ impl CanonTerm {
             | CanonTerm::SomeLit(_, e)
             | CanonTerm::FieldProj(e, _)
             | CanonTerm::StepContinue(_, _, e)
-            | CanonTerm::StepReturn(_, _, e) => e.mentions_any(vars),
+            | CanonTerm::StepReturn(_, _, e)
+            | CanonTerm::CheckedCheck(_, e)
+            | CanonTerm::CheckedFromProved(_, _, e)
+            | CanonTerm::CheckedValue(e) => e.mentions_any(vars),
             CanonTerm::Binary(_, l, r) | CanonTerm::ListCons(l, r) => {
                 l.mentions_any(vars) || r.mentions_any(vars)
             }
@@ -1100,8 +1345,36 @@ pub(crate) fn collect_pattern_vars(pat: &VclPattern, out: &mut BTreeSet<VarId>) 
     }
 }
 
-/// Independently validate types, call-graph acyclicity, pattern exhaustiveness, domain obligations, and digests.
-pub fn admit_env(env: &VclEnv) -> Result<AdmittedEnv, KernelError> {
+pub(crate) fn inject_checked_term_facts(
+    checked_term: &VclTerm,
+    _inner_ty: &VclType,
+    pred: DefId,
+    reg: &TypeRegistry<'_>,
+    facts: &mut PathFacts,
+) {
+    let cv = VclTerm::CheckedValue {
+        expr: Box::new(checked_term.clone()),
+        origin: None,
+    };
+    let pred_call = VclTerm::Call {
+        callee: pred,
+        args: vec![cv.clone()],
+        origin: None,
+    };
+    extract_facts(&pred_call, true, facts);
+    if let Some(pred_def) = reg.defs.get(&pred)
+        && pred_def.params.len() == 1
+    {
+        let param_var = pred_def.params[0].0;
+        if let Ok(subst_body) = crate::proof::try_subst_term(&pred_def.body, param_var, &cv) {
+            extract_facts(&subst_body, true, facts);
+        }
+    }
+}
+
+pub(crate) type RegistryAndTopo<'a> = (TypeRegistry<'a>, Vec<DefId>, BTreeMap<DefId, Vec<DefId>>);
+
+pub(crate) fn build_registry_and_topo(env: &VclEnv) -> Result<RegistryAndTopo<'_>, KernelError> {
     let mut structs = BTreeMap::new();
     for s in &env.structs {
         if structs.insert(s.id, s).is_some() {
@@ -1131,6 +1404,8 @@ pub fn admit_env(env: &VclEnv) -> Result<AdmittedEnv, KernelError> {
         structs,
         enums,
         defs: raw_defs,
+        admitted_env: None,
+        extra_checked_schemas: Vec::new(),
     };
 
     for s in reg.structs.values() {
@@ -1146,40 +1421,44 @@ pub fn admit_env(env: &VclEnv) -> Result<AdmittedEnv, KernelError> {
         }
     }
 
-    // 1. Check call-graph acyclicity (including combinator `DefId` targets!) via 3-color DFS.
+    // 1. Check call-graph & predicate-dependency acyclicity via 3-color DFS.
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Color {
         White,
         Gray,
         Black,
     }
+    let mut dep_map: BTreeMap<DefId, Vec<DefId>> = BTreeMap::new();
+    for (&id, def) in &reg.defs {
+        let mut deps = Vec::new();
+        collect_def_deps(def, &reg, &mut deps);
+        dep_map.insert(id, deps);
+    }
+
     let mut colors: BTreeMap<DefId, Color> = reg.defs.keys().map(|&k| (k, Color::White)).collect();
     let mut stack: Vec<DefId> = Vec::new();
     let mut topo_order: Vec<DefId> = Vec::with_capacity(reg.defs.len());
 
+    #[allow(clippy::too_many_arguments)]
     fn dfs(
         u: DefId,
         defs: &BTreeMap<DefId, &VclDef>,
+        dep_map: &BTreeMap<DefId, Vec<DefId>>,
         colors: &mut BTreeMap<DefId, Color>,
         stack: &mut Vec<DefId>,
         topo_order: &mut Vec<DefId>,
     ) -> Result<(), KernelError> {
         colors.insert(u, Color::Gray);
         stack.push(u);
-        let def = defs
-            .get(&u)
-            .ok_or(KernelError::UnknownDefinition { id: u })?;
-        let mut callees = Vec::new();
-        if let Some(req) = &def.requires {
-            collect_callees(req, &mut callees);
+        if !defs.contains_key(&u) {
+            return Err(KernelError::UnknownDefinition { id: u });
         }
-        collect_callees(&def.body, &mut callees);
-        for v in callees {
+        for &v in &dep_map[&u] {
             if !defs.contains_key(&v) {
                 return Err(KernelError::UnknownDefinition { id: v });
             }
             match colors[&v] {
-                Color::White => dfs(v, defs, colors, stack, topo_order)?,
+                Color::White => dfs(v, defs, dep_map, colors, stack, topo_order)?,
                 Color::Gray => {
                     let pos = stack.iter().position(|&x| x == v).unwrap_or(0);
                     let mut cycle: Vec<String> = stack[pos..]
@@ -1200,29 +1479,63 @@ pub fn admit_env(env: &VclEnv) -> Result<AdmittedEnv, KernelError> {
 
     for &id in reg.defs.keys() {
         if colors[&id] == Color::White {
-            dfs(id, &reg.defs, &mut colors, &mut stack, &mut topo_order)?;
+            dfs(
+                id,
+                &reg.defs,
+                &dep_map,
+                &mut colors,
+                &mut stack,
+                &mut topo_order,
+            )?;
         }
     }
 
-    // 2. Typecheck, check exhaustiveness & domain obligations, and compute transitive digests.
-    let mut admitted = BTreeMap::new();
+    Ok((reg, topo_order, dep_map))
+}
+
+pub(crate) fn prepare_def_scope_and_base_facts(
+    def: &VclDef,
+    reg: &TypeRegistry<'_>,
+) -> Result<(BTreeMap<VarId, VclType>, PathFacts), KernelError> {
+    reg.validate_type(&def.ret_ty)?;
+    let mut scope = BTreeMap::new();
+    let mut base_facts = PathFacts::default();
+    for (var_id, _, ty) in &def.params {
+        reg.validate_type(ty)?;
+        if scope.insert(*var_id, ty.clone()).is_some() {
+            return Err(KernelError::DuplicateParamVar {
+                def: def.name.clone(),
+                var: *var_id,
+            });
+        }
+        if let VclType::Checked { inner, pred } = ty {
+            inject_checked_term_facts(&VclTerm::var(*var_id), inner, *pred, reg, &mut base_facts);
+        }
+    }
+    Ok((scope, base_facts))
+}
+
+/// Independently validate types, call-graph acyclicity, pattern exhaustiveness, domain obligations, and digests.
+pub fn admit_env(env: &VclEnv) -> Result<AdmittedEnv, KernelError> {
+    let (reg, topo_order, _) = build_registry_and_topo(env)?;
+    let empty_verified = BTreeSet::new();
+
+    let mut partial_admitted = AdmittedEnv {
+        source_policy_digest: env.source_policy_digest.clone(),
+        structs: reg.structs.iter().map(|(&k, &v)| (k, v.clone())).collect(),
+        enums: reg.enums.iter().map(|(&k, &v)| (k, v.clone())).collect(),
+        defs: BTreeMap::new(),
+        env_digest: String::new(),
+    };
+    let mut def_digests: BTreeMap<DefId, String> = BTreeMap::new();
+
     for id in topo_order {
         let def = reg.defs[&id];
-        reg.validate_type(&def.ret_ty)?;
-        let mut scope = BTreeMap::new();
-        for (var_id, _, ty) in &def.params {
-            reg.validate_type(ty)?;
-            if scope.insert(*var_id, ty.clone()).is_some() {
-                return Err(KernelError::DuplicateParamVar {
-                    def: def.name.clone(),
-                    var: *var_id,
-                });
-            }
-        }
+        let reg_with_adm = reg.with_admitted(&partial_admitted);
+        let (scope, mut base_facts) = prepare_def_scope_and_base_facts(def, &reg_with_adm)?;
 
-        let mut base_facts = PathFacts::default();
         if let Some(req) = &def.requires {
-            let req_ty = typecheck_term(req, &scope, &reg, &def.name)?;
+            let req_ty = typecheck_term(req, &scope, &reg_with_adm, &def.name)?;
             if req_ty != VclType::Bool {
                 return Err(KernelError::TypeMismatch {
                     context: format!("requires of '{}'", def.name),
@@ -1231,11 +1544,21 @@ pub fn admit_env(env: &VclEnv) -> Result<AdmittedEnv, KernelError> {
                     origin: req.origin().cloned(),
                 });
             }
-            check_domain(&def.name, req, &scope, &base_facts, &reg)?;
+            check_domain_with_sites(
+                &def.name,
+                req,
+                &scope,
+                &base_facts,
+                &reg_with_adm,
+                Some(def.id),
+                &empty_verified,
+                Some(&partial_admitted),
+                false,
+            )?;
             base_facts = base_facts.with_true_cond(req);
         }
 
-        let body_ty = typecheck_term(&def.body, &scope, &reg, &def.name)?;
+        let body_ty = typecheck_term(&def.body, &scope, &reg_with_adm, &def.name)?;
         if body_ty != def.ret_ty {
             return Err(KernelError::TypeMismatch {
                 context: format!("body of '{}'", def.name),
@@ -1244,10 +1567,21 @@ pub fn admit_env(env: &VclEnv) -> Result<AdmittedEnv, KernelError> {
                 origin: def.body.origin().cloned(),
             });
         }
-        check_domain(&def.name, &def.body, &scope, &base_facts, &reg)?;
+        check_domain_with_sites(
+            &def.name,
+            &def.body,
+            &scope,
+            &base_facts,
+            &reg_with_adm,
+            Some(def.id),
+            &empty_verified,
+            Some(&partial_admitted),
+            false,
+        )?;
 
-        let digest = compute_def_digest(def, &admitted, &reg);
-        admitted.insert(
+        let digest = compute_def_digest(def, &def_digests, &reg);
+        def_digests.insert(id, digest.clone());
+        partial_admitted.defs.insert(
             id,
             AdmittedDef {
                 def: (*def).clone(),
@@ -1256,53 +1590,203 @@ pub fn admit_env(env: &VclEnv) -> Result<AdmittedEnv, KernelError> {
         );
     }
 
-    let mut env_hasher = Sha256::new();
-    env_hasher.update(VCL_VERSION.as_bytes());
-    if let Some(policy) = &env.source_policy_digest {
-        env_hasher.update(b":source-policy:");
-        env_hasher.update((policy.len() as u64).to_le_bytes());
-        env_hasher.update(policy.as_bytes());
-    }
-    for (sid, s) in &reg.structs {
-        env_hasher.update(b":S:");
-        env_hasher.update(sid.0.to_le_bytes());
-        for (_, fty) in &s.fields {
-            env_hasher.update(fty.to_string().as_bytes());
-            env_hasher.update(b",");
-        }
-    }
-    for (eid, e) in &reg.enums {
-        env_hasher.update(b":E:");
-        env_hasher.update(eid.0.to_le_bytes());
-        for (_, pty) in &e.variants {
-            env_hasher.update(format!("{pty:?},").as_bytes());
-        }
-    }
-    for (id, adef) in &admitted {
-        env_hasher.update(b":D:");
-        env_hasher.update(id.0.to_le_bytes());
-        env_hasher.update(adef.digest.as_bytes());
-    }
-    let env_digest = hex_encode(&env_hasher.finalize());
-
-    Ok(AdmittedEnv {
-        source_policy_digest: env.source_policy_digest.clone(),
-        structs: reg
-            .structs
-            .into_iter()
-            .map(|(k, v)| (k, v.clone()))
-            .collect(),
-        enums: reg.enums.into_iter().map(|(k, v)| (k, v.clone())).collect(),
-        defs: admitted,
-        env_digest,
-    })
+    partial_admitted.env_digest = compute_env_digest(env, &reg, &def_digests);
+    Ok(partial_admitted)
 }
 
-pub(crate) fn collect_callees(root: &VclTerm, out: &mut Vec<DefId>) {
+/// Perform structural, type, acyclicity, and non-`CheckedConstruct` domain validation,
+/// computing deterministic per-definition digests and `env_digest` in topological order
+/// WITHOUT failing on `UnresolvedCheckedConstruct` (for pre-validating `--cert` before proof replay).
+pub fn compute_vcl_env_digests(
+    env: &VclEnv,
+) -> Result<(BTreeMap<DefId, String>, String), KernelError> {
+    let (reg, topo_order, dep_map) = build_registry_and_topo(env)?;
+    let empty_verified = BTreeSet::new();
+
+    let mut partial_admitted = AdmittedEnv {
+        source_policy_digest: env.source_policy_digest.clone(),
+        structs: reg.structs.iter().map(|(&k, &v)| (k, v.clone())).collect(),
+        enums: reg.enums.iter().map(|(&k, &v)| (k, v.clone())).collect(),
+        defs: BTreeMap::new(),
+        env_digest: String::new(),
+    };
+    let mut def_digests: BTreeMap<DefId, String> = BTreeMap::new();
+
+    for id in topo_order {
+        let def = reg.defs[&id];
+        let deps_admitted = dep_map[&id]
+            .iter()
+            .all(|d| partial_admitted.defs.contains_key(d));
+        let val_preds_admitted = value_preds_all_admitted_in_def(def, &partial_admitted);
+        let reg_for_def = if deps_admitted || val_preds_admitted {
+            reg.with_admitted(&partial_admitted)
+        } else {
+            reg.clone()
+        };
+        let prefix_opt = if deps_admitted {
+            Some(&partial_admitted)
+        } else {
+            None
+        };
+
+        let (scope, mut base_facts) = prepare_def_scope_and_base_facts(def, &reg_for_def)?;
+        let mut had_unproved = false;
+
+        if let Some(req) = &def.requires {
+            let req_ty = typecheck_term(req, &scope, &reg_for_def, &def.name)?;
+            if req_ty != VclType::Bool {
+                return Err(KernelError::TypeMismatch {
+                    context: format!("requires of '{}'", def.name),
+                    expected: "Bool".to_string(),
+                    actual: req_ty.to_string(),
+                    origin: req.origin().cloned(),
+                });
+            }
+            if check_domain_with_sites(
+                &def.name,
+                req,
+                &scope,
+                &base_facts,
+                &reg_for_def,
+                Some(def.id),
+                &empty_verified,
+                prefix_opt,
+                false,
+            )
+            .is_err()
+            {
+                check_domain_with_sites(
+                    &def.name,
+                    req,
+                    &scope,
+                    &base_facts,
+                    &reg_for_def,
+                    Some(def.id),
+                    &empty_verified,
+                    prefix_opt,
+                    true,
+                )?;
+                had_unproved = true;
+            }
+            base_facts = base_facts.with_true_cond(req);
+        }
+
+        let body_ty = typecheck_term(&def.body, &scope, &reg_for_def, &def.name)?;
+        if body_ty != def.ret_ty {
+            return Err(KernelError::TypeMismatch {
+                context: format!("body of '{}'", def.name),
+                expected: def.ret_ty.to_string(),
+                actual: body_ty.to_string(),
+                origin: def.body.origin().cloned(),
+            });
+        }
+        if check_domain_with_sites(
+            &def.name,
+            &def.body,
+            &scope,
+            &base_facts,
+            &reg_for_def,
+            Some(def.id),
+            &empty_verified,
+            prefix_opt,
+            false,
+        )
+        .is_err()
+        {
+            check_domain_with_sites(
+                &def.name,
+                &def.body,
+                &scope,
+                &base_facts,
+                &reg_for_def,
+                Some(def.id),
+                &empty_verified,
+                prefix_opt,
+                true,
+            )?;
+            had_unproved = true;
+        }
+
+        let digest = compute_def_digest(def, &def_digests, &reg);
+        def_digests.insert(id, digest.clone());
+        if deps_admitted && !had_unproved {
+            partial_admitted.defs.insert(
+                id,
+                AdmittedDef {
+                    def: (*def).clone(),
+                    digest,
+                },
+            );
+        }
+    }
+
+    let env_digest = compute_env_digest(env, &reg, &def_digests);
+    Ok((def_digests, env_digest))
+}
+
+pub(crate) fn value_preds_all_admitted_in_def(def: &VclDef, admitted: &AdmittedEnv) -> bool {
+    let mut preds = Vec::new();
+    if let Some(req) = &def.requires {
+        collect_value_preds_in_term(req, &mut preds);
+    }
+    collect_value_preds_in_term(&def.body, &mut preds);
+    preds.into_iter().all(|p| admitted.defs.contains_key(&p))
+}
+
+fn collect_value_preds_in_value(val: &VclValue, out: &mut Vec<DefId>) {
+    match val {
+        VclValue::Unit | VclValue::Bool(_) | VclValue::Int(_) | VclValue::U64(_) => {}
+        VclValue::Tuple(vs)
+        | VclValue::List { items: vs, .. }
+        | VclValue::Struct { fields: vs, .. } => {
+            for v in vs {
+                collect_value_preds_in_value(v, out);
+            }
+        }
+        VclValue::Option { value: Some(v), .. }
+        | VclValue::Enum {
+            payload: Some(v), ..
+        }
+        | VclValue::Step { payload: v, .. } => collect_value_preds_in_value(v, out),
+        VclValue::Option { value: None, .. } | VclValue::Enum { payload: None, .. } => {}
+        VclValue::Map { entries, .. } => {
+            for (k, v) in entries {
+                collect_value_preds_in_value(k, out);
+                collect_value_preds_in_value(v, out);
+            }
+        }
+        VclValue::Checked { pred, value, .. } => {
+            out.push(*pred);
+            collect_value_preds_in_value(value, out);
+        }
+    }
+}
+
+fn collect_value_preds_in_pattern(pat: &VclPattern, out: &mut Vec<DefId>) {
+    match pat {
+        VclPattern::Wildcard | VclPattern::Bind(_) | VclPattern::OptionNone => {}
+        VclPattern::Lit(v) => collect_value_preds_in_value(v, out),
+        VclPattern::Tuple(ps) => {
+            for p in ps {
+                collect_value_preds_in_pattern(p, out);
+            }
+        }
+        VclPattern::OptionSome(p) | VclPattern::StepContinue(p) | VclPattern::StepReturn(p) => {
+            collect_value_preds_in_pattern(p, out);
+        }
+        VclPattern::EnumVariant {
+            payload: Some(p), ..
+        } => collect_value_preds_in_pattern(p, out),
+        VclPattern::EnumVariant { payload: None, .. } => {}
+    }
+}
+
+fn collect_value_preds_in_term(root: &VclTerm, out: &mut Vec<DefId>) {
     let mut stack = vec![root];
     while let Some(term) = stack.pop() {
         match term {
-            VclTerm::Lit { .. } | VclTerm::Var { .. } | VclTerm::NoneLit { .. } => {}
+            VclTerm::Lit { value, .. } => collect_value_preds_in_value(value, out),
+            VclTerm::Var { .. } | VclTerm::NoneLit { .. } => {}
             VclTerm::Let { val, body, .. } => {
                 stack.push(body);
                 stack.push(val);
@@ -1312,7 +1796,387 @@ pub(crate) fn collect_callees(root: &VclTerm, out: &mut Vec<DefId>) {
             | VclTerm::SomeLit { value: expr, .. }
             | VclTerm::FieldProj { base: expr, .. }
             | VclTerm::StepContinue { state: expr, .. }
-            | VclTerm::StepReturn { value: expr, .. } => stack.push(expr),
+            | VclTerm::StepReturn { value: expr, .. }
+            | VclTerm::CheckedCheck { expr, .. }
+            | VclTerm::CheckedFromProved { expr, .. }
+            | VclTerm::CheckedValue { expr, .. } => stack.push(expr),
+            VclTerm::Binary { lhs, rhs, .. }
+            | VclTerm::ListCons {
+                head: lhs,
+                tail: rhs,
+                ..
+            } => {
+                stack.push(rhs);
+                stack.push(lhs);
+            }
+            VclTerm::If {
+                cond,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                stack.push(else_branch);
+                stack.push(then_branch);
+                stack.push(cond);
+            }
+            VclTerm::Call { args, .. }
+            | VclTerm::TupleLit { items: args, .. }
+            | VclTerm::ListLit { items: args, .. }
+            | VclTerm::StructLit { fields: args, .. } => {
+                for a in args.iter().rev() {
+                    stack.push(a);
+                }
+            }
+            VclTerm::MapLit { entries, .. } => {
+                for (k, v) in entries.iter().rev() {
+                    stack.push(v);
+                    stack.push(k);
+                }
+            }
+            VclTerm::EnumLit {
+                payload: Some(p), ..
+            } => stack.push(p),
+            VclTerm::EnumLit { payload: None, .. } => {}
+            VclTerm::Match {
+                scrutinee, arms, ..
+            } => {
+                for arm in arms.iter().rev() {
+                    collect_value_preds_in_pattern(&arm.pattern, out);
+                    stack.push(&arm.body);
+                    if let Some(g) = &arm.guard {
+                        stack.push(g);
+                    }
+                }
+                stack.push(scrutinee);
+            }
+            VclTerm::Container { op, .. } => match op {
+                VclContainerOp::ListConcat { lhs: a, rhs: b }
+                | VclContainerOp::ListGet { list: a, index: b }
+                | VclContainerOp::ListContains { list: a, elem: b }
+                | VclContainerOp::ListPush { list: a, elem: b }
+                | VclContainerOp::MapContains { map: a, key: b }
+                | VclContainerOp::MapGet { map: a, key: b }
+                | VclContainerOp::MapRemove { map: a, key: b } => {
+                    stack.push(b);
+                    stack.push(a);
+                }
+                VclContainerOp::ListLen { list: a }
+                | VclContainerOp::ListSumInt { list: a }
+                | VclContainerOp::MapLen { map: a }
+                | VclContainerOp::MapKeys { map: a }
+                | VclContainerOp::MapValues { map: a } => stack.push(a),
+                VclContainerOp::MapSet { map, key, val } => {
+                    stack.push(val);
+                    stack.push(key);
+                    stack.push(map);
+                }
+            },
+            VclTerm::FoldUntil {
+                coll,
+                init,
+                env_args,
+                ..
+            }
+            | VclTerm::ListFold {
+                coll,
+                init,
+                env_args,
+                ..
+            } => {
+                for a in env_args.iter().rev() {
+                    stack.push(a);
+                }
+                stack.push(init);
+                stack.push(coll);
+            }
+            VclTerm::ListMap { list, env_args, .. }
+            | VclTerm::ListFilter { list, env_args, .. }
+            | VclTerm::MapMapValues {
+                map: list,
+                env_args,
+                ..
+            } => {
+                for a in env_args.iter().rev() {
+                    stack.push(a);
+                }
+                stack.push(list);
+            }
+        }
+    }
+}
+
+fn collect_type_deps(
+    ty: &VclType,
+    reg: Option<&TypeRegistry<'_>>,
+    visited_structs: &mut BTreeSet<StructId>,
+    visited_enums: &mut BTreeSet<EnumId>,
+    out: &mut Vec<DefId>,
+) {
+    match ty {
+        VclType::Unit | VclType::Bool | VclType::Int | VclType::U64 => {}
+        VclType::Tuple(ts) => {
+            for t in ts {
+                collect_type_deps(t, reg, visited_structs, visited_enums, out);
+            }
+        }
+        VclType::Option(t) | VclType::List(t) => {
+            collect_type_deps(t, reg, visited_structs, visited_enums, out);
+        }
+        VclType::Map(k, v) => {
+            collect_type_deps(k, reg, visited_structs, visited_enums, out);
+            collect_type_deps(v, reg, visited_structs, visited_enums, out);
+        }
+        VclType::Step { ret_ty, state_ty } => {
+            collect_type_deps(ret_ty, reg, visited_structs, visited_enums, out);
+            collect_type_deps(state_ty, reg, visited_structs, visited_enums, out);
+        }
+        VclType::Checked { inner, pred } => {
+            out.push(*pred);
+            collect_type_deps(inner, reg, visited_structs, visited_enums, out);
+        }
+        VclType::Struct(sid) => {
+            if let Some(r) = reg
+                && visited_structs.insert(*sid)
+                && let Some(s) = r.structs.get(sid)
+            {
+                for (_, fty) in &s.fields {
+                    collect_type_deps(fty, reg, visited_structs, visited_enums, out);
+                }
+            }
+        }
+        VclType::Enum(eid) => {
+            if let Some(r) = reg
+                && visited_enums.insert(*eid)
+                && let Some(e) = r.enums.get(eid)
+            {
+                for (_, pty) in &e.variants {
+                    if let Some(t) = pty {
+                        collect_type_deps(t, reg, visited_structs, visited_enums, out);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn collect_value_deps(
+    val: &VclValue,
+    reg: Option<&TypeRegistry<'_>>,
+    visited_structs: &mut BTreeSet<StructId>,
+    visited_enums: &mut BTreeSet<EnumId>,
+    out: &mut Vec<DefId>,
+) {
+    match val {
+        VclValue::Unit | VclValue::Bool(_) | VclValue::Int(_) | VclValue::U64(_) => {}
+        VclValue::Tuple(vs) => {
+            for v in vs {
+                collect_value_deps(v, reg, visited_structs, visited_enums, out);
+            }
+        }
+        VclValue::Option { elem_ty, value } => {
+            collect_type_deps(elem_ty, reg, visited_structs, visited_enums, out);
+            if let Some(v) = value {
+                collect_value_deps(v, reg, visited_structs, visited_enums, out);
+            }
+        }
+        VclValue::List { elem_ty, items } => {
+            collect_type_deps(elem_ty, reg, visited_structs, visited_enums, out);
+            for i in items {
+                collect_value_deps(i, reg, visited_structs, visited_enums, out);
+            }
+        }
+        VclValue::Map {
+            key_ty,
+            val_ty,
+            entries,
+        } => {
+            collect_type_deps(key_ty, reg, visited_structs, visited_enums, out);
+            collect_type_deps(val_ty, reg, visited_structs, visited_enums, out);
+            for (k, v) in entries {
+                collect_value_deps(k, reg, visited_structs, visited_enums, out);
+                collect_value_deps(v, reg, visited_structs, visited_enums, out);
+            }
+        }
+        VclValue::Struct { id, fields } => {
+            collect_type_deps(
+                &VclType::Struct(*id),
+                reg,
+                visited_structs,
+                visited_enums,
+                out,
+            );
+            for f in fields {
+                collect_value_deps(f, reg, visited_structs, visited_enums, out);
+            }
+        }
+        VclValue::Enum { id, payload, .. } => {
+            collect_type_deps(
+                &VclType::Enum(*id),
+                reg,
+                visited_structs,
+                visited_enums,
+                out,
+            );
+            if let Some(p) = payload {
+                collect_value_deps(p, reg, visited_structs, visited_enums, out);
+            }
+        }
+        VclValue::Step {
+            ret_ty,
+            state_ty,
+            payload,
+            ..
+        } => {
+            collect_type_deps(ret_ty, reg, visited_structs, visited_enums, out);
+            collect_type_deps(state_ty, reg, visited_structs, visited_enums, out);
+            collect_value_deps(payload, reg, visited_structs, visited_enums, out);
+        }
+        VclValue::Checked {
+            inner_ty,
+            pred,
+            value,
+        } => {
+            out.push(*pred);
+            collect_type_deps(inner_ty, reg, visited_structs, visited_enums, out);
+            collect_value_deps(value, reg, visited_structs, visited_enums, out);
+        }
+    }
+}
+
+fn collect_pattern_deps(
+    pat: &VclPattern,
+    reg: Option<&TypeRegistry<'_>>,
+    visited_structs: &mut BTreeSet<StructId>,
+    visited_enums: &mut BTreeSet<EnumId>,
+    out: &mut Vec<DefId>,
+) {
+    match pat {
+        VclPattern::Wildcard | VclPattern::Bind(_) | VclPattern::OptionNone => {}
+        VclPattern::Lit(v) => collect_value_deps(v, reg, visited_structs, visited_enums, out),
+        VclPattern::Tuple(ps) => {
+            for p in ps {
+                collect_pattern_deps(p, reg, visited_structs, visited_enums, out);
+            }
+        }
+        VclPattern::OptionSome(p) | VclPattern::StepContinue(p) | VclPattern::StepReturn(p) => {
+            collect_pattern_deps(p, reg, visited_structs, visited_enums, out);
+        }
+        VclPattern::EnumVariant {
+            enum_id, payload, ..
+        } => {
+            collect_type_deps(
+                &VclType::Enum(*enum_id),
+                reg,
+                visited_structs,
+                visited_enums,
+                out,
+            );
+            if let Some(p) = payload {
+                collect_pattern_deps(p, reg, visited_structs, visited_enums, out);
+            }
+        }
+    }
+}
+
+pub(crate) fn collect_def_deps(def: &VclDef, reg: &TypeRegistry<'_>, out: &mut Vec<DefId>) {
+    let mut visited_structs = BTreeSet::new();
+    let mut visited_enums = BTreeSet::new();
+    for (_, _, ty) in &def.params {
+        collect_type_deps(ty, Some(reg), &mut visited_structs, &mut visited_enums, out);
+    }
+    collect_type_deps(
+        &def.ret_ty,
+        Some(reg),
+        &mut visited_structs,
+        &mut visited_enums,
+        out,
+    );
+    if let Some(req) = &def.requires {
+        collect_term_deps(
+            req,
+            Some(reg),
+            &mut visited_structs,
+            &mut visited_enums,
+            out,
+        );
+    }
+    collect_term_deps(
+        &def.body,
+        Some(reg),
+        &mut visited_structs,
+        &mut visited_enums,
+        out,
+    );
+}
+
+pub(crate) fn collect_callees(root: &VclTerm, out: &mut Vec<DefId>) {
+    let mut visited_structs = BTreeSet::new();
+    let mut visited_enums = BTreeSet::new();
+    collect_term_deps(root, None, &mut visited_structs, &mut visited_enums, out);
+}
+
+fn collect_term_deps(
+    root: &VclTerm,
+    reg: Option<&TypeRegistry<'_>>,
+    visited_structs: &mut BTreeSet<StructId>,
+    visited_enums: &mut BTreeSet<EnumId>,
+    out: &mut Vec<DefId>,
+) {
+    let mut stack = vec![root];
+    while let Some(term) = stack.pop() {
+        match term {
+            VclTerm::Lit { value, .. } => {
+                collect_value_deps(value, reg, visited_structs, visited_enums, out);
+            }
+            VclTerm::Var { .. } => {}
+            VclTerm::NoneLit { elem_ty, .. } => {
+                collect_type_deps(elem_ty, reg, visited_structs, visited_enums, out);
+            }
+            VclTerm::Let { ty, val, body, .. } => {
+                collect_type_deps(ty, reg, visited_structs, visited_enums, out);
+                stack.push(body);
+                stack.push(val);
+            }
+            VclTerm::SomeLit { elem_ty, value, .. } => {
+                collect_type_deps(elem_ty, reg, visited_structs, visited_enums, out);
+                stack.push(value);
+            }
+            VclTerm::StepContinue {
+                ret_ty,
+                state_ty,
+                state: expr,
+                ..
+            }
+            | VclTerm::StepReturn {
+                ret_ty,
+                state_ty,
+                value: expr,
+                ..
+            } => {
+                collect_type_deps(ret_ty, reg, visited_structs, visited_enums, out);
+                collect_type_deps(state_ty, reg, visited_structs, visited_enums, out);
+                stack.push(expr);
+            }
+            VclTerm::CheckedCheck {
+                inner_ty,
+                pred,
+                expr,
+                ..
+            }
+            | VclTerm::CheckedFromProved {
+                inner_ty,
+                pred,
+                expr,
+                ..
+            } => {
+                out.push(*pred);
+                collect_type_deps(inner_ty, reg, visited_structs, visited_enums, out);
+                stack.push(expr);
+            }
+            VclTerm::Unary { expr, .. }
+            | VclTerm::TupleProj { tuple: expr, .. }
+            | VclTerm::FieldProj { base: expr, .. }
+            | VclTerm::CheckedValue { expr, .. } => stack.push(expr),
             VclTerm::Binary { lhs, rhs, .. }
             | VclTerm::ListCons {
                 head: lhs,
@@ -1338,20 +2202,50 @@ pub(crate) fn collect_callees(root: &VclTerm, out: &mut Vec<DefId>) {
                     stack.push(a);
                 }
             }
-            VclTerm::TupleLit { items, .. }
-            | VclTerm::ListLit { items, .. }
-            | VclTerm::StructLit { fields: items, .. } => {
+            VclTerm::TupleLit { items, .. } => {
                 for i in items.iter().rev() {
                     stack.push(i);
                 }
             }
-            VclTerm::MapLit { entries, .. } => {
+            VclTerm::ListLit { elem_ty, items, .. } => {
+                collect_type_deps(elem_ty, reg, visited_structs, visited_enums, out);
+                for i in items.iter().rev() {
+                    stack.push(i);
+                }
+            }
+            VclTerm::StructLit { id, fields, .. } => {
+                collect_type_deps(
+                    &VclType::Struct(*id),
+                    reg,
+                    visited_structs,
+                    visited_enums,
+                    out,
+                );
+                for i in fields.iter().rev() {
+                    stack.push(i);
+                }
+            }
+            VclTerm::MapLit {
+                key_ty,
+                val_ty,
+                entries,
+                ..
+            } => {
+                collect_type_deps(key_ty, reg, visited_structs, visited_enums, out);
+                collect_type_deps(val_ty, reg, visited_structs, visited_enums, out);
                 for (k, v) in entries.iter().rev() {
                     stack.push(v);
                     stack.push(k);
                 }
             }
-            VclTerm::EnumLit { payload, .. } => {
+            VclTerm::EnumLit { id, payload, .. } => {
+                collect_type_deps(
+                    &VclType::Enum(*id),
+                    reg,
+                    visited_structs,
+                    visited_enums,
+                    out,
+                );
                 if let Some(p) = payload {
                     stack.push(p);
                 }
@@ -1360,6 +2254,7 @@ pub(crate) fn collect_callees(root: &VclTerm, out: &mut Vec<DefId>) {
                 scrutinee, arms, ..
             } => {
                 for arm in arms.iter().rev() {
+                    collect_pattern_deps(&arm.pattern, reg, visited_structs, visited_enums, out);
                     stack.push(&arm.body);
                     if let Some(g) = &arm.guard {
                         stack.push(g);
@@ -1578,6 +2473,22 @@ pub(crate) fn typecheck_term(
         FinishMapMapValues {
             map_def: DefId,
             env_len: usize,
+            origin: &'a Option<SourceOrigin>,
+        },
+        FinishCheckedCheck {
+            inner_ty: &'a VclType,
+            pred: DefId,
+            expr_origin: Option<SourceOrigin>,
+            origin: &'a Option<SourceOrigin>,
+        },
+        FinishCheckedFromProved {
+            inner_ty: &'a VclType,
+            pred: DefId,
+            expr_origin: Option<SourceOrigin>,
+            origin: &'a Option<SourceOrigin>,
+        },
+        FinishCheckedValue {
+            expr_origin: Option<SourceOrigin>,
             origin: &'a Option<SourceOrigin>,
         },
     }
@@ -1987,6 +2898,52 @@ pub(crate) fn typecheck_term(
                         work.push(TcWork::Eval(a));
                     }
                     work.push(TcWork::Eval(map));
+                }
+                VclTerm::CheckedCheck {
+                    inner_ty,
+                    pred,
+                    expr,
+                    origin,
+                } => {
+                    let checked_ty = VclType::Checked {
+                        inner: Box::new(inner_ty.clone()),
+                        pred: *pred,
+                    };
+                    reg.validate_type(&checked_ty)?;
+                    work.push(TcWork::FinishCheckedCheck {
+                        inner_ty,
+                        pred: *pred,
+                        expr_origin: expr.origin().cloned(),
+                        origin,
+                    });
+                    work.push(TcWork::Eval(expr));
+                }
+                VclTerm::CheckedFromProved {
+                    inner_ty,
+                    pred,
+                    expr,
+                    origin,
+                    ..
+                } => {
+                    let checked_ty = VclType::Checked {
+                        inner: Box::new(inner_ty.clone()),
+                        pred: *pred,
+                    };
+                    reg.validate_type(&checked_ty)?;
+                    work.push(TcWork::FinishCheckedFromProved {
+                        inner_ty,
+                        pred: *pred,
+                        expr_origin: expr.origin().cloned(),
+                        origin,
+                    });
+                    work.push(TcWork::Eval(expr));
+                }
+                VclTerm::CheckedValue { expr, origin } => {
+                    work.push(TcWork::FinishCheckedValue {
+                        expr_origin: expr.origin().cloned(),
+                        origin,
+                    });
+                    work.push(TcWork::Eval(expr));
                 }
             },
             TcWork::LetEnterBody {
@@ -2796,6 +3753,63 @@ pub(crate) fn typecheck_term(
                 check_combinator_params(mdef, &env_tys, &[*kty.clone(), *vty], context, origin)?;
                 vals.push(VclType::Map(kty, Box::new(mdef.ret_ty.clone())));
             }
+            TcWork::FinishCheckedCheck {
+                inner_ty,
+                pred,
+                expr_origin,
+                origin,
+            } => {
+                let ety = vals.pop().unwrap();
+                if &ety != inner_ty {
+                    return Err(KernelError::TypeMismatch {
+                        context: format!("Checked::check argument in {context}"),
+                        expected: inner_ty.to_string(),
+                        actual: ety.to_string(),
+                        origin: expr_origin.or_else(|| origin.clone()),
+                    });
+                }
+                vals.push(VclType::Option(Box::new(VclType::Checked {
+                    inner: Box::new(inner_ty.clone()),
+                    pred,
+                })));
+            }
+            TcWork::FinishCheckedFromProved {
+                inner_ty,
+                pred,
+                expr_origin,
+                origin,
+            } => {
+                let ety = vals.pop().unwrap();
+                if &ety != inner_ty {
+                    return Err(KernelError::TypeMismatch {
+                        context: format!("Checked::from_proved argument in {context}"),
+                        expected: inner_ty.to_string(),
+                        actual: ety.to_string(),
+                        origin: expr_origin.or_else(|| origin.clone()),
+                    });
+                }
+                vals.push(VclType::Checked {
+                    inner: Box::new(inner_ty.clone()),
+                    pred,
+                });
+            }
+            TcWork::FinishCheckedValue {
+                expr_origin,
+                origin,
+            } => {
+                let ety = vals.pop().unwrap();
+                match ety {
+                    VclType::Checked { inner, .. } => vals.push(*inner),
+                    other => {
+                        return Err(KernelError::TypeMismatch {
+                            context: format!("Checked::value receiver in {context}"),
+                            expected: "Checked<T, P>".to_string(),
+                            actual: other.to_string(),
+                            origin: expr_origin.or_else(|| origin.clone()),
+                        });
+                    }
+                }
+            }
         }
     }
     Ok(vals
@@ -3097,6 +4111,33 @@ pub(crate) fn check_domain(
     initial_facts: &PathFacts,
     reg: &TypeRegistry<'_>,
 ) -> Result<(), KernelError> {
+    let empty_verified = BTreeSet::new();
+    check_domain_with_sites(
+        def_name,
+        root,
+        initial_scope,
+        initial_facts,
+        reg,
+        None,
+        &empty_verified,
+        reg.admitted_env,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+pub(crate) fn check_domain_with_sites(
+    def_name: &str,
+    root: &VclTerm,
+    initial_scope: &BTreeMap<VarId, VclType>,
+    initial_facts: &PathFacts,
+    reg: &TypeRegistry<'_>,
+    current_def_id: Option<DefId>,
+    verified_sites: &BTreeSet<(DefId, u32)>,
+    admitted_prefix: Option<&AdmittedEnv>,
+    allow_unproved_checked_sites: bool,
+) -> Result<(), KernelError> {
     enum DomainWork<'a> {
         Check(&'a VclTerm),
         RestoreScope(Vec<(VarId, Option<VclType>)>),
@@ -3154,6 +4195,23 @@ pub(crate) fn check_domain(
             env_args: &'a [VclTerm],
             origin: &'a Option<SourceOrigin>,
         },
+        CheckCheckedCheck {
+            inner_ty: &'a VclType,
+            pred: DefId,
+            expr: &'a VclTerm,
+            origin: &'a Option<SourceOrigin>,
+        },
+        CheckCheckedFromProved {
+            site_id: u32,
+            inner_ty: &'a VclType,
+            pred: DefId,
+            expr: &'a VclTerm,
+            origin: &'a Option<SourceOrigin>,
+        },
+        CheckCheckedValue {
+            expr: &'a VclTerm,
+            origin: &'a Option<SourceOrigin>,
+        },
     }
 
     fn set_facts_with_restore<'a>(
@@ -3178,6 +4236,11 @@ pub(crate) fn check_domain(
 
     let mut scope = initial_scope.clone();
     let mut facts = initial_facts.clone();
+    for (vid, ty) in &scope {
+        if let VclType::Checked { inner, pred } = ty {
+            inject_checked_term_facts(&VclTerm::var(*vid), inner, *pred, reg, &mut facts);
+        }
+    }
     let mut work: Vec<DomainWork<'_>> = vec![DomainWork::Check(root)];
 
     while let Some(task) = work.pop() {
@@ -3398,6 +4461,40 @@ pub(crate) fn check_domain(
                     }
                     work.push(DomainWork::Check(map));
                 }
+                VclTerm::CheckedCheck {
+                    inner_ty,
+                    pred,
+                    expr,
+                    origin,
+                } => {
+                    work.push(DomainWork::CheckCheckedCheck {
+                        inner_ty,
+                        pred: *pred,
+                        expr,
+                        origin,
+                    });
+                    work.push(DomainWork::Check(expr));
+                }
+                VclTerm::CheckedFromProved {
+                    site_id,
+                    inner_ty,
+                    pred,
+                    expr,
+                    origin,
+                } => {
+                    work.push(DomainWork::CheckCheckedFromProved {
+                        site_id: *site_id,
+                        inner_ty,
+                        pred: *pred,
+                        expr,
+                        origin,
+                    });
+                    work.push(DomainWork::Check(expr));
+                }
+                VclTerm::CheckedValue { expr, origin } => {
+                    work.push(DomainWork::CheckCheckedValue { expr, origin });
+                    work.push(DomainWork::Check(expr));
+                }
             },
             DomainWork::LetAfterVal { var, ty, val, body } => {
                 let val_canon = CanonTerm::from_term(val, &facts.alias_env);
@@ -3408,6 +4505,15 @@ pub(crate) fn check_domain(
                     && !vc.mentions_any(&shadowed)
                 {
                     inner_facts.alias_env.insert(var, vc);
+                }
+                if let VclType::Checked { inner, pred } = ty {
+                    inject_checked_term_facts(
+                        &VclTerm::var(var),
+                        inner,
+                        *pred,
+                        reg,
+                        &mut inner_facts,
+                    );
                 }
                 set_facts_with_restore(&mut work, &mut facts, inner_facts);
                 let prev = scope.insert(var, ty.clone());
@@ -3598,6 +4704,17 @@ pub(crate) fn check_domain(
                         .alias_env
                         .insert(*vid, CanonTerm::Lit(VclValue::Bool(expected_bool)));
                 }
+                for (vid, bty) in &arm_bindings {
+                    if let VclType::Checked { inner, pred } = bty {
+                        inject_checked_term_facts(
+                            &VclTerm::var(*vid),
+                            inner,
+                            *pred,
+                            reg,
+                            &mut arm_facts,
+                        );
+                    }
+                }
                 set_facts_with_restore(&mut work, &mut facts, arm_facts);
                 let mut saved = Vec::with_capacity(arm_bindings.len());
                 for (vid, bty) in arm_bindings {
@@ -3757,9 +4874,626 @@ pub(crate) fn check_domain(
             } => {
                 check_higher_order_callee_req(def_name, callee_def, env_args, &facts, reg, origin)?;
             }
+            DomainWork::CheckCheckedCheck {
+                inner_ty,
+                pred,
+                expr,
+                origin,
+            } => {
+                let checked_ty = VclType::Checked {
+                    inner: Box::new(inner_ty.clone()),
+                    pred,
+                };
+                reg.validate_type(&checked_ty)?;
+                let ety = typecheck_term(expr, &scope, reg, def_name)?;
+                if &ety != inner_ty {
+                    return Err(KernelError::TypeMismatch {
+                        context: format!("Checked::check argument in {def_name}"),
+                        expected: inner_ty.to_string(),
+                        actual: ety.to_string(),
+                        origin: expr.origin().cloned().or_else(|| origin.clone()),
+                    });
+                }
+            }
+            DomainWork::CheckCheckedValue { expr, origin } => {
+                let ety = typecheck_term(expr, &scope, reg, def_name)?;
+                match ety {
+                    VclType::Checked { inner, pred } => {
+                        inject_checked_term_facts(expr, &inner, pred, reg, &mut facts);
+                    }
+                    other => {
+                        return Err(KernelError::TypeMismatch {
+                            context: format!("Checked::value receiver in {def_name}"),
+                            expected: "Checked<T, P>".to_string(),
+                            actual: other.to_string(),
+                            origin: expr.origin().cloned().or_else(|| origin.clone()),
+                        });
+                    }
+                }
+            }
+            DomainWork::CheckCheckedFromProved {
+                site_id,
+                inner_ty,
+                pred,
+                expr,
+                origin,
+            } => {
+                let checked_ty = VclType::Checked {
+                    inner: Box::new(inner_ty.clone()),
+                    pred,
+                };
+                reg.validate_type(&checked_ty)?;
+                let ety = typecheck_term(expr, &scope, reg, def_name)?;
+                if &ety != inner_ty {
+                    return Err(KernelError::TypeMismatch {
+                        context: format!("Checked::from_proved argument in {def_name}"),
+                        expected: inner_ty.to_string(),
+                        actual: ety.to_string(),
+                        origin: expr.origin().cloned().or_else(|| origin.clone()),
+                    });
+                }
+                let pred_def = reg
+                    .defs
+                    .get(&pred)
+                    .copied()
+                    .ok_or(KernelError::UnknownDefinition { id: pred })?;
+                if allow_unproved_checked_sites {
+                    continue;
+                }
+                let active_prefix = admitted_prefix.or(reg.admitted_env);
+                let pred_call = VclTerm::Call {
+                    callee: pred,
+                    args: vec![expr.clone()],
+                    origin: None,
+                };
+                let discharged = current_def_id
+                    .is_some_and(|did| verified_sites.contains(&(did, site_id)))
+                    || facts.is_provably_true(&pred_call)
+                    || can_discharge_callee_req(
+                        &pred_def.body,
+                        &pred_def.params,
+                        std::slice::from_ref(expr),
+                        &facts,
+                    )
+                    || (crate::proof::free_vars_term(expr).is_empty()
+                        && active_prefix.is_some_and(|aenv| {
+                            matches!(
+                                crate::eval::eval_closed(aenv, &pred_call, 1_000),
+                                Ok((VclValue::Bool(true), _))
+                            )
+                        }))
+                    || (current_def_id.is_none()
+                        && active_prefix.is_some_and(|aenv| {
+                            discharged_by_admitted_checked_schema(
+                                aenv, inner_ty, pred, expr, &scope, &facts, reg,
+                            )
+                        }))
+                    || (current_def_id.is_none()
+                        && reg.extra_checked_schemas.iter().any(|s| {
+                            schema_discharges(s, inner_ty, pred, expr, &scope, &facts, reg)
+                        }));
+                if !discharged {
+                    return Err(KernelError::UnresolvedCheckedConstruct {
+                        def: def_name.to_string(),
+                        pred: pred_def.name.clone(),
+                        site_id,
+                        origin: origin.clone(),
+                    });
+                }
+            }
         }
     }
     Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct VerifiedCheckedSchema {
+    params: Vec<(VarId, VclType)>,
+    guards: Vec<(VclTerm, bool)>,
+    inner_ty: VclType,
+    pred: DefId,
+    expr_pattern: VclTerm,
+}
+
+pub(crate) fn extract_verified_schemas_for_sites(
+    def: &VclDef,
+    allowed_sites: &BTreeSet<u32>,
+    out: &mut Vec<VerifiedCheckedSchema>,
+) {
+    extract_verified_schemas_from_def(def, Some(allowed_sites), None, out);
+}
+
+fn extract_verified_schemas_from_def(
+    def: &VclDef,
+    allowed_sites: Option<&BTreeSet<u32>>,
+    target_pred: Option<DefId>,
+    out: &mut Vec<VerifiedCheckedSchema>,
+) {
+    let params: Vec<(VarId, VclType)> =
+        def.params.iter().map(|(v, _, t)| (*v, t.clone())).collect();
+    let param_set: BTreeSet<VarId> = params.iter().map(|(v, _)| *v).collect();
+    let mut init_guards = Vec::new();
+    if let Some(req) = &def.requires {
+        init_guards.push((req.clone(), true));
+    }
+
+    type SchemaWork<'a> = (&'a VclTerm, Vec<(VclTerm, bool)>, BTreeMap<VarId, VclTerm>);
+    let mut work: Vec<SchemaWork<'_>> = vec![(&def.body, init_guards, BTreeMap::new())];
+
+    while let Some((term, guards, let_subst)) = work.pop() {
+        match term {
+            VclTerm::CheckedFromProved {
+                site_id,
+                inner_ty,
+                pred,
+                expr,
+                ..
+            } => {
+                work.push((expr, guards.clone(), let_subst.clone()));
+                if target_pred.is_none_or(|tp| *pred == tp)
+                    && allowed_sites.is_none_or(|s| s.contains(site_id))
+                    && let Ok(subst_expr) = crate::proof::try_subst_term_many(expr, &let_subst)
+                    && crate::proof::free_vars_term(&subst_expr).is_subset(&param_set)
+                    && guards
+                        .iter()
+                        .all(|(g, _)| crate::proof::free_vars_term(g).is_subset(&param_set))
+                {
+                    out.push(VerifiedCheckedSchema {
+                        params: params.clone(),
+                        guards,
+                        inner_ty: inner_ty.clone(),
+                        pred: *pred,
+                        expr_pattern: subst_expr,
+                    });
+                }
+            }
+            VclTerm::Let { var, val, body, .. } => {
+                work.push((val, guards.clone(), let_subst.clone()));
+                if let Ok(subst_val) = crate::proof::try_subst_term_many(val, &let_subst) {
+                    let mut next_subst = let_subst;
+                    next_subst.insert(*var, subst_val);
+                    work.push((body, guards, next_subst));
+                }
+            }
+            VclTerm::If {
+                cond,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                work.push((cond, guards.clone(), let_subst.clone()));
+                if let Ok(subst_cond) = crate::proof::try_subst_term_many(cond, &let_subst) {
+                    let mut then_guards = guards.clone();
+                    then_guards.push((subst_cond.clone(), true));
+                    work.push((then_branch, then_guards, let_subst.clone()));
+
+                    let mut else_guards = guards;
+                    else_guards.push((subst_cond, false));
+                    work.push((else_branch, else_guards, let_subst));
+                }
+            }
+            VclTerm::Unary { expr, .. }
+            | VclTerm::TupleProj { tuple: expr, .. }
+            | VclTerm::SomeLit { value: expr, .. }
+            | VclTerm::FieldProj { base: expr, .. }
+            | VclTerm::StepContinue { state: expr, .. }
+            | VclTerm::StepReturn { value: expr, .. }
+            | VclTerm::CheckedCheck { expr, .. }
+            | VclTerm::CheckedValue { expr, .. }
+            | VclTerm::EnumLit {
+                payload: Some(expr),
+                ..
+            } => {
+                work.push((expr, guards, let_subst));
+            }
+            VclTerm::Binary { lhs, rhs, .. }
+            | VclTerm::ListCons {
+                head: lhs,
+                tail: rhs,
+                ..
+            } => {
+                work.push((rhs, guards.clone(), let_subst.clone()));
+                work.push((lhs, guards, let_subst));
+            }
+            VclTerm::Call { args, .. }
+            | VclTerm::TupleLit { items: args, .. }
+            | VclTerm::ListLit { items: args, .. }
+            | VclTerm::StructLit { fields: args, .. } => {
+                for a in args {
+                    work.push((a, guards.clone(), let_subst.clone()));
+                }
+            }
+            VclTerm::MapLit { entries, .. } => {
+                for (k, v) in entries {
+                    work.push((k, guards.clone(), let_subst.clone()));
+                    work.push((v, guards.clone(), let_subst.clone()));
+                }
+            }
+            VclTerm::Container { op, .. } => match op {
+                VclContainerOp::ListConcat { lhs: a, rhs: b }
+                | VclContainerOp::ListGet { list: a, index: b }
+                | VclContainerOp::ListContains { list: a, elem: b }
+                | VclContainerOp::ListPush { list: a, elem: b }
+                | VclContainerOp::MapContains { map: a, key: b }
+                | VclContainerOp::MapGet { map: a, key: b }
+                | VclContainerOp::MapRemove { map: a, key: b } => {
+                    work.push((b, guards.clone(), let_subst.clone()));
+                    work.push((a, guards, let_subst));
+                }
+                VclContainerOp::ListLen { list: a }
+                | VclContainerOp::ListSumInt { list: a }
+                | VclContainerOp::MapLen { map: a }
+                | VclContainerOp::MapKeys { map: a }
+                | VclContainerOp::MapValues { map: a } => work.push((a, guards, let_subst)),
+                VclContainerOp::MapSet { map, key, val } => {
+                    work.push((val, guards.clone(), let_subst.clone()));
+                    work.push((key, guards.clone(), let_subst.clone()));
+                    work.push((map, guards, let_subst));
+                }
+            },
+            _ => {}
+        }
+    }
+}
+
+fn match_schema_pattern(
+    pat: &VclTerm,
+    actual: &VclTerm,
+    schema_vars: &BTreeSet<VarId>,
+    subst: &mut BTreeMap<VarId, VclTerm>,
+) -> bool {
+    if let VclTerm::Var { id, .. } = pat
+        && schema_vars.contains(id)
+    {
+        if let Some(prev) = subst.get(id) {
+            return crate::proof::terms_alpha_eq(prev, actual);
+        }
+        subst.insert(*id, actual.clone());
+        return true;
+    }
+
+    match (pat, actual) {
+        (VclTerm::Lit { value: va, .. }, VclTerm::Lit { value: vb, .. }) => va == vb,
+        (VclTerm::Var { id: ia, .. }, VclTerm::Var { id: ib, .. }) => {
+            !schema_vars.contains(ia) && ia == ib
+        }
+        (
+            VclTerm::Unary {
+                op: oa, expr: ea, ..
+            },
+            VclTerm::Unary {
+                op: ob, expr: eb, ..
+            },
+        ) => oa == ob && match_schema_pattern(ea, eb, schema_vars, subst),
+        (
+            VclTerm::Binary {
+                op: oa,
+                lhs: la,
+                rhs: ra,
+                ..
+            },
+            VclTerm::Binary {
+                op: ob,
+                lhs: lb,
+                rhs: rb,
+                ..
+            },
+        ) => {
+            oa == ob
+                && match_schema_pattern(la, lb, schema_vars, subst)
+                && match_schema_pattern(ra, rb, schema_vars, subst)
+        }
+        (
+            VclTerm::Call {
+                callee: ca,
+                args: aa,
+                ..
+            },
+            VclTerm::Call {
+                callee: cb,
+                args: ab,
+                ..
+            },
+        ) => {
+            ca == cb
+                && aa.len() == ab.len()
+                && aa
+                    .iter()
+                    .zip(ab)
+                    .all(|(x, y)| match_schema_pattern(x, y, schema_vars, subst))
+        }
+        (VclTerm::TupleLit { items: ia, .. }, VclTerm::TupleLit { items: ib, .. }) => {
+            ia.len() == ib.len()
+                && ia
+                    .iter()
+                    .zip(ib)
+                    .all(|(x, y)| match_schema_pattern(x, y, schema_vars, subst))
+        }
+        (
+            VclTerm::TupleProj {
+                tuple: ta,
+                index: ia,
+                ..
+            },
+            VclTerm::TupleProj {
+                tuple: tb,
+                index: ib,
+                ..
+            },
+        ) => ia == ib && match_schema_pattern(ta, tb, schema_vars, subst),
+        (
+            VclTerm::SomeLit {
+                elem_ty: ta,
+                value: va,
+                ..
+            },
+            VclTerm::SomeLit {
+                elem_ty: tb,
+                value: vb,
+                ..
+            },
+        ) => ta == tb && match_schema_pattern(va, vb, schema_vars, subst),
+        (VclTerm::NoneLit { elem_ty: ta, .. }, VclTerm::NoneLit { elem_ty: tb, .. }) => ta == tb,
+        (
+            VclTerm::ListLit {
+                elem_ty: ta,
+                items: ia,
+                ..
+            },
+            VclTerm::ListLit {
+                elem_ty: tb,
+                items: ib,
+                ..
+            },
+        ) => {
+            ta == tb
+                && ia.len() == ib.len()
+                && ia
+                    .iter()
+                    .zip(ib)
+                    .all(|(x, y)| match_schema_pattern(x, y, schema_vars, subst))
+        }
+        (
+            VclTerm::ListCons {
+                head: ha, tail: ta, ..
+            },
+            VclTerm::ListCons {
+                head: hb, tail: tb, ..
+            },
+        ) => {
+            match_schema_pattern(ha, hb, schema_vars, subst)
+                && match_schema_pattern(ta, tb, schema_vars, subst)
+        }
+        (
+            VclTerm::StructLit {
+                id: ida,
+                fields: fa,
+                ..
+            },
+            VclTerm::StructLit {
+                id: idb,
+                fields: fb,
+                ..
+            },
+        ) => {
+            ida == idb
+                && fa.len() == fb.len()
+                && fa
+                    .iter()
+                    .zip(fb)
+                    .all(|(x, y)| match_schema_pattern(x, y, schema_vars, subst))
+        }
+        (
+            VclTerm::FieldProj {
+                base: ba,
+                field_idx: fa,
+                ..
+            },
+            VclTerm::FieldProj {
+                base: bb,
+                field_idx: fb,
+                ..
+            },
+        ) => fa == fb && match_schema_pattern(ba, bb, schema_vars, subst),
+        (
+            VclTerm::EnumLit {
+                id: ida,
+                variant_idx: va,
+                payload: pa,
+                ..
+            },
+            VclTerm::EnumLit {
+                id: idb,
+                variant_idx: vb,
+                payload: pb,
+                ..
+            },
+        ) => {
+            ida == idb
+                && va == vb
+                && match (pa, pb) {
+                    (None, None) => true,
+                    (Some(x), Some(y)) => match_schema_pattern(x, y, schema_vars, subst),
+                    _ => false,
+                }
+        }
+        (
+            VclTerm::CheckedCheck {
+                inner_ty: ta,
+                pred: pa,
+                expr: ea,
+                ..
+            },
+            VclTerm::CheckedCheck {
+                inner_ty: tb,
+                pred: pb,
+                expr: eb,
+                ..
+            },
+        )
+        | (
+            VclTerm::CheckedFromProved {
+                inner_ty: ta,
+                pred: pa,
+                expr: ea,
+                ..
+            },
+            VclTerm::CheckedFromProved {
+                inner_ty: tb,
+                pred: pb,
+                expr: eb,
+                ..
+            },
+        ) => ta == tb && pa == pb && match_schema_pattern(ea, eb, schema_vars, subst),
+        (VclTerm::CheckedValue { expr: ea, .. }, VclTerm::CheckedValue { expr: eb, .. }) => {
+            match_schema_pattern(ea, eb, schema_vars, subst)
+        }
+        (VclTerm::Container { op: oa, .. }, VclTerm::Container { op: ob, .. }) => match (oa, ob) {
+            (
+                VclContainerOp::ListConcat { lhs: a1, rhs: a2 },
+                VclContainerOp::ListConcat { lhs: b1, rhs: b2 },
+            )
+            | (
+                VclContainerOp::ListGet {
+                    list: a1,
+                    index: a2,
+                },
+                VclContainerOp::ListGet {
+                    list: b1,
+                    index: b2,
+                },
+            )
+            | (
+                VclContainerOp::ListContains { list: a1, elem: a2 },
+                VclContainerOp::ListContains { list: b1, elem: b2 },
+            )
+            | (
+                VclContainerOp::ListPush { list: a1, elem: a2 },
+                VclContainerOp::ListPush { list: b1, elem: b2 },
+            )
+            | (
+                VclContainerOp::MapContains { map: a1, key: a2 },
+                VclContainerOp::MapContains { map: b1, key: b2 },
+            )
+            | (
+                VclContainerOp::MapGet { map: a1, key: a2 },
+                VclContainerOp::MapGet { map: b1, key: b2 },
+            )
+            | (
+                VclContainerOp::MapRemove { map: a1, key: a2 },
+                VclContainerOp::MapRemove { map: b1, key: b2 },
+            ) => {
+                match_schema_pattern(a1, b1, schema_vars, subst)
+                    && match_schema_pattern(a2, b2, schema_vars, subst)
+            }
+            (VclContainerOp::ListLen { list: a1 }, VclContainerOp::ListLen { list: b1 })
+            | (VclContainerOp::ListSumInt { list: a1 }, VclContainerOp::ListSumInt { list: b1 })
+            | (VclContainerOp::MapLen { map: a1 }, VclContainerOp::MapLen { map: b1 })
+            | (VclContainerOp::MapKeys { map: a1 }, VclContainerOp::MapKeys { map: b1 })
+            | (VclContainerOp::MapValues { map: a1 }, VclContainerOp::MapValues { map: b1 }) => {
+                match_schema_pattern(a1, b1, schema_vars, subst)
+            }
+            (
+                VclContainerOp::MapSet {
+                    map: a1,
+                    key: a2,
+                    val: a3,
+                },
+                VclContainerOp::MapSet {
+                    map: b1,
+                    key: b2,
+                    val: b3,
+                },
+            ) => {
+                match_schema_pattern(a1, b1, schema_vars, subst)
+                    && match_schema_pattern(a2, b2, schema_vars, subst)
+                    && match_schema_pattern(a3, b3, schema_vars, subst)
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn is_trivially_inhabited_type(ty: &VclType) -> bool {
+    matches!(
+        ty,
+        VclType::Unit
+            | VclType::Bool
+            | VclType::Int
+            | VclType::U64
+            | VclType::Option(_)
+            | VclType::List(_)
+            | VclType::Map(_, _)
+    )
+}
+
+fn schema_discharges(
+    schema: &VerifiedCheckedSchema,
+    inner_ty: &VclType,
+    pred: DefId,
+    expr: &VclTerm,
+    scope: &BTreeMap<VarId, VclType>,
+    facts: &PathFacts,
+    reg: &TypeRegistry<'_>,
+) -> bool {
+    if &schema.inner_ty != inner_ty || schema.pred != pred {
+        return false;
+    }
+    let schema_vars: BTreeSet<VarId> = schema.params.iter().map(|(v, _)| *v).collect();
+    let mut subst = BTreeMap::new();
+    if !match_schema_pattern(&schema.expr_pattern, expr, &schema_vars, &mut subst) {
+        return false;
+    }
+    for (pvar, pty) in &schema.params {
+        if let Some(bound_term) = subst.get(pvar) {
+            if typecheck_term(bound_term, scope, reg, "checked schema")
+                .ok()
+                .as_ref()
+                != Some(pty)
+            {
+                return false;
+            }
+        } else {
+            let used_in_guard = schema
+                .guards
+                .iter()
+                .any(|(g, _)| crate::proof::free_vars_term(g).contains(pvar));
+            if used_in_guard || !is_trivially_inhabited_type(pty) {
+                return false;
+            }
+        }
+    }
+    let mut sub_alias = BTreeMap::new();
+    for (pvar, _) in &schema.params {
+        let mapped = subst
+            .get(pvar)
+            .and_then(|t| CanonTerm::from_term(t, &facts.alias_env));
+        sub_alias.insert(*pvar, mapped);
+    }
+    let callee_env = CanonEnv::Callee(&sub_alias);
+    schema
+        .guards
+        .iter()
+        .all(|(g, expected)| is_provably_bool(g, *expected, &callee_env, facts))
+}
+
+fn discharged_by_admitted_checked_schema(
+    admitted_env: &AdmittedEnv,
+    inner_ty: &VclType,
+    pred: DefId,
+    expr: &VclTerm,
+    scope: &BTreeMap<VarId, VclType>,
+    facts: &PathFacts,
+    reg: &TypeRegistry<'_>,
+) -> bool {
+    let mut schemas = Vec::new();
+    for adef in admitted_env.defs.values() {
+        extract_verified_schemas_from_def(&adef.def, None, Some(pred), &mut schemas);
+    }
+    schemas
+        .iter()
+        .any(|s| schema_discharges(s, inner_ty, pred, expr, scope, facts, reg))
 }
 
 fn always_returns_step(root: &VclTerm) -> bool {
@@ -4053,10 +5787,52 @@ fn is_provably_bool(cond: &VclTerm, expected: bool, env: &CanonEnv<'_>, facts: &
     }
 }
 
-fn compute_def_digest(
+pub(crate) fn compute_env_digest(
+    env: &VclEnv,
+    reg: &TypeRegistry<'_>,
+    def_digests: &BTreeMap<DefId, String>,
+) -> String {
+    let mut env_hasher = Sha256::new();
+    env_hasher.update(VCL_VERSION.as_bytes());
+    if let Some(policy) = &env.source_policy_digest {
+        env_hasher.update(b":source-policy:");
+        env_hasher.update((policy.len() as u64).to_le_bytes());
+        env_hasher.update(policy.as_bytes());
+    }
+    for (sid, s) in &reg.structs {
+        env_hasher.update(b":S:");
+        env_hasher.update(sid.0.to_le_bytes());
+        for (fname, fty) in &s.fields {
+            env_hasher.update(fname.as_bytes());
+            env_hasher.update(b":");
+            hash_type(fty, def_digests, reg, &mut env_hasher);
+            env_hasher.update(b",");
+        }
+    }
+    for (eid, e) in &reg.enums {
+        env_hasher.update(b":E:");
+        env_hasher.update(eid.0.to_le_bytes());
+        for (vname, pty) in &e.variants {
+            env_hasher.update(vname.as_bytes());
+            env_hasher.update(b":");
+            if let Some(t) = pty {
+                hash_type(t, def_digests, reg, &mut env_hasher);
+            }
+            env_hasher.update(b",");
+        }
+    }
+    for (id, digest) in def_digests {
+        env_hasher.update(b":D:");
+        env_hasher.update(id.0.to_le_bytes());
+        env_hasher.update(digest.as_bytes());
+    }
+    hex_encode(&env_hasher.finalize())
+}
+
+pub(crate) fn compute_def_digest(
     def: &VclDef,
-    admitted: &BTreeMap<DefId, AdmittedDef>,
-    _reg: &TypeRegistry<'_>,
+    def_digests: &BTreeMap<DefId, String>,
+    reg: &TypeRegistry<'_>,
 ) -> String {
     let mut hasher = Sha256::new();
     hasher.update(VCL_VERSION.as_bytes());
@@ -4069,31 +5845,306 @@ fn compute_def_digest(
     let mut var_indices = BTreeMap::new();
     for (idx, (vid, _, ty)) in def.params.iter().enumerate() {
         var_indices.insert(*vid, idx as u32);
-        hasher.update(ty.to_string().as_bytes());
+        hash_type(ty, def_digests, reg, &mut hasher);
         hasher.update(b",");
     }
     hasher.update(b"->");
-    hasher.update(def.ret_ty.to_string().as_bytes());
+    hash_type(&def.ret_ty, def_digests, reg, &mut hasher);
     let mut next_idx = def.params.len() as u32;
     if let Some(req) = &def.requires {
         hasher.update(b":req:");
-        hash_term(req, &var_indices, &mut next_idx, admitted, &mut hasher);
+        hash_term(
+            req,
+            &var_indices,
+            &mut next_idx,
+            def_digests,
+            reg,
+            &mut hasher,
+        );
     }
     hasher.update(b":body:");
     hash_term(
         &def.body,
         &var_indices,
         &mut next_idx,
-        admitted,
+        def_digests,
+        reg,
         &mut hasher,
     );
     hex_encode(&hasher.finalize())
+}
+
+fn hash_type(
+    ty: &VclType,
+    def_digests: &BTreeMap<DefId, String>,
+    reg: &TypeRegistry<'_>,
+    hasher: &mut Sha256,
+) {
+    hash_type_inner(
+        ty,
+        def_digests,
+        reg,
+        &mut BTreeSet::new(),
+        &mut BTreeSet::new(),
+        hasher,
+    );
+}
+
+fn hash_type_inner(
+    ty: &VclType,
+    def_digests: &BTreeMap<DefId, String>,
+    reg: &TypeRegistry<'_>,
+    visited_structs: &mut BTreeSet<StructId>,
+    visited_enums: &mut BTreeSet<EnumId>,
+    hasher: &mut Sha256,
+) {
+    match ty {
+        VclType::Unit => hasher.update(b"()"),
+        VclType::Bool => hasher.update(b"Bool"),
+        VclType::Int => hasher.update(b"Int"),
+        VclType::U64 => hasher.update(b"u64"),
+        VclType::Tuple(ts) => {
+            hasher.update(b"Tup(");
+            for t in ts {
+                hash_type_inner(t, def_digests, reg, visited_structs, visited_enums, hasher);
+                hasher.update(b",");
+            }
+            hasher.update(b")");
+        }
+        VclType::Option(t) => {
+            hasher.update(b"Option<");
+            hash_type_inner(t, def_digests, reg, visited_structs, visited_enums, hasher);
+            hasher.update(b">");
+        }
+        VclType::List(t) => {
+            hasher.update(b"List<");
+            hash_type_inner(t, def_digests, reg, visited_structs, visited_enums, hasher);
+            hasher.update(b">");
+        }
+        VclType::Map(k, v) => {
+            hasher.update(b"Map<");
+            hash_type_inner(k, def_digests, reg, visited_structs, visited_enums, hasher);
+            hasher.update(b",");
+            hash_type_inner(v, def_digests, reg, visited_structs, visited_enums, hasher);
+            hasher.update(b">");
+        }
+        VclType::Struct(sid) => {
+            hasher.update(b"Struct#");
+            hasher.update(sid.0.to_le_bytes());
+            if visited_structs.insert(*sid) {
+                if let Some(s) = reg.structs.get(sid) {
+                    hasher.update(b"{");
+                    for (fname, fty) in &s.fields {
+                        hasher.update(fname.as_bytes());
+                        hasher.update(b":");
+                        hash_type_inner(
+                            fty,
+                            def_digests,
+                            reg,
+                            visited_structs,
+                            visited_enums,
+                            hasher,
+                        );
+                        hasher.update(b",");
+                    }
+                    hasher.update(b"}");
+                }
+                visited_structs.remove(sid);
+            }
+        }
+        VclType::Enum(eid) => {
+            hasher.update(b"Enum#");
+            hasher.update(eid.0.to_le_bytes());
+            if visited_enums.insert(*eid) {
+                if let Some(e) = reg.enums.get(eid) {
+                    hasher.update(b"{");
+                    for (vname, pty) in &e.variants {
+                        hasher.update(vname.as_bytes());
+                        hasher.update(b":");
+                        if let Some(t) = pty {
+                            hash_type_inner(
+                                t,
+                                def_digests,
+                                reg,
+                                visited_structs,
+                                visited_enums,
+                                hasher,
+                            );
+                        }
+                        hasher.update(b",");
+                    }
+                    hasher.update(b"}");
+                }
+                visited_enums.remove(eid);
+            }
+        }
+        VclType::Step { ret_ty, state_ty } => {
+            hasher.update(b"Step<");
+            hash_type_inner(
+                ret_ty,
+                def_digests,
+                reg,
+                visited_structs,
+                visited_enums,
+                hasher,
+            );
+            hasher.update(b",");
+            hash_type_inner(
+                state_ty,
+                def_digests,
+                reg,
+                visited_structs,
+                visited_enums,
+                hasher,
+            );
+            hasher.update(b">");
+        }
+        VclType::Checked { inner, pred } => {
+            hasher.update(b"Checked<");
+            hash_type_inner(
+                inner,
+                def_digests,
+                reg,
+                visited_structs,
+                visited_enums,
+                hasher,
+            );
+            hasher.update(b",");
+            hash_callee_ref(*pred, def_digests, hasher);
+            hasher.update(b">");
+        }
+    }
+}
+
+fn hash_value(
+    val: &VclValue,
+    def_digests: &BTreeMap<DefId, String>,
+    reg: &TypeRegistry<'_>,
+    hasher: &mut Sha256,
+) {
+    match val {
+        VclValue::Unit => hasher.update(b"()"),
+        VclValue::Bool(b) => {
+            hasher.update(b"B:");
+            hasher.update([u8::from(*b)]);
+        }
+        VclValue::Int(n) => {
+            hasher.update(b"I:");
+            hasher.update(n.to_string().as_bytes());
+        }
+        VclValue::U64(u) => {
+            hasher.update(b"U:");
+            hasher.update(u.to_le_bytes());
+        }
+        VclValue::Tuple(vs) => {
+            hasher.update(b"T(");
+            for v in vs {
+                hash_value(v, def_digests, reg, hasher);
+                hasher.update(b",");
+            }
+            hasher.update(b")");
+        }
+        VclValue::Option { elem_ty, value } => {
+            hasher.update(b"O(");
+            hash_type(elem_ty, def_digests, reg, hasher);
+            match value {
+                None => hasher.update(b":None)"),
+                Some(v) => {
+                    hasher.update(b":Some(");
+                    hash_value(v, def_digests, reg, hasher);
+                    hasher.update(b"))");
+                }
+            }
+        }
+        VclValue::List { elem_ty, items } => {
+            hasher.update(b"L(");
+            hash_type(elem_ty, def_digests, reg, hasher);
+            hasher.update(b":[");
+            for i in items {
+                hash_value(i, def_digests, reg, hasher);
+                hasher.update(b",");
+            }
+            hasher.update(b"])");
+        }
+        VclValue::Map {
+            key_ty,
+            val_ty,
+            entries,
+        } => {
+            hasher.update(b"M(");
+            hash_type(key_ty, def_digests, reg, hasher);
+            hasher.update(b",");
+            hash_type(val_ty, def_digests, reg, hasher);
+            hasher.update(b":{");
+            for (k, v) in entries {
+                hash_value(k, def_digests, reg, hasher);
+                hasher.update(b":");
+                hash_value(v, def_digests, reg, hasher);
+                hasher.update(b",");
+            }
+            hasher.update(b"})");
+        }
+        VclValue::Struct { id, fields } => {
+            hasher.update(b"S(");
+            hash_type(&VclType::Struct(*id), def_digests, reg, hasher);
+            hasher.update(b":[");
+            for f in fields {
+                hash_value(f, def_digests, reg, hasher);
+                hasher.update(b",");
+            }
+            hasher.update(b"])");
+        }
+        VclValue::Enum {
+            id,
+            variant_idx,
+            payload,
+        } => {
+            hasher.update(b"E(");
+            hash_type(&VclType::Enum(*id), def_digests, reg, hasher);
+            hasher.update(b":");
+            hasher.update((*variant_idx as u64).to_le_bytes());
+            if let Some(p) = payload {
+                hasher.update(b":");
+                hash_value(p, def_digests, reg, hasher);
+            }
+            hasher.update(b")");
+        }
+        VclValue::Step {
+            ret_ty,
+            state_ty,
+            is_return,
+            payload,
+        } => {
+            hasher.update(b"St(");
+            hash_type(ret_ty, def_digests, reg, hasher);
+            hasher.update(b",");
+            hash_type(state_ty, def_digests, reg, hasher);
+            hasher.update([u8::from(*is_return)]);
+            hash_value(payload, def_digests, reg, hasher);
+            hasher.update(b")");
+        }
+        VclValue::Checked {
+            inner_ty,
+            pred,
+            value,
+        } => {
+            hasher.update(b"Ch(");
+            hash_type(inner_ty, def_digests, reg, hasher);
+            hasher.update(b",");
+            hash_callee_ref(*pred, def_digests, hasher);
+            hasher.update(b",");
+            hash_value(value, def_digests, reg, hasher);
+            hasher.update(b")");
+        }
+    }
 }
 
 fn hash_pattern_tracked(
     pat: &VclPattern,
     var_indices: &mut BTreeMap<VarId, u32>,
     next_idx: &mut u32,
+    def_digests: &BTreeMap<DefId, String>,
+    reg: &TypeRegistry<'_>,
     hasher: &mut Sha256,
     saved: &mut Vec<(VarId, Option<u32>)>,
 ) {
@@ -4110,20 +6161,20 @@ fn hash_pattern_tracked(
         }
         VclPattern::Lit(v) => {
             hasher.update(b"PL(");
-            hasher.update(v.to_string().as_bytes());
+            hash_value(v, def_digests, reg, hasher);
             hasher.update(b")");
         }
         VclPattern::Tuple(ps) => {
             hasher.update(b"PT(");
             for p in ps {
-                hash_pattern_tracked(p, var_indices, next_idx, hasher, saved);
+                hash_pattern_tracked(p, var_indices, next_idx, def_digests, reg, hasher, saved);
                 hasher.update(b",");
             }
             hasher.update(b")");
         }
         VclPattern::OptionSome(p) => {
             hasher.update(b"PSome(");
-            hash_pattern_tracked(p, var_indices, next_idx, hasher, saved);
+            hash_pattern_tracked(p, var_indices, next_idx, def_digests, reg, hasher, saved);
             hasher.update(b")");
         }
         VclPattern::OptionNone => hasher.update(b"PNone"),
@@ -4132,28 +6183,31 @@ fn hash_pattern_tracked(
             variant_idx,
             payload,
         } => {
-            hasher.update(format!("PE({}:{},", enum_id.0, variant_idx).as_bytes());
+            hasher.update(b"PE(");
+            hash_type(&VclType::Enum(*enum_id), def_digests, reg, hasher);
+            hasher.update(b":");
+            hasher.update((*variant_idx as u64).to_le_bytes());
             if let Some(p) = payload {
-                hash_pattern_tracked(p, var_indices, next_idx, hasher, saved);
+                hash_pattern_tracked(p, var_indices, next_idx, def_digests, reg, hasher, saved);
             }
             hasher.update(b")");
         }
         VclPattern::StepContinue(p) => {
             hasher.update(b"PCont(");
-            hash_pattern_tracked(p, var_indices, next_idx, hasher, saved);
+            hash_pattern_tracked(p, var_indices, next_idx, def_digests, reg, hasher, saved);
             hasher.update(b")");
         }
         VclPattern::StepReturn(p) => {
             hasher.update(b"PRet(");
-            hash_pattern_tracked(p, var_indices, next_idx, hasher, saved);
+            hash_pattern_tracked(p, var_indices, next_idx, def_digests, reg, hasher, saved);
             hasher.update(b")");
         }
     }
 }
 
-fn hash_callee_ref(callee: DefId, admitted: &BTreeMap<DefId, AdmittedDef>, hasher: &mut Sha256) {
-    if let Some(adef) = admitted.get(&callee) {
-        hasher.update(adef.digest.as_bytes());
+fn hash_callee_ref(callee: DefId, def_digests: &BTreeMap<DefId, String>, hasher: &mut Sha256) {
+    if let Some(digest) = def_digests.get(&callee) {
+        hasher.update(digest.as_bytes());
     } else {
         hasher.update(callee.0.to_le_bytes());
     }
@@ -4163,7 +6217,8 @@ pub(crate) fn hash_term(
     root: &VclTerm,
     initial_var_indices: &BTreeMap<VarId, u32>,
     next_idx: &mut u32,
-    admitted: &BTreeMap<DefId, AdmittedDef>,
+    def_digests: &BTreeMap<DefId, String>,
+    reg: &TypeRegistry<'_>,
     hasher: &mut Sha256,
 ) {
     enum HashWork<'a> {
@@ -4202,7 +6257,15 @@ pub(crate) fn hash_term(
             HashWork::EnterMatchArm(arm) => {
                 hasher.update(b"|");
                 let mut saved = Vec::new();
-                hash_pattern_tracked(&arm.pattern, &mut vars, next_idx, hasher, &mut saved);
+                hash_pattern_tracked(
+                    &arm.pattern,
+                    &mut vars,
+                    next_idx,
+                    def_digests,
+                    reg,
+                    hasher,
+                    &mut saved,
+                );
                 work.push(HashWork::RestoreVars(saved));
                 work.push(HashWork::Term(&arm.body));
                 work.push(HashWork::Bytes(b"=>"));
@@ -4214,7 +6277,7 @@ pub(crate) fn hash_term(
             HashWork::Term(term) => match term {
                 VclTerm::Lit { value, .. } => {
                     hasher.update(b"L(");
-                    hasher.update(value.to_string().as_bytes());
+                    hash_value(value, def_digests, reg, hasher);
                     hasher.update(b")");
                 }
                 VclTerm::Var { id, .. } => {
@@ -4227,7 +6290,8 @@ pub(crate) fn hash_term(
                     var, ty, val, body, ..
                 } => {
                     hasher.update(b"Let(");
-                    hasher.update(ty.to_string().as_bytes());
+                    hash_type(ty, def_digests, reg, hasher);
+                    hasher.update(b",");
                     work.push(HashWork::Bytes(b")"));
                     work.push(HashWork::LetEnterBody { var: *var, body });
                     work.push(HashWork::Term(val));
@@ -4260,7 +6324,7 @@ pub(crate) fn hash_term(
                 }
                 VclTerm::Call { callee, args, .. } => {
                     hasher.update(b"Call(");
-                    hash_callee_ref(*callee, admitted, hasher);
+                    hash_callee_ref(*callee, def_digests, hasher);
                     work.push(HashWork::Bytes(b")"));
                     for a in args.iter().rev() {
                         work.push(HashWork::Term(a));
@@ -4281,15 +6345,21 @@ pub(crate) fn hash_term(
                     work.push(HashWork::Term(tuple));
                 }
                 VclTerm::SomeLit { elem_ty, value, .. } => {
-                    hasher.update(format!("Some({elem_ty},").as_bytes());
+                    hasher.update(b"Some(");
+                    hash_type(elem_ty, def_digests, reg, hasher);
+                    hasher.update(b",");
                     work.push(HashWork::Bytes(b")"));
                     work.push(HashWork::Term(value));
                 }
                 VclTerm::NoneLit { elem_ty, .. } => {
-                    hasher.update(format!("None({elem_ty})").as_bytes());
+                    hasher.update(b"None(");
+                    hash_type(elem_ty, def_digests, reg, hasher);
+                    hasher.update(b")");
                 }
                 VclTerm::ListLit { elem_ty, items, .. } => {
-                    hasher.update(format!("List({elem_ty},").as_bytes());
+                    hasher.update(b"List(");
+                    hash_type(elem_ty, def_digests, reg, hasher);
+                    hasher.update(b",");
                     work.push(HashWork::Bytes(b")"));
                     for i in items.iter().rev() {
                         work.push(HashWork::Bytes(b","));
@@ -4309,7 +6379,11 @@ pub(crate) fn hash_term(
                     entries,
                     ..
                 } => {
-                    hasher.update(format!("Map({key_ty},{val_ty},").as_bytes());
+                    hasher.update(b"Map(");
+                    hash_type(key_ty, def_digests, reg, hasher);
+                    hasher.update(b",");
+                    hash_type(val_ty, def_digests, reg, hasher);
+                    hasher.update(b",");
                     work.push(HashWork::Bytes(b")"));
                     for (k, v) in entries.iter().rev() {
                         work.push(HashWork::Bytes(b","));
@@ -4319,7 +6393,9 @@ pub(crate) fn hash_term(
                     }
                 }
                 VclTerm::StructLit { id, fields, .. } => {
-                    hasher.update(format!("SLit({},", id.0).as_bytes());
+                    hasher.update(b"SLit(");
+                    hash_type(&VclType::Struct(*id), def_digests, reg, hasher);
+                    hasher.update(b",");
                     work.push(HashWork::Bytes(b")"));
                     for f in fields.iter().rev() {
                         work.push(HashWork::Bytes(b","));
@@ -4339,7 +6415,9 @@ pub(crate) fn hash_term(
                     payload,
                     ..
                 } => {
-                    hasher.update(format!("ELit({}:{variant_idx},", id.0).as_bytes());
+                    hasher.update(b"ELit(");
+                    hash_type(&VclType::Enum(*id), def_digests, reg, hasher);
+                    hasher.update(format!(":{variant_idx},").as_bytes());
                     work.push(HashWork::Bytes(b")"));
                     if let Some(p) = payload {
                         work.push(HashWork::Term(p));
@@ -4351,7 +6429,11 @@ pub(crate) fn hash_term(
                     state,
                     ..
                 } => {
-                    hasher.update(format!("SCont({ret_ty},{state_ty},").as_bytes());
+                    hasher.update(b"SCont(");
+                    hash_type(ret_ty, def_digests, reg, hasher);
+                    hasher.update(b",");
+                    hash_type(state_ty, def_digests, reg, hasher);
+                    hasher.update(b",");
                     work.push(HashWork::Bytes(b")"));
                     work.push(HashWork::Term(state));
                 }
@@ -4361,7 +6443,11 @@ pub(crate) fn hash_term(
                     value,
                     ..
                 } => {
-                    hasher.update(format!("SRet({ret_ty},{state_ty},").as_bytes());
+                    hasher.update(b"SRet(");
+                    hash_type(ret_ty, def_digests, reg, hasher);
+                    hasher.update(b",");
+                    hash_type(state_ty, def_digests, reg, hasher);
+                    hasher.update(b",");
                     work.push(HashWork::Bytes(b")"));
                     work.push(HashWork::Term(value));
                 }
@@ -4468,7 +6554,7 @@ pub(crate) fn hash_term(
                     ..
                 } => {
                     hasher.update(b"FoldUntil(");
-                    hash_callee_ref(*step_def, admitted, hasher);
+                    hash_callee_ref(*step_def, def_digests, hasher);
                     work.push(HashWork::Bytes(b")"));
                     for a in env_args.iter().rev() {
                         work.push(HashWork::Term(a));
@@ -4487,7 +6573,7 @@ pub(crate) fn hash_term(
                     ..
                 } => {
                     hasher.update(b"ListFold(");
-                    hash_callee_ref(*step_def, admitted, hasher);
+                    hash_callee_ref(*step_def, def_digests, hasher);
                     work.push(HashWork::Bytes(b")"));
                     for a in env_args.iter().rev() {
                         work.push(HashWork::Term(a));
@@ -4505,7 +6591,7 @@ pub(crate) fn hash_term(
                     ..
                 } => {
                     hasher.update(b"ListMap(");
-                    hash_callee_ref(*map_def, admitted, hasher);
+                    hash_callee_ref(*map_def, def_digests, hasher);
                     work.push(HashWork::Bytes(b")"));
                     for a in env_args.iter().rev() {
                         work.push(HashWork::Term(a));
@@ -4521,7 +6607,7 @@ pub(crate) fn hash_term(
                     ..
                 } => {
                     hasher.update(b"ListFilter(");
-                    hash_callee_ref(*pred_def, admitted, hasher);
+                    hash_callee_ref(*pred_def, def_digests, hasher);
                     work.push(HashWork::Bytes(b")"));
                     for a in env_args.iter().rev() {
                         work.push(HashWork::Term(a));
@@ -4537,7 +6623,7 @@ pub(crate) fn hash_term(
                     ..
                 } => {
                     hasher.update(b"MapValues(");
-                    hash_callee_ref(*map_def, admitted, hasher);
+                    hash_callee_ref(*map_def, def_digests, hasher);
                     work.push(HashWork::Bytes(b")"));
                     for a in env_args.iter().rev() {
                         work.push(HashWork::Term(a));
@@ -4545,6 +6631,42 @@ pub(crate) fn hash_term(
                     }
                     work.push(HashWork::Term(map));
                     work.push(HashWork::Bytes(b","));
+                }
+                VclTerm::CheckedCheck {
+                    inner_ty,
+                    pred,
+                    expr,
+                    ..
+                } => {
+                    hasher.update(b"CCheck(");
+                    hash_type(inner_ty, def_digests, reg, hasher);
+                    hasher.update(b",");
+                    hash_callee_ref(*pred, def_digests, hasher);
+                    hasher.update(b",");
+                    work.push(HashWork::Bytes(b")"));
+                    work.push(HashWork::Term(expr));
+                }
+                VclTerm::CheckedFromProved {
+                    site_id,
+                    inner_ty,
+                    pred,
+                    expr,
+                    ..
+                } => {
+                    hasher.update(b"CFromProved(");
+                    hasher.update(site_id.to_le_bytes());
+                    hasher.update(b",");
+                    hash_type(inner_ty, def_digests, reg, hasher);
+                    hasher.update(b",");
+                    hash_callee_ref(*pred, def_digests, hasher);
+                    hasher.update(b",");
+                    work.push(HashWork::Bytes(b")"));
+                    work.push(HashWork::Term(expr));
+                }
+                VclTerm::CheckedValue { expr, .. } => {
+                    hasher.update(b"CVal(");
+                    work.push(HashWork::Bytes(b")"));
+                    work.push(HashWork::Term(expr));
                 }
             },
         }

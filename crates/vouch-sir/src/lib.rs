@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
@@ -7,12 +9,13 @@ use vouch_front::ast::{Determinism, EnumId, FnFlavor, ParamMode, StructId, ValTy
 use vouch_front::check_sources;
 use vouch_front::sema::{
     CallEventId, CallTarget, ContractId, DecisionId, FnId, FnRole, LawId, LocalId, TypedCallArg,
-    TypedContainerOp, TypedContract, TypedDecisionExpect, TypedEnsures, TypedExprKind,
-    TypedFunction, TypedMatchArm, TypedPattern, TypedProgram, TypedStmt, ViaStateDisposition,
+    TypedContainerOp, TypedContract, TypedDecisionExpect, TypedEnsures, TypedEnumDecl,
+    TypedExprKind, TypedFunction, TypedMatchArm, TypedPattern, TypedProgram, TypedStmt,
+    TypedStructDecl, ViaStateDisposition,
 };
 use vouch_front::span::{DiagCode, Diagnostic, SourceMap, Span};
 
-pub const SIR_VERSION: &str = "sir-s2-v0";
+pub const SIR_VERSION: &str = "sir-s2-v1";
 
 pub use vouch_front::ast::{
     EnumId as SirEnumId, ParamMode as SirParamMode, StructId as SirStructId,
@@ -224,11 +227,19 @@ fn lower_to_sir(sm: &SourceMap, prog: TypedProgram) -> Result<SirModule, Vec<Dia
     let mut diags = Vec::new();
     let mut max_local_id = find_max_local_id(&prog);
 
+    let struct_map: BTreeMap<StructId, &TypedStructDecl> =
+        prog.structs.iter().map(|s| (s.id, s)).collect();
+    let enum_map: BTreeMap<EnumId, &TypedEnumDecl> = prog.enums.iter().map(|e| (e.id, e)).collect();
     let fn_map: BTreeMap<FnId, &TypedFunction> = prog.functions.iter().map(|f| (f.id, f)).collect();
+    let dctx = DigestCtx {
+        structs: &struct_map,
+        enums: &enum_map,
+        fn_map: &fn_map,
+    };
     let mut fn_digests: BTreeMap<FnId, String> = BTreeMap::new();
     let mut visiting = BTreeSet::new();
     for f in &prog.functions {
-        compute_fn_digest(f.id, &fn_map, &mut fn_digests, &mut visiting);
+        compute_fn_digest(f.id, &dctx, &mut fn_digests, &mut visiting);
     }
 
     let functions: Vec<SirFunction> = prog
@@ -428,6 +439,7 @@ fn lower_to_sir(sm: &SourceMap, prog: TypedProgram) -> Result<SirModule, Vec<Dia
             &laws,
             &decisions,
             c.id,
+            &dctx,
             &fn_digests,
         );
 
@@ -515,7 +527,10 @@ fn collect_contract_calls(
         | TypedExprKind::OptionSome { value: inner, .. }
         | TypedExprKind::FieldProj { base: inner, .. }
         | TypedExprKind::Unary { expr: inner, .. }
-        | TypedExprKind::Return { value: inner } => {
+        | TypedExprKind::Return { value: inner }
+        | TypedExprKind::CheckedCheck { expr: inner, .. }
+        | TypedExprKind::CheckedFromProved { expr: inner, .. }
+        | TypedExprKind::CheckedValue { expr: inner, .. } => {
             collect_contract_calls(inner, target, repeated, out);
         }
         TypedExprKind::EnumLit { payload, .. } => {
@@ -744,6 +759,48 @@ fn expr_structurally_equal(a: &SirExpr, b: &SirExpr) -> bool {
                     x.is_inout == y.is_inout && expr_structurally_equal(&x.expr, &y.expr)
                 })
         }
+        (
+            TypedExprKind::CheckedCheck {
+                inner_ty: tx,
+                pred_id: px,
+                expr: ex,
+                ..
+            },
+            TypedExprKind::CheckedCheck {
+                inner_ty: ty,
+                pred_id: py,
+                expr: ey,
+                ..
+            },
+        )
+        | (
+            TypedExprKind::CheckedFromProved {
+                inner_ty: tx,
+                pred_id: px,
+                expr: ex,
+                ..
+            },
+            TypedExprKind::CheckedFromProved {
+                inner_ty: ty,
+                pred_id: py,
+                expr: ey,
+                ..
+            },
+        )
+        | (
+            TypedExprKind::CheckedValue {
+                inner_ty: tx,
+                pred_id: px,
+                expr: ex,
+                ..
+            },
+            TypedExprKind::CheckedValue {
+                inner_ty: ty,
+                pred_id: py,
+                expr: ey,
+                ..
+            },
+        ) => tx == ty && px == py && expr_structurally_equal(ex, ey),
         _ => false,
     }
 }
@@ -767,7 +824,10 @@ fn expr_mentions_any_local(expr: &SirExpr, locals: &BTreeSet<LocalId>) -> bool {
         | TypedExprKind::OptionSome { value: inner, .. }
         | TypedExprKind::FieldProj { base: inner, .. }
         | TypedExprKind::Unary { expr: inner, .. }
-        | TypedExprKind::Return { value: inner } => expr_mentions_any_local(inner, locals),
+        | TypedExprKind::Return { value: inner }
+        | TypedExprKind::CheckedCheck { expr: inner, .. }
+        | TypedExprKind::CheckedFromProved { expr: inner, .. }
+        | TypedExprKind::CheckedValue { expr: inner, .. } => expr_mentions_any_local(inner, locals),
         TypedExprKind::EnumLit { payload, .. } => payload
             .as_ref()
             .is_some_and(|p| expr_mentions_any_local(p, locals)),
@@ -1100,6 +1160,39 @@ fn replace_contract_calls(
         TypedExprKind::Return { value } => TypedExprKind::Return {
             value: Box::new(rec(value)),
         },
+        TypedExprKind::CheckedCheck {
+            inner_ty,
+            pred_id,
+            pred_name,
+            expr: inner,
+        } => TypedExprKind::CheckedCheck {
+            inner_ty: inner_ty.clone(),
+            pred_id: *pred_id,
+            pred_name: pred_name.clone(),
+            expr: Box::new(rec(inner)),
+        },
+        TypedExprKind::CheckedFromProved {
+            inner_ty,
+            pred_id,
+            pred_name,
+            expr: inner,
+        } => TypedExprKind::CheckedFromProved {
+            inner_ty: inner_ty.clone(),
+            pred_id: *pred_id,
+            pred_name: pred_name.clone(),
+            expr: Box::new(rec(inner)),
+        },
+        TypedExprKind::CheckedValue {
+            inner_ty,
+            pred_id,
+            pred_name,
+            expr: inner,
+        } => TypedExprKind::CheckedValue {
+            inner_ty: inner_ty.clone(),
+            pred_id: *pred_id,
+            pred_name: pred_name.clone(),
+            expr: Box::new(rec(inner)),
+        },
         TypedExprKind::Block { stmts, tail } => TypedExprKind::Block {
             stmts: replace_contract_calls_stmts(stmts, target, replacement_local, ret_ty),
             tail: tail.as_ref().map(|t| Box::new(rec(t))),
@@ -1204,16 +1297,130 @@ fn find_max_local_id(prog: &TypedProgram) -> u32 {
     m + 5000
 }
 
+struct DigestCtx<'a> {
+    structs: &'a BTreeMap<StructId, &'a TypedStructDecl>,
+    enums: &'a BTreeMap<EnumId, &'a TypedEnumDecl>,
+    fn_map: &'a BTreeMap<FnId, &'a TypedFunction>,
+}
+
+fn get_or_compute_fn_digest(
+    fid: FnId,
+    dctx: &DigestCtx<'_>,
+    memo: &mut BTreeMap<FnId, String>,
+    visiting: &mut BTreeSet<FnId>,
+) -> String {
+    if let Some(d) = memo.get(&fid) {
+        d.clone()
+    } else if dctx.fn_map.contains_key(&fid) {
+        compute_fn_digest(fid, dctx, memo, visiting)
+    } else {
+        format!("fn-{}", fid.0)
+    }
+}
+
+fn hash_val_type(
+    ty: &ValType,
+    dctx: &DigestCtx<'_>,
+    memo: &mut BTreeMap<FnId, String>,
+    visiting_fns: &mut BTreeSet<FnId>,
+    visiting_composites: &mut BTreeSet<(bool, u32)>,
+    hasher: &mut Sha256,
+) {
+    match ty {
+        ValType::Bool => hasher.update(b"TBool"),
+        ValType::Int => hasher.update(b"TInt"),
+        ValType::U64 => hasher.update(b"TU64"),
+        ValType::Tuple(ts) => {
+            hasher.update(b"TTup(");
+            for t in ts {
+                hash_val_type(t, dctx, memo, visiting_fns, visiting_composites, hasher);
+                hasher.update(b",");
+            }
+            hasher.update(b")");
+        }
+        ValType::Option(inner) => {
+            hasher.update(b"TOpt(");
+            hash_val_type(inner, dctx, memo, visiting_fns, visiting_composites, hasher);
+            hasher.update(b")");
+        }
+        ValType::List(inner) => {
+            hasher.update(b"TList(");
+            hash_val_type(inner, dctx, memo, visiting_fns, visiting_composites, hasher);
+            hasher.update(b")");
+        }
+        ValType::Map(k, v) => {
+            hasher.update(b"TMap(");
+            hash_val_type(k, dctx, memo, visiting_fns, visiting_composites, hasher);
+            hasher.update(b",");
+            hash_val_type(v, dctx, memo, visiting_fns, visiting_composites, hasher);
+            hasher.update(b")");
+        }
+        ValType::Struct(sid, name) => {
+            hasher.update(b"TStruct(");
+            hasher.update(name.as_bytes());
+            if visiting_composites.insert((false, sid.0)) {
+                if let Some(sdecl) = dctx.structs.get(sid) {
+                    hasher.update(b"{");
+                    for (fname, fty) in &sdecl.fields {
+                        hasher.update(fname.as_bytes());
+                        hasher.update(b":");
+                        hash_val_type(fty, dctx, memo, visiting_fns, visiting_composites, hasher);
+                        hasher.update(b",");
+                    }
+                    hasher.update(b"}");
+                }
+                visiting_composites.remove(&(false, sid.0));
+            }
+            hasher.update(b")");
+        }
+        ValType::Enum(eid, name) => {
+            hasher.update(b"TEnum(");
+            hasher.update(name.as_bytes());
+            if visiting_composites.insert((true, eid.0)) {
+                if let Some(edecl) = dctx.enums.get(eid) {
+                    hasher.update(b"{");
+                    for (vname, pty) in &edecl.variants {
+                        hasher.update(vname.as_bytes());
+                        if let Some(t) = pty {
+                            hasher.update(b"(");
+                            hash_val_type(t, dctx, memo, visiting_fns, visiting_composites, hasher);
+                            hasher.update(b")");
+                        }
+                        hasher.update(b",");
+                    }
+                    hasher.update(b"}");
+                }
+                visiting_composites.remove(&(true, eid.0));
+            }
+            hasher.update(b")");
+        }
+        ValType::Checked {
+            inner,
+            pred_id,
+            pred_name,
+        } => {
+            hasher.update(b"TChecked(");
+            hash_val_type(inner, dctx, memo, visiting_fns, visiting_composites, hasher);
+            hasher.update(b",pred=");
+            hasher.update(pred_name.as_bytes());
+            hasher.update(b"#");
+            let pd = get_or_compute_fn_digest(*pred_id, dctx, memo, visiting_fns);
+            hasher.update(pd.as_bytes());
+            hasher.update(b")");
+        }
+    }
+}
+
 fn compute_fn_digest(
     fid: FnId,
-    fn_map: &BTreeMap<FnId, &TypedFunction>,
+    dctx: &DigestCtx<'_>,
     memo: &mut BTreeMap<FnId, String>,
     visiting: &mut BTreeSet<FnId>,
 ) -> String {
     if let Some(d) = memo.get(&fid) {
         return d.clone();
     }
-    let f = fn_map[&fid];
+    let f = dctx.fn_map[&fid];
     if !visiting.insert(fid) {
         return format!("cyclic-fn-{}", f.name);
     }
@@ -1228,11 +1435,25 @@ fn compute_fn_digest(
             ParamMode::In => b"in:".as_slice(),
             ParamMode::InOut => b"inout:".as_slice(),
         });
-        hasher.update(p.ty.to_string().as_bytes());
+        hash_val_type(
+            &p.ty,
+            dctx,
+            memo,
+            visiting,
+            &mut BTreeSet::new(),
+            &mut hasher,
+        );
         hasher.update(b",");
     }
     hasher.update(b"->");
-    hasher.update(f.ret_ty.to_string().as_bytes());
+    hash_val_type(
+        &f.ret_ty,
+        dctx,
+        memo,
+        visiting,
+        &mut BTreeSet::new(),
+        &mut hasher,
+    );
     let mut next_idx = f.params.len() as u32;
     for r in &f.requires {
         hasher.update(b":req:");
@@ -1240,7 +1461,7 @@ fn compute_fn_digest(
             r,
             &mut local_map,
             &mut next_idx,
-            fn_map,
+            dctx,
             memo,
             visiting,
             &mut hasher,
@@ -1251,7 +1472,7 @@ fn compute_fn_digest(
         &f.body,
         &mut local_map,
         &mut next_idx,
-        fn_map,
+        dctx,
         memo,
         visiting,
         &mut hasher,
@@ -1285,14 +1506,22 @@ fn compute_fn_digest(
             let mut arm_locals = via_locals.clone();
             let mut arm_next = via_next;
             hasher.update(b"|");
-            hash_pattern(&arm.pattern, &mut arm_locals, &mut arm_next, &mut hasher);
+            hash_pattern(
+                &arm.pattern,
+                &mut arm_locals,
+                &mut arm_next,
+                dctx,
+                memo,
+                visiting,
+                &mut hasher,
+            );
             if let Some(g) = &arm.guard {
                 hasher.update(b"?");
                 hash_sir_expr(
                     g,
                     &mut arm_locals,
                     &mut arm_next,
-                    fn_map,
+                    dctx,
                     memo,
                     visiting,
                     &mut hasher,
@@ -1303,7 +1532,7 @@ fn compute_fn_digest(
                 &arm.body,
                 &mut arm_locals,
                 &mut arm_next,
-                fn_map,
+                dctx,
                 memo,
                 visiting,
                 &mut hasher,
@@ -1329,30 +1558,18 @@ fn compute_fn_digest(
         hasher.update(b":verify:");
         hasher.update(vp.contract_id.0.to_le_bytes());
         hasher.update(b":w=");
-        if let Some(wf) = fn_map.get(&vp.witness_fn) {
+        if let Some(wf) = dctx.fn_map.get(&vp.witness_fn) {
             hasher.update(wf.name.as_bytes());
             hasher.update(b":");
         }
-        let wd = if let Some(d) = memo.get(&vp.witness_fn) {
-            d.clone()
-        } else if fn_map.contains_key(&vp.witness_fn) {
-            compute_fn_digest(vp.witness_fn, fn_map, memo, visiting)
-        } else {
-            format!("fn-{}", vp.witness_fn.0)
-        };
+        let wd = get_or_compute_fn_digest(vp.witness_fn, dctx, memo, visiting);
         hasher.update(wd.as_bytes());
         hasher.update(b":fb=");
-        if let Some(ff) = fn_map.get(&vp.fallback_fn) {
+        if let Some(ff) = dctx.fn_map.get(&vp.fallback_fn) {
             hasher.update(ff.name.as_bytes());
             hasher.update(b":");
         }
-        let fbd = if let Some(d) = memo.get(&vp.fallback_fn) {
-            d.clone()
-        } else if fn_map.contains_key(&vp.fallback_fn) {
-            compute_fn_digest(vp.fallback_fn, fn_map, memo, visiting)
-        } else {
-            format!("fn-{}", vp.fallback_fn.0)
-        };
+        let fbd = get_or_compute_fn_digest(vp.fallback_fn, dctx, memo, visiting);
         hasher.update(fbd.as_bytes());
     }
 
@@ -1373,9 +1590,9 @@ fn compute_contract_digest(
     laws: &[SirLaw],
     decisions: &[DecisionCase],
     cid: ContractId,
+    dctx: &DigestCtx<'_>,
     fn_digests: &BTreeMap<FnId, String>,
 ) -> String {
-    let empty_fn_map = BTreeMap::new();
     let mut memo = fn_digests.clone();
     let mut visiting = BTreeSet::new();
 
@@ -1385,11 +1602,25 @@ fn compute_contract_digest(
     let mut base_locals = BTreeMap::new();
     for (idx, p) in params.iter().enumerate() {
         base_locals.insert(p.id, idx as u32);
-        hasher.update(p.ty.to_string().as_bytes());
+        hash_val_type(
+            &p.ty,
+            dctx,
+            &mut memo,
+            &mut visiting,
+            &mut BTreeSet::new(),
+            &mut hasher,
+        );
         hasher.update(b",");
     }
     hasher.update(b"->");
-    hasher.update(ret_ty.to_string().as_bytes());
+    hash_val_type(
+        ret_ty,
+        dctx,
+        &mut memo,
+        &mut visiting,
+        &mut BTreeSet::new(),
+        &mut hasher,
+    );
 
     for req in requires {
         let mut lm = base_locals.clone();
@@ -1399,7 +1630,7 @@ fn compute_contract_digest(
             &req.expr,
             &mut lm,
             &mut next,
-            &empty_fn_map,
+            dctx,
             &mut memo,
             &mut visiting,
             &mut hasher,
@@ -1416,7 +1647,7 @@ fn compute_contract_digest(
             &ens.expr,
             &mut lm,
             &mut next,
-            &empty_fn_map,
+            dctx,
             &mut memo,
             &mut visiting,
             &mut hasher,
@@ -1427,7 +1658,14 @@ fn compute_contract_digest(
         let mut lm = BTreeMap::new();
         for (idx, p) in law.params.iter().enumerate() {
             lm.insert(p.id, idx as u32);
-            hasher.update(p.ty.to_string().as_bytes());
+            hash_val_type(
+                &p.ty,
+                dctx,
+                &mut memo,
+                &mut visiting,
+                &mut BTreeSet::new(),
+                &mut hasher,
+            );
         }
         let mut next = law.params.len() as u32;
         hasher.update(b":law:");
@@ -1436,7 +1674,7 @@ fn compute_contract_digest(
                 &r.expr,
                 &mut lm,
                 &mut next,
-                &empty_fn_map,
+                dctx,
                 &mut memo,
                 &mut visiting,
                 &mut hasher,
@@ -1446,7 +1684,7 @@ fn compute_contract_digest(
             &law.raw_body,
             &mut lm,
             &mut next,
-            &empty_fn_map,
+            dctx,
             &mut memo,
             &mut visiting,
             &mut hasher,
@@ -1463,7 +1701,7 @@ fn compute_contract_digest(
                 inp,
                 &mut lm,
                 &mut next,
-                &empty_fn_map,
+                dctx,
                 &mut memo,
                 &mut visiting,
                 &mut hasher,
@@ -1476,7 +1714,7 @@ fn compute_contract_digest(
                     expr,
                     &mut lm,
                     &mut next,
-                    &empty_fn_map,
+                    dctx,
                     &mut memo,
                     &mut visiting,
                     &mut hasher,
@@ -1495,7 +1733,7 @@ fn compute_contract_digest(
                     predicate,
                     &mut lm,
                     &mut next,
-                    &empty_fn_map,
+                    dctx,
                     &mut memo,
                     &mut visiting,
                     &mut hasher,
@@ -1511,16 +1749,21 @@ fn hash_pattern(
     pat: &TypedPattern,
     locals: &mut BTreeMap<LocalId, u32>,
     next_idx: &mut u32,
+    dctx: &DigestCtx<'_>,
+    memo: &mut BTreeMap<FnId, String>,
+    visiting: &mut BTreeSet<FnId>,
     hasher: &mut Sha256,
 ) {
     match pat {
         TypedPattern::Wildcard(_) => hasher.update(b"PW"),
-        TypedPattern::Bind { id, .. } => {
+        TypedPattern::Bind { id, ty, .. } => {
             let idx = *next_idx;
             *next_idx += 1;
             locals.insert(*id, idx);
             hasher.update(b"PB(");
             hasher.update(idx.to_le_bytes());
+            hasher.update(b":");
+            hash_val_type(ty, dctx, memo, visiting, &mut BTreeSet::new(), hasher);
             hasher.update(b")");
         }
         TypedPattern::BoolLit(b, _) => hasher.update(if *b { b"PB1" } else { b"PB0" }),
@@ -1529,14 +1772,14 @@ fn hash_pattern(
         TypedPattern::Tuple(ps, _) => {
             hasher.update(b"PT(");
             for p in ps {
-                hash_pattern(p, locals, next_idx, hasher);
+                hash_pattern(p, locals, next_idx, dctx, memo, visiting, hasher);
                 hasher.update(b",");
             }
             hasher.update(b")");
         }
         TypedPattern::OptionSome(p, _) => {
             hasher.update(b"PSome(");
-            hash_pattern(p, locals, next_idx, hasher);
+            hash_pattern(p, locals, next_idx, dctx, memo, visiting, hasher);
             hasher.update(b")");
         }
         TypedPattern::OptionNone(_) => hasher.update(b"PNone"),
@@ -1548,7 +1791,7 @@ fn hash_pattern(
         } => {
             hasher.update(format!("PE({}:{variant_idx},", enum_id.0).as_bytes());
             if let Some(p) = payload {
-                hash_pattern(p, locals, next_idx, hasher);
+                hash_pattern(p, locals, next_idx, dctx, memo, visiting, hasher);
             }
             hasher.update(b")");
         }
@@ -1559,7 +1802,7 @@ fn hash_sir_expr(
     expr: &SirExpr,
     locals: &mut BTreeMap<LocalId, u32>,
     next_idx: &mut u32,
-    fn_map: &BTreeMap<FnId, &TypedFunction>,
+    dctx: &DigestCtx<'_>,
     memo: &mut BTreeMap<FnId, String>,
     visiting: &mut BTreeSet<FnId>,
     hasher: &mut Sha256,
@@ -1577,28 +1820,34 @@ fn hash_sir_expr(
         TypedExprKind::TupleLit(items) => {
             hasher.update(b"Tup(");
             for i in items {
-                hash_sir_expr(i, locals, next_idx, fn_map, memo, visiting, hasher);
+                hash_sir_expr(i, locals, next_idx, dctx, memo, visiting, hasher);
                 hasher.update(b",");
             }
             hasher.update(b")");
         }
         TypedExprKind::TupleProj { tuple, index } => {
             hasher.update(format!("TProj({index},").as_bytes());
-            hash_sir_expr(tuple, locals, next_idx, fn_map, memo, visiting, hasher);
+            hash_sir_expr(tuple, locals, next_idx, dctx, memo, visiting, hasher);
             hasher.update(b")");
         }
         TypedExprKind::OptionSome { elem_ty, value } => {
-            hasher.update(format!("Some({elem_ty},").as_bytes());
-            hash_sir_expr(value, locals, next_idx, fn_map, memo, visiting, hasher);
+            hasher.update(b"Some(");
+            hash_val_type(elem_ty, dctx, memo, visiting, &mut BTreeSet::new(), hasher);
+            hasher.update(b",");
+            hash_sir_expr(value, locals, next_idx, dctx, memo, visiting, hasher);
             hasher.update(b")");
         }
         TypedExprKind::OptionNone { elem_ty } => {
-            hasher.update(format!("None({elem_ty})").as_bytes());
+            hasher.update(b"None(");
+            hash_val_type(elem_ty, dctx, memo, visiting, &mut BTreeSet::new(), hasher);
+            hasher.update(b")");
         }
         TypedExprKind::ListLit { elem_ty, items } => {
-            hasher.update(format!("List({elem_ty},").as_bytes());
+            hasher.update(b"List(");
+            hash_val_type(elem_ty, dctx, memo, visiting, &mut BTreeSet::new(), hasher);
+            hasher.update(b",");
             for i in items {
-                hash_sir_expr(i, locals, next_idx, fn_map, memo, visiting, hasher);
+                hash_sir_expr(i, locals, next_idx, dctx, memo, visiting, hasher);
                 hasher.update(b",");
             }
             hasher.update(b")");
@@ -1608,19 +1857,34 @@ fn hash_sir_expr(
             val_ty,
             entries,
         } => {
-            hasher.update(format!("Map({key_ty},{val_ty},").as_bytes());
+            hasher.update(b"Map(");
+            hash_val_type(key_ty, dctx, memo, visiting, &mut BTreeSet::new(), hasher);
+            hasher.update(b",");
+            hash_val_type(val_ty, dctx, memo, visiting, &mut BTreeSet::new(), hasher);
+            hasher.update(b",");
             for (k, v) in entries {
-                hash_sir_expr(k, locals, next_idx, fn_map, memo, visiting, hasher);
+                hash_sir_expr(k, locals, next_idx, dctx, memo, visiting, hasher);
                 hasher.update(b":");
-                hash_sir_expr(v, locals, next_idx, fn_map, memo, visiting, hasher);
+                hash_sir_expr(v, locals, next_idx, dctx, memo, visiting, hasher);
                 hasher.update(b",");
             }
             hasher.update(b")");
         }
         TypedExprKind::StructLit { id, fields } => {
             hasher.update(format!("SLit({},", id.0).as_bytes());
+            if let Some(sdecl) = dctx.structs.get(id) {
+                hash_val_type(
+                    &ValType::Struct(*id, sdecl.name.clone()),
+                    dctx,
+                    memo,
+                    visiting,
+                    &mut BTreeSet::new(),
+                    hasher,
+                );
+                hasher.update(b",");
+            }
             for f in fields {
-                hash_sir_expr(f, locals, next_idx, fn_map, memo, visiting, hasher);
+                hash_sir_expr(f, locals, next_idx, dctx, memo, visiting, hasher);
                 hasher.update(b",");
             }
             hasher.update(b")");
@@ -1632,7 +1896,7 @@ fn hash_sir_expr(
             ..
         } => {
             hasher.update(format!("FProj({}:{field_idx},", struct_id.0).as_bytes());
-            hash_sir_expr(base, locals, next_idx, fn_map, memo, visiting, hasher);
+            hash_sir_expr(base, locals, next_idx, dctx, memo, visiting, hasher);
             hasher.update(b")");
         }
         TypedExprKind::EnumLit {
@@ -1641,21 +1905,32 @@ fn hash_sir_expr(
             payload,
         } => {
             hasher.update(format!("ELit({}:{variant_idx},", id.0).as_bytes());
+            if let Some(edecl) = dctx.enums.get(id) {
+                hash_val_type(
+                    &ValType::Enum(*id, edecl.name.clone()),
+                    dctx,
+                    memo,
+                    visiting,
+                    &mut BTreeSet::new(),
+                    hasher,
+                );
+                hasher.update(b",");
+            }
             if let Some(p) = payload {
-                hash_sir_expr(p, locals, next_idx, fn_map, memo, visiting, hasher);
+                hash_sir_expr(p, locals, next_idx, dctx, memo, visiting, hasher);
             }
             hasher.update(b")");
         }
         TypedExprKind::Unary { op, expr: inner } => {
             hasher.update(format!("Un({op:?},").as_bytes());
-            hash_sir_expr(inner, locals, next_idx, fn_map, memo, visiting, hasher);
+            hash_sir_expr(inner, locals, next_idx, dctx, memo, visiting, hasher);
             hasher.update(b")");
         }
         TypedExprKind::Binary { op, lhs, rhs } => {
             hasher.update(format!("Bi({op:?},").as_bytes());
-            hash_sir_expr(lhs, locals, next_idx, fn_map, memo, visiting, hasher);
+            hash_sir_expr(lhs, locals, next_idx, dctx, memo, visiting, hasher);
             hasher.update(b",");
-            hash_sir_expr(rhs, locals, next_idx, fn_map, memo, visiting, hasher);
+            hash_sir_expr(rhs, locals, next_idx, dctx, memo, visiting, hasher);
             hasher.update(b")");
         }
         TypedExprKind::If {
@@ -1664,20 +1939,12 @@ fn hash_sir_expr(
             else_branch,
         } => {
             hasher.update(b"If(");
-            hash_sir_expr(cond, locals, next_idx, fn_map, memo, visiting, hasher);
+            hash_sir_expr(cond, locals, next_idx, dctx, memo, visiting, hasher);
             hasher.update(b",");
-            hash_sir_expr(
-                then_branch,
-                locals,
-                next_idx,
-                fn_map,
-                memo,
-                visiting,
-                hasher,
-            );
+            hash_sir_expr(then_branch, locals, next_idx, dctx, memo, visiting, hasher);
             hasher.update(b",");
             if let Some(eb) = else_branch {
-                hash_sir_expr(eb, locals, next_idx, fn_map, memo, visiting, hasher);
+                hash_sir_expr(eb, locals, next_idx, dctx, memo, visiting, hasher);
             } else {
                 hasher.update(b"None");
             }
@@ -1685,19 +1952,19 @@ fn hash_sir_expr(
         }
         TypedExprKind::Match { scrutinee, arms } => {
             hasher.update(b"Match(");
-            hash_sir_expr(scrutinee, locals, next_idx, fn_map, memo, visiting, hasher);
+            hash_sir_expr(scrutinee, locals, next_idx, dctx, memo, visiting, hasher);
             for a in arms {
                 let mut inner = locals.clone();
                 hasher.update(b"|");
-                hash_pattern(&a.pattern, &mut inner, next_idx, hasher);
+                hash_pattern(
+                    &a.pattern, &mut inner, next_idx, dctx, memo, visiting, hasher,
+                );
                 if let Some(g) = &a.guard {
                     hasher.update(b"?");
-                    hash_sir_expr(g, &mut inner, next_idx, fn_map, memo, visiting, hasher);
+                    hash_sir_expr(g, &mut inner, next_idx, dctx, memo, visiting, hasher);
                 }
                 hasher.update(b"=>");
-                hash_sir_expr(
-                    &a.body, &mut inner, next_idx, fn_map, memo, visiting, hasher,
-                );
+                hash_sir_expr(&a.body, &mut inner, next_idx, dctx, memo, visiting, hasher);
             }
             hasher.update(b")");
         }
@@ -1705,13 +1972,7 @@ fn hash_sir_expr(
             hasher.update(b"Call(");
             match target {
                 CallTarget::Function(fid) => {
-                    let d = if let Some(d) = memo.get(fid) {
-                        d.clone()
-                    } else if fn_map.contains_key(fid) {
-                        compute_fn_digest(*fid, fn_map, memo, visiting)
-                    } else {
-                        format!("fn-{}", fid.0)
-                    };
+                    let d = get_or_compute_fn_digest(*fid, dctx, memo, visiting);
                     hasher.update(d.as_bytes());
                 }
                 CallTarget::Contract(_) => {
@@ -1724,65 +1985,85 @@ fn hash_sir_expr(
                 } else {
                     b",".as_slice()
                 });
-                hash_sir_expr(&a.expr, locals, next_idx, fn_map, memo, visiting, hasher);
+                hash_sir_expr(&a.expr, locals, next_idx, dctx, memo, visiting, hasher);
             }
             hasher.update(b")");
         }
         TypedExprKind::ContainerOp(cop) => match cop {
             TypedContainerOp::ListLen(a) => {
                 hasher.update(b"LLen(");
-                hash_sir_expr(a, locals, next_idx, fn_map, memo, visiting, hasher);
+                hash_sir_expr(a, locals, next_idx, dctx, memo, visiting, hasher);
                 hasher.update(b")");
             }
             TypedContainerOp::ListIsEmpty(a) => {
                 hasher.update(b"LEmpty(");
-                hash_sir_expr(a, locals, next_idx, fn_map, memo, visiting, hasher);
+                hash_sir_expr(a, locals, next_idx, dctx, memo, visiting, hasher);
                 hasher.update(b")");
             }
             TypedContainerOp::ListGet { list, index } => {
                 hasher.update(b"LGet(");
-                hash_sir_expr(list, locals, next_idx, fn_map, memo, visiting, hasher);
+                hash_sir_expr(list, locals, next_idx, dctx, memo, visiting, hasher);
                 hasher.update(b",");
-                hash_sir_expr(index, locals, next_idx, fn_map, memo, visiting, hasher);
+                hash_sir_expr(index, locals, next_idx, dctx, memo, visiting, hasher);
                 hasher.update(b")");
             }
             TypedContainerOp::ListContains { list, elem } => {
                 hasher.update(b"LHas(");
-                hash_sir_expr(list, locals, next_idx, fn_map, memo, visiting, hasher);
+                hash_sir_expr(list, locals, next_idx, dctx, memo, visiting, hasher);
                 hasher.update(b",");
-                hash_sir_expr(elem, locals, next_idx, fn_map, memo, visiting, hasher);
+                hash_sir_expr(elem, locals, next_idx, dctx, memo, visiting, hasher);
                 hasher.update(b")");
             }
             TypedContainerOp::ListPush { list, elem } => {
                 hasher.update(b"LPush(");
-                hash_sir_expr(list, locals, next_idx, fn_map, memo, visiting, hasher);
+                hash_sir_expr(list, locals, next_idx, dctx, memo, visiting, hasher);
                 hasher.update(b",");
-                hash_sir_expr(elem, locals, next_idx, fn_map, memo, visiting, hasher);
+                hash_sir_expr(elem, locals, next_idx, dctx, memo, visiting, hasher);
                 hasher.update(b")");
             }
             TypedContainerOp::ListSumInt(a) => {
                 hasher.update(b"LSum(");
-                hash_sir_expr(a, locals, next_idx, fn_map, memo, visiting, hasher);
+                hash_sir_expr(a, locals, next_idx, dctx, memo, visiting, hasher);
                 hasher.update(b")");
             }
             TypedContainerOp::ListMap { list, param, body } => {
                 hasher.update(b"LMap(");
-                hash_sir_expr(list, locals, next_idx, fn_map, memo, visiting, hasher);
+                hash_sir_expr(list, locals, next_idx, dctx, memo, visiting, hasher);
+                hasher.update(b":");
+                hash_val_type(
+                    &param.ty,
+                    dctx,
+                    memo,
+                    visiting,
+                    &mut BTreeSet::new(),
+                    hasher,
+                );
+                hasher.update(b":");
                 let mut inner = locals.clone();
                 let idx = *next_idx;
                 *next_idx += 1;
                 inner.insert(param.id, idx);
-                hash_sir_expr(body, &mut inner, next_idx, fn_map, memo, visiting, hasher);
+                hash_sir_expr(body, &mut inner, next_idx, dctx, memo, visiting, hasher);
                 hasher.update(b")");
             }
             TypedContainerOp::ListFilter { list, param, body } => {
                 hasher.update(b"LFilter(");
-                hash_sir_expr(list, locals, next_idx, fn_map, memo, visiting, hasher);
+                hash_sir_expr(list, locals, next_idx, dctx, memo, visiting, hasher);
+                hasher.update(b":");
+                hash_val_type(
+                    &param.ty,
+                    dctx,
+                    memo,
+                    visiting,
+                    &mut BTreeSet::new(),
+                    hasher,
+                );
+                hasher.update(b":");
                 let mut inner = locals.clone();
                 let idx = *next_idx;
                 *next_idx += 1;
                 inner.insert(param.id, idx);
-                hash_sir_expr(body, &mut inner, next_idx, fn_map, memo, visiting, hasher);
+                hash_sir_expr(body, &mut inner, next_idx, dctx, memo, visiting, hasher);
                 hasher.update(b")");
             }
             TypedContainerOp::ListFold {
@@ -1793,61 +2074,80 @@ fn hash_sir_expr(
                 body,
             } => {
                 hasher.update(b"LFold(");
-                hash_sir_expr(list, locals, next_idx, fn_map, memo, visiting, hasher);
+                hash_sir_expr(list, locals, next_idx, dctx, memo, visiting, hasher);
                 hasher.update(b",");
-                hash_sir_expr(init, locals, next_idx, fn_map, memo, visiting, hasher);
+                hash_sir_expr(init, locals, next_idx, dctx, memo, visiting, hasher);
+                hasher.update(b":");
+                hash_val_type(
+                    &acc_param.ty,
+                    dctx,
+                    memo,
+                    visiting,
+                    &mut BTreeSet::new(),
+                    hasher,
+                );
+                hasher.update(b",");
+                hash_val_type(
+                    &elem_param.ty,
+                    dctx,
+                    memo,
+                    visiting,
+                    &mut BTreeSet::new(),
+                    hasher,
+                );
+                hasher.update(b":");
                 let mut inner = locals.clone();
                 let i1 = *next_idx;
                 let i2 = i1 + 1;
                 *next_idx += 2;
                 inner.insert(acc_param.id, i1);
                 inner.insert(elem_param.id, i2);
-                hash_sir_expr(body, &mut inner, next_idx, fn_map, memo, visiting, hasher);
+                hash_sir_expr(body, &mut inner, next_idx, dctx, memo, visiting, hasher);
                 hasher.update(b")");
             }
             TypedContainerOp::MapLen(a) => {
                 hasher.update(b"MLen(");
-                hash_sir_expr(a, locals, next_idx, fn_map, memo, visiting, hasher);
+                hash_sir_expr(a, locals, next_idx, dctx, memo, visiting, hasher);
                 hasher.update(b")");
             }
             TypedContainerOp::MapContains { map, key } => {
                 hasher.update(b"MHas(");
-                hash_sir_expr(map, locals, next_idx, fn_map, memo, visiting, hasher);
+                hash_sir_expr(map, locals, next_idx, dctx, memo, visiting, hasher);
                 hasher.update(b",");
-                hash_sir_expr(key, locals, next_idx, fn_map, memo, visiting, hasher);
+                hash_sir_expr(key, locals, next_idx, dctx, memo, visiting, hasher);
                 hasher.update(b")");
             }
             TypedContainerOp::MapGet { map, key } => {
                 hasher.update(b"MGet(");
-                hash_sir_expr(map, locals, next_idx, fn_map, memo, visiting, hasher);
+                hash_sir_expr(map, locals, next_idx, dctx, memo, visiting, hasher);
                 hasher.update(b",");
-                hash_sir_expr(key, locals, next_idx, fn_map, memo, visiting, hasher);
+                hash_sir_expr(key, locals, next_idx, dctx, memo, visiting, hasher);
                 hasher.update(b")");
             }
             TypedContainerOp::MapInsert { map, key, val } => {
                 hasher.update(b"MIns(");
-                hash_sir_expr(map, locals, next_idx, fn_map, memo, visiting, hasher);
+                hash_sir_expr(map, locals, next_idx, dctx, memo, visiting, hasher);
                 hasher.update(b",");
-                hash_sir_expr(key, locals, next_idx, fn_map, memo, visiting, hasher);
+                hash_sir_expr(key, locals, next_idx, dctx, memo, visiting, hasher);
                 hasher.update(b",");
-                hash_sir_expr(val, locals, next_idx, fn_map, memo, visiting, hasher);
+                hash_sir_expr(val, locals, next_idx, dctx, memo, visiting, hasher);
                 hasher.update(b")");
             }
             TypedContainerOp::MapRemove { map, key } => {
                 hasher.update(b"MRem(");
-                hash_sir_expr(map, locals, next_idx, fn_map, memo, visiting, hasher);
+                hash_sir_expr(map, locals, next_idx, dctx, memo, visiting, hasher);
                 hasher.update(b",");
-                hash_sir_expr(key, locals, next_idx, fn_map, memo, visiting, hasher);
+                hash_sir_expr(key, locals, next_idx, dctx, memo, visiting, hasher);
                 hasher.update(b")");
             }
             TypedContainerOp::MapKeys(a) => {
                 hasher.update(b"MKeys(");
-                hash_sir_expr(a, locals, next_idx, fn_map, memo, visiting, hasher);
+                hash_sir_expr(a, locals, next_idx, dctx, memo, visiting, hasher);
                 hasher.update(b")");
             }
             TypedContainerOp::MapValues(a) => {
                 hasher.update(b"MVals(");
-                hash_sir_expr(a, locals, next_idx, fn_map, memo, visiting, hasher);
+                hash_sir_expr(a, locals, next_idx, dctx, memo, visiting, hasher);
                 hasher.update(b")");
             }
             TypedContainerOp::MapMapValues {
@@ -1857,41 +2157,113 @@ fn hash_sir_expr(
                 body,
             } => {
                 hasher.update(b"MMapV(");
-                hash_sir_expr(map, locals, next_idx, fn_map, memo, visiting, hasher);
+                hash_sir_expr(map, locals, next_idx, dctx, memo, visiting, hasher);
+                hasher.update(b":");
+                hash_val_type(
+                    &key_param.ty,
+                    dctx,
+                    memo,
+                    visiting,
+                    &mut BTreeSet::new(),
+                    hasher,
+                );
+                hasher.update(b",");
+                hash_val_type(
+                    &val_param.ty,
+                    dctx,
+                    memo,
+                    visiting,
+                    &mut BTreeSet::new(),
+                    hasher,
+                );
+                hasher.update(b":");
                 let mut inner = locals.clone();
                 let i1 = *next_idx;
                 let i2 = i1 + 1;
                 *next_idx += 2;
                 inner.insert(key_param.id, i1);
                 inner.insert(val_param.id, i2);
-                hash_sir_expr(body, &mut inner, next_idx, fn_map, memo, visiting, hasher);
+                hash_sir_expr(body, &mut inner, next_idx, dctx, memo, visiting, hasher);
                 hasher.update(b")");
             }
         },
         TypedExprKind::Quantifier {
             kind,
             pattern,
+            elem_ty,
             coll,
             body,
-            ..
         } => {
             hasher.update(format!("Q({kind:?},").as_bytes());
-            hash_sir_expr(coll, locals, next_idx, fn_map, memo, visiting, hasher);
+            hash_val_type(elem_ty, dctx, memo, visiting, &mut BTreeSet::new(), hasher);
+            hasher.update(b",");
+            hash_sir_expr(coll, locals, next_idx, dctx, memo, visiting, hasher);
             let mut inner = locals.clone();
-            hash_pattern(pattern, &mut inner, next_idx, hasher);
-            hash_sir_expr(body, &mut inner, next_idx, fn_map, memo, visiting, hasher);
+            hash_pattern(pattern, &mut inner, next_idx, dctx, memo, visiting, hasher);
+            hash_sir_expr(body, &mut inner, next_idx, dctx, memo, visiting, hasher);
             hasher.update(b")");
         }
         TypedExprKind::Return { value } => {
             hasher.update(b"Ret(");
-            hash_sir_expr(value, locals, next_idx, fn_map, memo, visiting, hasher);
+            hash_sir_expr(value, locals, next_idx, dctx, memo, visiting, hasher);
+            hasher.update(b")");
+        }
+        TypedExprKind::CheckedCheck {
+            inner_ty,
+            pred_id,
+            pred_name,
+            expr: inner,
+        } => {
+            hasher.update(b"ChkCheck(");
+            hash_val_type(inner_ty, dctx, memo, visiting, &mut BTreeSet::new(), hasher);
+            hasher.update(b",pred=");
+            hasher.update(pred_name.as_bytes());
+            hasher.update(b"#");
+            let pd = get_or_compute_fn_digest(*pred_id, dctx, memo, visiting);
+            hasher.update(pd.as_bytes());
+            hasher.update(b",");
+            hash_sir_expr(inner, locals, next_idx, dctx, memo, visiting, hasher);
+            hasher.update(b")");
+        }
+        TypedExprKind::CheckedFromProved {
+            inner_ty,
+            pred_id,
+            pred_name,
+            expr: inner,
+        } => {
+            hasher.update(b"ChkFromProved(");
+            hash_val_type(inner_ty, dctx, memo, visiting, &mut BTreeSet::new(), hasher);
+            hasher.update(b",pred=");
+            hasher.update(pred_name.as_bytes());
+            hasher.update(b"#");
+            let pd = get_or_compute_fn_digest(*pred_id, dctx, memo, visiting);
+            hasher.update(pd.as_bytes());
+            hasher.update(b",");
+            hash_sir_expr(inner, locals, next_idx, dctx, memo, visiting, hasher);
+            hasher.update(b")");
+        }
+        TypedExprKind::CheckedValue {
+            inner_ty,
+            pred_id,
+            pred_name,
+            expr: inner,
+        } => {
+            hasher.update(b"ChkVal(");
+            hash_val_type(inner_ty, dctx, memo, visiting, &mut BTreeSet::new(), hasher);
+            hasher.update(b",pred=");
+            hasher.update(pred_name.as_bytes());
+            hasher.update(b"#");
+            let pd = get_or_compute_fn_digest(*pred_id, dctx, memo, visiting);
+            hasher.update(pd.as_bytes());
+            hasher.update(b",");
+            hash_sir_expr(inner, locals, next_idx, dctx, memo, visiting, hasher);
             hasher.update(b")");
         }
         TypedExprKind::Block { stmts, tail } => {
             if stmts.is_empty()
                 && let Some(t) = tail
             {
-                hash_sir_expr(t, locals, next_idx, fn_map, memo, visiting, hasher);
+                hash_sir_expr(t, locals, next_idx, dctx, memo, visiting, hasher);
                 return;
             }
             let mut block_locals = locals.clone();
@@ -1900,22 +2272,14 @@ fn hash_sir_expr(
                 stmts,
                 &mut block_locals,
                 next_idx,
-                fn_map,
+                dctx,
                 memo,
                 visiting,
                 hasher,
             );
             if let Some(t) = tail {
                 hasher.update(b"Tail(");
-                hash_sir_expr(
-                    t,
-                    &mut block_locals,
-                    next_idx,
-                    fn_map,
-                    memo,
-                    visiting,
-                    hasher,
-                );
+                hash_sir_expr(t, &mut block_locals, next_idx, dctx, memo, visiting, hasher);
                 hasher.update(b")");
             }
             hasher.update(b")");
@@ -1927,7 +2291,7 @@ fn hash_sir_stmts(
     stmts: &[TypedStmt],
     locals: &mut BTreeMap<LocalId, u32>,
     next_idx: &mut u32,
-    fn_map: &BTreeMap<FnId, &TypedFunction>,
+    dctx: &DigestCtx<'_>,
     memo: &mut BTreeMap<FnId, String>,
     visiting: &mut BTreeSet<FnId>,
     hasher: &mut Sha256,
@@ -1946,8 +2310,9 @@ fn hash_sir_stmts(
                 } else {
                     b"Let(".as_slice()
                 });
-                hasher.update(ty.to_string().as_bytes());
-                hash_sir_expr(value, locals, next_idx, fn_map, memo, visiting, hasher);
+                hash_val_type(ty, dctx, memo, visiting, &mut BTreeSet::new(), hasher);
+                hasher.update(b",");
+                hash_sir_expr(value, locals, next_idx, dctx, memo, visiting, hasher);
                 let idx = *next_idx;
                 *next_idx += 1;
                 locals.insert(*id, idx);
@@ -1957,25 +2322,28 @@ fn hash_sir_stmts(
                 hasher.update(b"Asg(");
                 let idx = locals.get(id).copied().unwrap_or(u32::MAX);
                 hasher.update(idx.to_le_bytes());
-                hash_sir_expr(value, locals, next_idx, fn_map, memo, visiting, hasher);
+                hash_sir_expr(value, locals, next_idx, dctx, memo, visiting, hasher);
                 hasher.update(b");");
             }
             TypedStmt::For {
                 pattern,
+                elem_ty,
                 iter,
                 body,
                 ..
             } => {
                 hasher.update(b"For(");
-                hash_sir_expr(iter, locals, next_idx, fn_map, memo, visiting, hasher);
+                hash_val_type(elem_ty, dctx, memo, visiting, &mut BTreeSet::new(), hasher);
+                hasher.update(b",");
+                hash_sir_expr(iter, locals, next_idx, dctx, memo, visiting, hasher);
                 let mut inner = locals.clone();
-                hash_pattern(pattern, &mut inner, next_idx, hasher);
-                hash_sir_stmts(body, &mut inner, next_idx, fn_map, memo, visiting, hasher);
+                hash_pattern(pattern, &mut inner, next_idx, dctx, memo, visiting, hasher);
+                hash_sir_stmts(body, &mut inner, next_idx, dctx, memo, visiting, hasher);
                 hasher.update(b");");
             }
             TypedStmt::Expr { expr: e, .. } => {
                 hasher.update(b"Stmt(");
-                hash_sir_expr(e, locals, next_idx, fn_map, memo, visiting, hasher);
+                hash_sir_expr(e, locals, next_idx, dctx, memo, visiting, hasher);
                 hasher.update(b");");
             }
         }

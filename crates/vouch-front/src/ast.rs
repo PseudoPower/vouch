@@ -12,6 +12,9 @@ pub struct StructId(pub u32);
 pub struct EnumId(pub u32);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct FnId(pub u32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Determinism {
     Deterministic,
     Nondet,
@@ -47,6 +50,11 @@ pub enum ValType {
     Map(Box<ValType>, Box<ValType>),
     Struct(StructId, String),
     Enum(EnumId, String),
+    Checked {
+        inner: Box<ValType>,
+        pred_id: FnId,
+        pred_name: String,
+    },
 }
 
 impl fmt::Display for ValType {
@@ -63,6 +71,9 @@ impl fmt::Display for ValType {
             ValType::List(t) => write!(f, "List<{t}>"),
             ValType::Map(k, v) => write!(f, "Map<{k}, {v}>"),
             ValType::Struct(_, name) | ValType::Enum(_, name) => write!(f, "{name}"),
+            ValType::Checked {
+                inner, pred_name, ..
+            } => write!(f, "Checked<{inner}, {pred_name}>"),
         }
     }
 }
@@ -411,6 +422,7 @@ pub enum ExprAst {
     },
     PathCall {
         qualifier: Option<String>,
+        type_args: Vec<TypeAst>,
         name: String,
         name_span: Span,
         args: Vec<CallArgAst>,
