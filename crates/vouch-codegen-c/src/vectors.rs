@@ -90,7 +90,7 @@ pub fn emit_c11_oracle_header(
         }
 
         let input_init = if params.is_empty() {
-            "{ ._empty = 0u }".to_string()
+            "{ ._empty = (uint8_t)0u }".to_string()
         } else {
             let mut fields = Vec::with_capacity(params.len());
             for ((p, c_pname), val) in params.iter().zip(&c_param_names).zip(&tc.inputs) {
@@ -216,17 +216,17 @@ pub fn emit_c11_oracle_header(
         out.push_str("\n};\n\n");
     }
 
-    let check_expr = layout.field_eq_expr(ret_ty, "tc->expected", "*actual");
+    let check_expr = layout.field_eq_expr(ret_ty, "_vouch_tc->expected", "*_vouch_actual");
     let _ = writeln!(
         out,
-        "/* Returns true iff tc != NULL, actual != NULL, tc->has_expected is true,\n\
-         * and *actual structurally matches tc->expected. Returns false when\n\
-         * !tc->has_expected (no concrete oracle value attached). */\n\
+        "/* Returns true iff _vouch_tc != NULL, _vouch_actual != NULL, _vouch_tc->has_expected is true,\n\
+         * and *_vouch_actual structurally matches _vouch_tc->expected. Returns false when\n\
+         * !_vouch_tc->has_expected (no concrete oracle value attached). */\n\
          VOUCH_C11_UNUSED static inline bool {p_lo}_{target_slug}_check_output(\n\
-         \x20   const {case_ty} *tc,\n\
-         \x20   const {ret_c_ty} *actual)\n\
+         \x20   const {case_ty} *_vouch_tc,\n\
+         \x20   const {ret_c_ty} *_vouch_actual)\n\
          {{\n\
-         \x20   if (tc == NULL || actual == NULL || !tc->has_expected) {{\n\
+         \x20   if (_vouch_tc == NULL || _vouch_actual == NULL || !_vouch_tc->has_expected) {{\n\
          \x20       return false;\n\
          \x20   }}\n\
          \x20   return {check_expr};\n\
@@ -271,7 +271,7 @@ impl VectorEmitter<'_> {
                     });
                 }
                 if ts.is_empty() {
-                    return Ok("{ ._unit = 0u }".to_string());
+                    return Ok("{ ._unit = (uint8_t)0u }".to_string());
                 }
                 let mut parts = Vec::with_capacity(ts.len());
                 for (idx, (v, t)) in vs.iter().zip(ts).enumerate() {
@@ -294,7 +294,7 @@ impl VectorEmitter<'_> {
             },
             (SirValue::List(items), ValType::List(elem_ty)) => {
                 if items.is_empty() {
-                    return Ok("{ .data = NULL, .len = 0u }".to_string());
+                    return Ok("{ .data = NULL, .len = (size_t)0u }".to_string());
                 }
                 let mut elem_inits = Vec::with_capacity(items.len());
                 for (idx, item) in items.iter().enumerate() {
@@ -313,11 +313,14 @@ impl VectorEmitter<'_> {
                     let _ = writeln!(self.hoisted_arrays, "    {init}{comma}");
                 }
                 self.hoisted_arrays.push_str("};\n\n");
-                Ok(format!("{{ .data = {vec_name}, .len = {}u }}", items.len()))
+                Ok(format!(
+                    "{{ .data = {vec_name}, .len = (size_t){}u }}",
+                    items.len()
+                ))
             }
             (SirValue::Map(entries), ValType::Map(k_ty, v_ty)) => {
                 if entries.is_empty() {
-                    return Ok("{ .entries = NULL, .len = 0u }".to_string());
+                    return Ok("{ .entries = NULL, .len = (size_t)0u }".to_string());
                 }
                 let mut entry_inits = Vec::with_capacity(entries.len());
                 for (idx, (k, v)) in entries.iter().enumerate() {
@@ -340,7 +343,7 @@ impl VectorEmitter<'_> {
                 }
                 self.hoisted_arrays.push_str("};\n\n");
                 Ok(format!(
-                    "{{ .entries = {vec_name}, .len = {}u }}",
+                    "{{ .entries = {vec_name}, .len = (size_t){}u }}",
                     entries.len()
                 ))
             }
@@ -358,7 +361,7 @@ impl VectorEmitter<'_> {
                             name: sname.clone(),
                         })?;
                 if sdecl.fields.is_empty() {
-                    return Ok("{ ._empty = 0u }".to_string());
+                    return Ok("{ ._empty = (uint8_t)0u }".to_string());
                 }
                 let by_name: BTreeMap<&str, &SirValue> =
                     fields.iter().map(|(n, v)| (n.as_str(), v)).collect();
@@ -473,7 +476,7 @@ impl VectorEmitter<'_> {
             ValType::Int => Ok("0LL".to_string()),
             ValType::Tuple(ts) => {
                 if ts.is_empty() {
-                    Ok("{ ._unit = 0u }".to_string())
+                    Ok("{ ._unit = (uint8_t)0u }".to_string())
                 } else {
                     let mut parts = Vec::with_capacity(ts.len());
                     for (idx, t) in ts.iter().enumerate() {
@@ -486,8 +489,8 @@ impl VectorEmitter<'_> {
                 "{{ .is_some = false, .value = {} }}",
                 self.zero_init(inner)?
             )),
-            ValType::List(_) => Ok("{ .data = NULL, .len = 0u }".to_string()),
-            ValType::Map(_, _) => Ok("{ .entries = NULL, .len = 0u }".to_string()),
+            ValType::List(_) => Ok("{ .data = NULL, .len = (size_t)0u }".to_string()),
+            ValType::Map(_, _) => Ok("{ .entries = NULL, .len = (size_t)0u }".to_string()),
             ValType::Checked { inner, .. } => {
                 Ok(format!("{{ .value = {} }}", self.zero_init(inner)?))
             }
@@ -500,7 +503,7 @@ impl VectorEmitter<'_> {
                             name: sname.clone(),
                         })?;
                 if sdecl.fields.is_empty() {
-                    Ok("{ ._empty = 0u }".to_string())
+                    Ok("{ ._empty = (uint8_t)0u }".to_string())
                 } else {
                     let sinfo = &self.layout.structs[sid];
                     let mut parts = Vec::with_capacity(sdecl.fields.len());

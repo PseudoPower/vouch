@@ -1,4 +1,7 @@
+pub mod clarify;
 pub mod domain;
+pub mod gate;
+pub mod local_diag;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -35,7 +38,11 @@ use vouch_lower::{
 use vouch_sir::{DecisionExpect, SirFunction, SirModule, SirParamMode, compile};
 use vouch_smt::{SolverBackend, SolverBudget};
 
+use crate::clarify::{ClarifyOptions, exec_clarify};
 use crate::domain::{load_toml_domains, parse_inline_input_domain, parse_scalar_domain};
+use crate::gate::{GateOptions, exec_gate};
+use crate::local_diag::{LocalDiagStatus, LocalDiagnosticsReport, diagnose_obligations};
+use vouch_vir::{VirBackendTarget, check_backend_boundary};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum OutputFormat {
@@ -46,6 +53,7 @@ pub enum OutputFormat {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum CodegenTarget {
     Rust,
+    Wasm,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -190,6 +198,14 @@ pub enum Command {
 
         #[arg(long, default_value_t = 500)]
         max_shrink_steps: u64,
+
+        /// Diagnose unproved `ProofObligation`s locally (`known ∧ ¬goal`) and attempt entry replay (§6.1).
+        #[arg(long)]
+        local_obligations: bool,
+
+        /// Filter local obligation diagnostics to a specific obligation (`display_id`, `theorem_key`, or unique suffix).
+        #[arg(long)]
+        obligation: Option<String>,
     },
 
     /// Compare two candidate implementations or two contracts semantically over bounded domains.
@@ -269,6 +285,18 @@ pub enum Command {
 
         #[arg(long)]
         no_cache: bool,
+
+        /// Run local counterexample diagnostics (§6.1) on unproved universal obligations.
+        #[arg(long)]
+        diagnose_unproved: bool,
+
+        /// Optional inline input domain when `--diagnose-unproved` is enabled.
+        #[arg(long, allow_hyphen_values = true)]
+        input: Option<String>,
+
+        /// Optional TOML domain file when `--diagnose-unproved` is enabled.
+        #[arg(long)]
+        domain: Option<PathBuf>,
 
         #[arg(required = true)]
         files: Vec<PathBuf>,
@@ -393,6 +421,96 @@ pub enum Command {
 
         #[arg(short = 'o', long)]
         output: Option<PathBuf>,
+    },
+
+    /// Enforce property-level release gates (`vouch.toml`) and verify/update `vouch.certs.lock`.
+    Gate {
+        /// Path to `vouch.toml` release gate manifest.
+        #[arg(long, default_value = "vouch.toml")]
+        config: PathBuf,
+
+        /// Ignore certificate lockfile as cached trust and replay all proofs from source in `vouch-kernel` while verifying digests.
+        #[arg(long)]
+        no_cache: bool,
+
+        /// Replay all proofs from source and write an updated `vouch.certs.lock` on clean verification.
+        #[arg(long)]
+        write_lock: bool,
+
+        /// Override the `vouch.certs.lock` path configured in `vouch.toml`.
+        #[arg(long)]
+        lockfile: Option<PathBuf>,
+
+        #[arg(long, default_value_t = 20_000)]
+        fuel: u64,
+    },
+
+    /// Search distinguishing contract/draft inputs and record human-approved `decision` cases (§2.2, §3.1).
+    Clarify {
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+
+        /// Optional competing `.vch` draft file to compare against `files` instead of probing a single under-constrained contract.
+        #[arg(long)]
+        draft_b: Option<PathBuf>,
+
+        #[arg(long)]
+        target: String,
+
+        /// Optional target name inside `--draft-b` (defaults to `--target`).
+        #[arg(long)]
+        new_target: Option<String>,
+
+        #[arg(long, allow_hyphen_values = true)]
+        input: Option<String>,
+
+        #[arg(long, allow_hyphen_values = true)]
+        output: Option<String>,
+
+        #[arg(long)]
+        domain: Option<PathBuf>,
+
+        #[arg(long)]
+        decisions: Option<PathBuf>,
+
+        #[arg(long)]
+        solve_cross_laws: bool,
+
+        #[arg(long, default_value_t = 100_000)]
+        max_inputs: u64,
+
+        #[arg(long, default_value_t = 100_000)]
+        max_outputs: u64,
+
+        #[arg(long, default_value_t = 10_000_000)]
+        max_pairs: u64,
+
+        #[arg(long, default_value_t = 20_000)]
+        fuel: u64,
+
+        /// New decision identifier (e.g. `DEC_004`) to synthesize/write.
+        #[arg(long)]
+        decide_id: Option<String>,
+
+        /// 1-based candidate index (`1` or `2`) among the surfaced distinguishing outputs.
+        #[arg(long)]
+        select: Option<usize>,
+
+        /// Human rationale explaining the approved decision.
+        #[arg(long)]
+        rationale: Option<String>,
+
+        /// Path to write the approved `.vch` decision file (requires `--confirm-human`).
+        #[arg(long)]
+        write_decision: Option<PathBuf>,
+
+        /// Optional prior approved decision ID superseded by this new decision.
+        #[arg(long)]
+        supersedes: Option<String>,
+
+        /// Explicit confirmation flag required before writing any decision file to disk.
+        #[arg(long)]
+        confirm_human: bool,
     },
 }
 
@@ -538,6 +656,8 @@ fn execute_cli(cli: Cli) -> CliOutcome {
             max_inputs,
             fuel,
             max_shrink_steps,
+            local_obligations,
+            obligation,
         } => exec_falsify(
             format,
             &files,
@@ -556,6 +676,8 @@ fn execute_cli(cli: Cli) -> CliOutcome {
                 max_steps: max_shrink_steps,
                 fuel_per_eval: fuel,
             },
+            local_obligations,
+            obligation.as_deref(),
         ),
         Command::Diff {
             semantic: _,
@@ -622,6 +744,9 @@ fn execute_cli(cli: Cli) -> CliOutcome {
             cert,
             fuel,
             no_cache,
+            diagnose_unproved,
+            input,
+            domain,
             files,
         } => exec_audit(
             format,
@@ -633,6 +758,9 @@ fn execute_cli(cli: Cli) -> CliOutcome {
             obligation.as_deref(),
             cert.as_deref(),
             no_cache,
+            diagnose_unproved,
+            input.as_deref(),
+            domain.as_deref(),
             fuel,
         ),
         Command::Prove {
@@ -710,6 +838,66 @@ fn execute_cli(cli: Cli) -> CliOutcome {
             max_inputs,
             fuel,
             output.as_deref(),
+        ),
+        Command::Gate {
+            config,
+            no_cache,
+            write_lock,
+            lockfile,
+            fuel,
+        } => exec_gate(
+            format,
+            &GateOptions {
+                config_path: config,
+                no_cache,
+                write_lock,
+                lockfile_override: lockfile,
+                fuel,
+            },
+        ),
+        Command::Clarify {
+            files,
+            draft_b,
+            target,
+            new_target,
+            input,
+            output,
+            domain,
+            decisions,
+            solve_cross_laws,
+            max_inputs,
+            max_outputs,
+            max_pairs,
+            fuel,
+            decide_id,
+            select,
+            rationale,
+            write_decision,
+            supersedes,
+            confirm_human,
+        } => exec_clarify(
+            format,
+            &ClarifyOptions {
+                files,
+                draft_b,
+                target,
+                new_target,
+                inline_input: input,
+                inline_output: output,
+                domain_file: domain,
+                decisions_path: decisions,
+                solve_cross_laws,
+                max_inputs,
+                max_outputs,
+                max_pairs,
+                fuel,
+                decide_id,
+                select,
+                rationale,
+                write_decision,
+                supersedes,
+                confirm_human,
+            },
         ),
     }
 }
@@ -2081,6 +2269,8 @@ fn exec_falsify(
     domain_file: Option<&Path>,
     budget: SearchBudget,
     shrink_budget: ShrinkBudget,
+    local_obligations: bool,
+    obligation_selector: Option<&str>,
 ) -> CliOutcome {
     let mut all_paths: Vec<PathBuf> = files.to_vec();
     if let Some(dp) = decisions_path {
@@ -2156,6 +2346,42 @@ fn exec_falsify(
         Vec::new()
     };
 
+    if local_obligations || obligation_selector.is_some() {
+        let diag_report = match diagnose_obligations(
+            &module,
+            &sm,
+            target_fn,
+            obligation_selector,
+            input_domain.as_ref(),
+            loaded.sampling.as_ref(),
+            budget,
+        ) {
+            Ok(r) => r,
+            Err(msg) => {
+                let d = Diagnostic::new(DiagCode::E0301KernelAdmission, msg, Some(target_fn.span));
+                return render_diagnostics(format, Some(&sm), &[d]);
+            }
+        };
+        let exit_code = if diag_report.results.iter().any(|r| {
+            matches!(
+                r.status,
+                LocalDiagStatus::Falsified | LocalDiagStatus::ReachabilityUnknown
+            )
+        }) {
+            1
+        } else if !diag_report.results.is_empty()
+            && diag_report
+                .results
+                .iter()
+                .all(|r| r.status == LocalDiagStatus::BoundedVerified)
+        {
+            0
+        } else {
+            3
+        };
+        return render_local_diag_output(format, &diag_report, exit_code);
+    }
+
     let report = falsify_candidate(
         &module,
         target_fn,
@@ -2196,6 +2422,71 @@ fn exec_falsify(
 
     let exit_code = report.exit_code();
     render_falsify_output(format, &report, corpus_saved.as_deref(), exit_code)
+}
+
+fn render_local_diag_output(
+    format: OutputFormat,
+    report: &LocalDiagnosticsReport,
+    exit_code: i32,
+) -> CliOutcome {
+    match format {
+        OutputFormat::Json => {
+            let mut val = serde_json::to_value(report).unwrap();
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("command".to_string(), serde_json::json!("falsify"));
+                obj.insert("mode".to_string(), serde_json::json!("local_obligations"));
+                obj.insert("exit_code".to_string(), serde_json::json!(exit_code));
+            }
+            CliOutcome {
+                exit_code,
+                stdout: serde_json::to_string_pretty(&val).unwrap() + "\n",
+                stderr: String::new(),
+            }
+        }
+        OutputFormat::Text => {
+            let mut out = String::new();
+            use std::fmt::Write;
+            let _ = writeln!(
+                &mut out,
+                "falsify local obligations {} ({} obligation(s), env_digest={})",
+                report.target,
+                report.checked_obligations,
+                &report.env_digest[..report.env_digest.len().min(12)]
+            );
+            for r in &report.results {
+                let _ = writeln!(
+                    &mut out,
+                    "  [{}] {:?} (tested={}, known_sat={})",
+                    r.obligation_id, r.status, r.assignments_tested, r.known_satisfied_count
+                );
+                let _ = writeln!(&mut out, "    goal: {}", r.goal_expr);
+                if !r.known_facts.is_empty() {
+                    let _ = writeln!(&mut out, "    known: {}", r.known_facts.join(" && "));
+                }
+                if let Some(lw) = &r.local_witness {
+                    let pairs: Vec<String> = lw
+                        .assignment
+                        .iter()
+                        .map(|(k, v)| format!("{k}={v}"))
+                        .collect();
+                    let _ = writeln!(&mut out, "    local witness: ({})", pairs.join(", "));
+                }
+                if let Some(rep) = &r.entry_replay {
+                    let _ = writeln!(
+                        &mut out,
+                        "    entry replay: reproduced={}, finding={}",
+                        rep.reproduced, rep.finding
+                    );
+                }
+                let _ = writeln!(&mut out, "    hint: {}", r.diagnostic_hint);
+            }
+            CliOutcome {
+                exit_code,
+                stdout: out,
+                stderr: String::new(),
+            }
+        }
+    }
 }
 
 fn render_falsify_output(
@@ -3554,6 +3845,9 @@ fn exec_audit(
     obligation_selector: Option<&str>,
     cert_path: Option<&Path>,
     no_cache: bool,
+    diagnose_unproved: bool,
+    inline_input: Option<&str>,
+    domain_file: Option<&Path>,
     fuel: u64,
 ) -> CliOutcome {
     if proof_path.is_some() && alethe_path.is_some() {
@@ -4141,6 +4435,16 @@ fn exec_audit(
         "vouch-rt".to_string(),
         "rustc".to_string(),
     ];
+    let mut integer_representation_notes: Vec<String> = Vec::new();
+    if let Ok(vir_mod) = vouch_vir::lower_sir_to_vir(&module) {
+        let boundary = check_backend_boundary(&vir_mod, VirBackendTarget::Rust);
+        for dep in boundary.execution_dependencies {
+            if !execution_dependencies.contains(&dep) {
+                execution_dependencies.push(dep);
+            }
+        }
+        integer_representation_notes = boundary.integer_representation_notes;
+    }
     if let Some(policy) = &target_fn.verify_policy {
         let witness_name = module
             .function(policy.witness_fn)
@@ -4585,6 +4889,75 @@ fn exec_audit(
         }
     }
 
+    let closed_eval_steps_observed: u64 = closed_goal_results
+        .iter()
+        .map(|g| g["lhs_steps"].as_u64().unwrap_or(0) + g["rhs_steps"].as_u64().unwrap_or(0))
+        .sum();
+    let resource_obligations = vec![serde_json::json!({
+        "property": "resource_bound",
+        "status": "Unknown",
+        "scope": "Heap, stack, and execution-time upper bounds are not proved by VCL",
+        "closed_eval_steps_observed": (!closed_goal_results.is_empty()).then_some(closed_eval_steps_observed),
+    })];
+
+    let local_diagnostics_report: Option<LocalDiagnosticsReport> = if diagnose_unproved
+        && !unproved_obligations.is_empty()
+    {
+        let loaded = if let Some(df) = domain_file {
+            let raw = match fs::read_to_string(df) {
+                Ok(s) => s,
+                Err(e) => {
+                    let d = Diagnostic::new(
+                        DiagCode::E0001IoOrCli,
+                        format!("failed to read domain file '{}': {e}", df.display()),
+                        None,
+                    );
+                    return render_diagnostics(format, Some(&sm), &[d]);
+                }
+            };
+            match load_toml_domains(&module, &raw, &target_fn.params, None) {
+                Ok(l) => l,
+                Err(d) => return render_diagnostics(format, Some(&sm), &[d]),
+            }
+        } else {
+            domain::LoadedDomains {
+                input: None,
+                output: None,
+                sampling: None,
+            }
+        };
+        let input_domain = if let Some(raw_in) = inline_input {
+            match parse_inline_input_domain(raw_in, &target_fn.params) {
+                Ok(d) => Some(d),
+                Err(diag) => return render_diagnostics(format, Some(&sm), &[diag]),
+            }
+        } else {
+            loaded.input
+        };
+        match diagnose_obligations(
+            &module,
+            &sm,
+            target_fn,
+            obligation_selector,
+            input_domain.as_ref(),
+            loaded.sampling.as_ref(),
+            SearchBudget {
+                max_inputs: 100_000,
+                max_outputs_per_input: 1,
+                max_total_pairs: 100_000,
+                fuel_per_eval: fuel,
+            },
+        ) {
+            Ok(rep) => Some(rep),
+            Err(msg) => {
+                let d = Diagnostic::new(DiagCode::E0301KernelAdmission, msg, Some(target_fn.span));
+                return render_diagnostics(format, Some(&sm), &[d]);
+            }
+        }
+    } else {
+        None
+    };
+
     let defs_rendered: Vec<String> = target_lowered_with_ob
         .lowered
         .env
@@ -4608,6 +4981,7 @@ fn exec_audit(
                     "vouch-lower (first-order SIR->VCL + source obligation lowering)",
                 ],
                 "execution_dependencies": execution_dependencies,
+                "integer_representation_notes": integer_representation_notes,
                 "verify_policy": verify_policy_json,
                 "runtime_checked_obligations": runtime_checked_obligations,
                 "target_digest": target_digest,
@@ -4618,6 +4992,8 @@ fn exec_audit(
                 "verified_cert_file": verified_cert_file,
                 "closed_goals": closed_goal_results,
                 "unproved_universal_obligations": unproved_obligations,
+                "resource_obligations": resource_obligations,
+                "local_diagnostics": local_diagnostics_report,
                 "vcl_definitions": defs_rendered,
                 "exit_code": 0,
             });
@@ -4735,6 +5111,19 @@ fn exec_audit(
                     uo["status"].as_str().unwrap_or(""),
                     reason_suffix
                 );
+            }
+            let _ = writeln!(
+                &mut out,
+                "  resource obligation resource_bound: Unknown (Heap, stack, and execution-time upper bounds are not proved by VCL)"
+            );
+            if let Some(ld) = &local_diagnostics_report {
+                for lr in &ld.results {
+                    let _ = writeln!(
+                        &mut out,
+                        "  local diag [{}]: {:?} ({})",
+                        lr.obligation_id, lr.status, lr.diagnostic_hint
+                    );
+                }
             }
             for d in &defs_rendered {
                 let _ = writeln!(&mut out, "  {d}");
@@ -5707,11 +6096,61 @@ fn exec_codegen(
         }
     };
 
-    let (target_name, generated) = match target {
-        CodegenTarget::Rust => ("rust", vouch_codegen_rust::emit_rust(&vir)),
-    };
+    let vir_digest = vir.digest();
+    let fn_names: Vec<&str> = vir.functions.iter().map(|f| f.name.as_str()).collect();
+    let wrapper_names: Vec<&str> = vir.wrappers.iter().map(|w| w.name.as_str()).collect();
 
-    if let Some(out_path) = output_path {
+    let (target_name, generated, boundary_target, wasm_out_path) = match target {
+        CodegenTarget::Rust => (
+            "rust",
+            vouch_codegen_rust::emit_rust(&vir),
+            VirBackendTarget::Rust,
+            None,
+        ),
+        CodegenTarget::Wasm => {
+            let wasm_rs = vouch_codegen_rust::emit_wasm_rust(&vir);
+            let wants_wasm_bin = output_path
+                .and_then(|p| p.extension())
+                .and_then(|s| s.to_str())
+                == Some("wasm");
+            (
+                "wasm",
+                wasm_rs,
+                VirBackendTarget::Wasm,
+                wants_wasm_bin.then(|| output_path.unwrap()),
+            )
+        }
+    };
+    let boundary = check_backend_boundary(&vir, boundary_target);
+
+    let mut wasm_binary_info: Option<vouch_codegen_rust::WasmBinaryInspection> = None;
+    if let Some(wasm_path) = wasm_out_path {
+        if let Some(parent) = wasm_path.parent()
+            && !parent.as_os_str().is_empty()
+            && let Err(e) = fs::create_dir_all(parent)
+        {
+            let d = Diagnostic::new(
+                DiagCode::E0001IoOrCli,
+                format!("failed to create directory '{}': {e}", parent.display()),
+                None,
+            );
+            return render_diagnostics(format, None, &[d]);
+        }
+        match vouch_codegen_rust::compile_wasm_cdylib(&generated, wasm_path, None) {
+            Ok(info) => wasm_binary_info = Some(info),
+            Err(e) => {
+                let d = Diagnostic::new(
+                    DiagCode::E0001IoOrCli,
+                    format!(
+                        "failed to compile WASM binary '{}': {e}",
+                        wasm_path.display()
+                    ),
+                    None,
+                );
+                return render_diagnostics(format, Some(&sm), &[d]);
+            }
+        }
+    } else if let Some(out_path) = output_path {
         if let Some(parent) = out_path.parent()
             && !parent.as_os_str().is_empty()
             && let Err(e) = fs::create_dir_all(parent)
@@ -5733,10 +6172,6 @@ fn exec_codegen(
         }
     }
 
-    let vir_digest = vir.digest();
-    let fn_names: Vec<&str> = vir.functions.iter().map(|f| f.name.as_str()).collect();
-    let wrapper_names: Vec<&str> = vir.wrappers.iter().map(|w| w.name.as_str()).collect();
-
     match format {
         OutputFormat::Json => {
             let mut payload = serde_json::json!({
@@ -5747,18 +6182,36 @@ fn exec_codegen(
                 "vir_digest": vir_digest,
                 "functions": fn_names,
                 "wrappers": wrapper_names,
-                "execution_dependencies": [
-                    format!("vouch-vir ({})", vouch_vir::VIR_VERSION),
-                    "vouch-codegen-rust",
-                    "vouch-rt",
-                    "rustc",
-                ],
+                "execution_dependencies": boundary.execution_dependencies,
+                "integer_representation_notes": boundary.integer_representation_notes,
                 "exit_code": 0,
             });
-            if output_path.is_none()
-                && let Some(obj) = payload.as_object_mut()
-            {
-                obj.insert("source".to_string(), serde_json::json!(generated));
+            if let Some(obj) = payload.as_object_mut() {
+                if target == CodegenTarget::Wasm {
+                    obj.insert(
+                        "wasm_exports".to_string(),
+                        serde_json::to_value(&boundary.wasm_exports).unwrap(),
+                    );
+                    obj.insert(
+                        "non_abi_items".to_string(),
+                        serde_json::to_value(&boundary.non_abi_items).unwrap(),
+                    );
+                    if let Some(wb) = &wasm_binary_info {
+                        obj.insert(
+                            "wasm_binary".to_string(),
+                            serde_json::json!({
+                                "magic_ok": wb.magic_ok,
+                                "version": wb.version,
+                                "imports": wb.imports,
+                                "exports": wb.exports,
+                                "byte_len": wb.byte_len,
+                            }),
+                        );
+                    }
+                }
+                if output_path.is_none() {
+                    obj.insert("source".to_string(), serde_json::json!(generated));
+                }
             }
             CliOutcome {
                 exit_code: 0,
@@ -5773,10 +6226,21 @@ fn exec_codegen(
                 format!(", wrappers={}", wrapper_names.join(", "))
             };
             if let Some(out_path) = output_path {
+                let wasm_suffix = wasm_binary_info
+                    .as_ref()
+                    .map(|wb| {
+                        format!(
+                            ", wasm_bytes={}, imports={}, exports={:?}",
+                            wb.byte_len,
+                            wb.imports.len(),
+                            wb.exports
+                        )
+                    })
+                    .unwrap_or_default();
                 CliOutcome {
                     exit_code: 0,
                     stdout: format!(
-                        "codegen {target_name} => {} (vir={}, digest={}, functions={}{wrapper_suffix})\n",
+                        "codegen {target_name} => {} (vir={}, digest={}, functions={}{wrapper_suffix}{wasm_suffix})\n",
                         out_path.display(),
                         vir.vir_version,
                         &vir_digest[..12],

@@ -4,7 +4,7 @@
 
 Vouch 面向需要明确行为保证的业务核心。人类审查允许的结果和关键场景，AI 可以生成候选模型、生产实现和证明。工具按性质说明检查了什么、依赖哪些假设、还缺哪些证据。
 
-**Design v5 · S0/K0 + S1/K1 + S2.1–S2.3 / K2.0–K2.2 (`vcl-k2-v2`, `sir-s2-v1`, `vir-s2-v1`, `vouch-c11-abi-v1`)** · 当前仓库已包含完整的设计评审文档与可运行的 13-crate Rust 工作区（`vouch-front`、`vouch-sir`、`vouch-smt`、`vouch-explore`、`vouch-lower`、`vouch-kernel`、`vouch-proof`、`vouch-alethe`、`vouch-vir`、`vouch-codegen-rust`、`vouch-codegen-c`、`vouch-rt`、`vouch-cli`）。
+**Design v5 · S0/K0 + S1/K1 + S2.1–S2.3 / K2.0–K2.2 + 联合验收（MVP Complete · `vcl-k2-v2`, `sir-s2-v1`, `vir-s2-v1`, `vouch-c11-abi-v1`）** · 当前仓库已包含完整的设计评审文档与可运行的 13-crate Rust 工作区（`vouch-front`、`vouch-sir`、`vouch-smt`、`vouch-explore`、`vouch-lower`、`vouch-kernel`、`vouch-proof`、`vouch-alethe`、`vouch-vir`、`vouch-codegen-rust`、`vouch-codegen-c`、`vouch-rt`、`vouch-cli`）。
 
 > **评审基线与回归状态**　K1.1（基线 `0737fc2`，[评审报告](docs/k1.1-kernel-review.md)）、K1.2.1（基线 `95dee61`，[复审报告](docs/k1.2.1-lowering-review.md)）、K1.2.2（基线 `46dce79`，[复审报告](docs/k1.2.2-review.md)）、K1.2.2 修复复审（基线 `db7fb3e`，[复审报告](docs/k1.2.2-followup-review.md)）与 S2.1/K2.0 评审（基线 `a2f8a35`，[评审报告](docs/s2-k2-part1-review.md)，[T63–T73](crates/vouch-cli/tests/s2_k2_part1_review.rs)）的全部反例均已修复并纳入默认回归套件；S2.2/K2.1（[实施计划](docs/s2-k2-part2-implementation-plan.md)）落地不受信 Alethe 2.0 证明重建 crate `vouch-alethe`（Core + QF_UF + QF_LIA → `vouch-kernel` 独立复核，[T74–T83 防伪回归矩阵](crates/vouch-cli/tests/s2_k2_part2_alethe_matrix.rs)）；S2.3/K2.2（[实施计划](docs/s2-k2-part3-implementation-plan.md)）进一步落地跨函数一等值级 Witness `Checked<T, P>`（运行期 `Checked::check` 与两阶段拓扑防环的静态 `Checked::from_proved`、`vouch codegen` fail-closed 门禁及 Rust 私有字段封装）与清结算四条 Law 全称证明（`examples/settlement/proofs/all_laws.vpf`，[T84–T95 验收矩阵](crates/vouch-cli/tests/s2_k2_part3_checked_matrix.rs)）。
 
@@ -56,6 +56,10 @@ cargo run -p vouch-cli -- prove examples/checked/v1.vch --proof examples/checked
 cargo run -p vouch-cli -- prove examples/checked/v1.vch --alethe examples/checked/proofs/clamp_nonneg.alethe --target clamp_nonneg --obligation checked:clamp_nonneg/checked_0@clamp_nonneg --cert-out target/certs/clamp_nonneg.vcert
 cargo run -p vouch-cli -- codegen examples/checked/v1.vch --target rust --proof examples/checked/proofs/checked_sorted.vpf --alethe examples/checked/proofs/clamp_nonneg.alethe --proof-target clamp_nonneg --obligation checked:clamp_nonneg/checked_0@clamp_nonneg -o target/gen/checked_verified.rs
 cargo run -p vouch-cli -- export-c examples/cart_mem/v1.vch --target reserve_ticket --oracle reserve_ticket_impl --prefix cart_mem -o target/gen/cart_mem_reserve_oracle.h
+cargo run -p vouch-cli -- gate --config examples/settlement/vouch.toml --no-cache
+cargo run -p vouch-cli -- clarify examples/abs/loose.vch --target abs --input 'x=-2..=2' --output '-2..=2'
+cargo run -p vouch-cli -- falsify examples/abs/loose.vch --target abs_bad --local-obligations --obligation ensures_0 --input 'x=-3..=3'
+cargo run -p vouch-cli -- codegen examples/checked/v1.vch --target wasm --proof examples/checked/proofs/checked_sorted.vpf --alethe examples/checked/proofs/clamp_nonneg.alethe --proof-target clamp_nonneg --obligation checked:clamp_nonneg/checked_0@clamp_nonneg -o target/gen/checked_verified.wasm
 ```
 
 ## 一份契约，两种写法
@@ -102,4 +106,4 @@ spec sum(xs: List<Int>) -> Int {
 - [第二轮评审 · 接上 Spec-First 与可信小核的断点](docs/design-r2-review.md) — 抽象契约、逻辑准入与证据分层
 - [第一轮评审 · 让 Spec 成为第一等开发产物](docs/mvp-architecture-review.md) — 清结算场景、规约探索与语义差异
 
-当前已完成 **S0/K0 + S1/K1 + S2.1–S2.3 / K2.0–K2.2 (`vcl-k2-v2`, `sir-s2-v1`, `vir-s2-v1`)** 里程碑（含 `DeltaMap`/`CowStage` 增量隔离、`@verify` Witness 包装壳与原子提交/失败回退、`@nondet plan` + `executes_to` + `expect_where` 多解裁决、`ContractEnsures`/`AdapterOk`/`CheckerSoundness`/`CheckedConstruct`/跨输入/`via` 全量源码义务生成、`RuntimeChecked` 账本、不受信 `vouch-alethe` Alethe 2.0 外部证明重建与小核独立复核、跨函数一等值级 Witness `Checked<T, P>` 与 `vouch codegen` 静态门禁，以及清结算 `settle_model` 四条 Law 全量第一性原理证明）。WASM 集成与多后端边界冻结留待联合验收阶段。
+当前已完成 **S0/K0 + S1/K1 + S2.1–S2.3 / K2.0–K2.2 + MVP 联合验收 (`vcl-k2-v2`, `sir-s2-v1`, `vir-s2-v1`, `vouch-c11-abi-v1`)** 全部里程碑（含 `DeltaMap`/`CowStage` 增量隔离、`@verify` Witness 包装壳与原子提交/失败回退、`@nondet plan` + `executes_to` + `expect_where` 多解裁决、`ContractEnsures`/`AdapterOk`/`CheckerSoundness`/`CheckedConstruct`/跨输入/`via` 全量源码义务生成、`RuntimeChecked` 账本、不受信 `vouch-alethe` Alethe 2.0 外部证明重建与小核独立复核、跨函数一等值级 Witness `Checked<T, P>` 与 `vouch codegen` 静态门禁、清结算 `settle_model` 四条 Law 全量第一性原理证明，以及联合验收收尾的局部反例诊断 `falsify --local-obligations` / `audit --diagnose-unproved`、按性质发布门槛与证书锁 `vouch gate` (`vouch.toml` + `vouch.certs.lock`)、Agent 澄清工作流 `vouch clarify`、`wasm32-unknown-unknown` WASM 集成与 `VIR`/C11 `-Wshadow -Wconversion` 多后端边界冻结，见 [T96–T100 联合验收矩阵](crates/vouch-cli/tests/mvp_joint_acceptance.rs)）。

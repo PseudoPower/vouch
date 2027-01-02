@@ -1,5 +1,7 @@
 //! Core Verified Execution IR (VIR) data types and deterministic hashing.
 
+use std::collections::BTreeSet;
+
 use num_bigint::BigInt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -563,6 +565,852 @@ pub enum VirExpr {
 impl VirExpr {
     pub fn from_bigint(n: &BigInt) -> Self {
         Self::IntLit(n.to_string())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Multi-backend boundary freeze & capability audit
+// ---------------------------------------------------------------------------
+
+/// Target backend for VIR multi-backend boundary classification and audit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum VirBackendTarget {
+    Rust,
+    Wasm,
+    C11Oracle,
+}
+
+/// Scalar wire representation at the raw `wasm32-unknown-unknown` C-ABI boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum VirWasmScalarKind {
+    Unit,
+    BoolAsI32,
+    U64,
+    I64,
+}
+
+/// Exported WASM parameter metadata including optional `Checked<T, P>` predicate guard.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VirWasmExportParam {
+    pub name: String,
+    pub abi: VirWasmScalarKind,
+    pub checked_pred: Option<String>,
+}
+
+/// One public function or `@verify` wrapper exportable across the WASM scalar ABI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VirWasmExportEntry {
+    pub vir_name: String,
+    pub wasm_export_name: String,
+    pub is_wrapper: bool,
+    pub params: Vec<VirWasmExportParam>,
+    pub ret: VirWasmScalarKind,
+    pub ret_checked_pred: Option<String>,
+    pub requires_checked_validation: bool,
+}
+
+/// Public item excluded from raw backend ABI export with an explicit reason.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VirNonAbiItem {
+    pub name: String,
+    pub reason: String,
+}
+
+/// Deterministic multi-backend capability and ABI boundary report for a [`VirModule`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VirBackendBoundaryReport {
+    pub vir_version: String,
+    pub vir_digest: String,
+    pub target: VirBackendTarget,
+    pub execution_dependencies: Vec<String>,
+    pub integer_representation_notes: Vec<String>,
+    pub wasm_exports: Vec<VirWasmExportEntry>,
+    pub non_abi_items: Vec<VirNonAbiItem>,
+}
+
+/// Inspect `module` and classify backend dependencies, integer representations,
+/// WASM scalar ABI exports, and non-ABI items for `target`.
+pub fn check_backend_boundary(
+    module: &VirModule,
+    target: VirBackendTarget,
+) -> VirBackendBoundaryReport {
+    let vir_version = module.vir_version.clone();
+    let vir_digest = module.digest();
+    let int_reprs = collect_module_int_reprs(module);
+    let has_bool = module_uses_bool(module);
+
+    let execution_dependencies = match target {
+        VirBackendTarget::Rust => vec![
+            format!("vouch-vir ({vir_version})"),
+            "vouch-codegen-rust".to_string(),
+            "vouch-rt (no_std + alloc)".to_string(),
+            "rustc (--edition 2024)".to_string(),
+        ],
+        VirBackendTarget::Wasm => vec![
+            format!("vouch-vir ({vir_version})"),
+            "vouch-codegen-rust (wasm32)".to_string(),
+            "vouch-rt (no_std + alloc)".to_string(),
+            "rustc --target wasm32-unknown-unknown (--crate-type cdylib, --edition 2024)"
+                .to_string(),
+        ],
+        VirBackendTarget::C11Oracle => vec![
+            format!("vouch-vir ({vir_version})"),
+            "vouch-codegen-c (vouch-c11-abi-v1)".to_string(),
+            "ISO C11 compiler (-std=c11, <stdbool.h>, <stddef.h>, <stdint.h>)".to_string(),
+        ],
+    };
+
+    let integer_representation_notes = build_int_repr_notes(target, &int_reprs, has_bool);
+
+    let mut wasm_exports = Vec::new();
+    let mut non_abi_items = Vec::new();
+
+    match target {
+        VirBackendTarget::Rust => {
+            // Safe Rust codegen (`vouch_core`) supports the full VIR surface directly.
+        }
+        VirBackendTarget::Wasm => {
+            let superseded_raw_names: BTreeSet<&str> = module
+                .wrappers
+                .iter()
+                .map(|w| w.raw_fn_name.as_str())
+                .collect();
+            let wrapper_names: BTreeSet<&str> =
+                module.wrappers.iter().map(|w| w.name.as_str()).collect();
+            let mut seen_export_names: BTreeSet<String> = BTreeSet::new();
+
+            for f in &module.functions {
+                if !f.is_pub {
+                    continue;
+                }
+                if superseded_raw_names.contains(f.name.as_str())
+                    || wrapper_names.contains(f.name.as_str())
+                {
+                    non_abi_items.push(VirNonAbiItem {
+                        name: f.name.clone(),
+                        reason: "superseded by @verify witness wrapper (unchecked raw helper is never exported)"
+                            .to_string(),
+                    });
+                    continue;
+                }
+                match classify_wasm_callable(&f.name, false, &f.params, &f.ret_ty) {
+                    Ok(entry) => {
+                        if seen_export_names.insert(entry.wasm_export_name.clone()) {
+                            wasm_exports.push(entry);
+                        } else {
+                            non_abi_items.push(VirNonAbiItem {
+                                name: f.name.clone(),
+                                reason: format!(
+                                    "duplicate WASM export symbol '{}'",
+                                    entry.wasm_export_name
+                                ),
+                            });
+                        }
+                    }
+                    Err(item) => non_abi_items.push(item),
+                }
+            }
+
+            for w in &module.wrappers {
+                if !w.is_pub {
+                    continue;
+                }
+                match classify_wasm_callable(&w.name, true, &w.params, &w.ret_ty) {
+                    Ok(entry) => {
+                        if seen_export_names.insert(entry.wasm_export_name.clone()) {
+                            wasm_exports.push(entry);
+                        } else {
+                            non_abi_items.push(VirNonAbiItem {
+                                name: w.name.clone(),
+                                reason: format!(
+                                    "duplicate WASM export symbol '{}'",
+                                    entry.wasm_export_name
+                                ),
+                            });
+                        }
+                    }
+                    Err(item) => non_abi_items.push(item),
+                }
+            }
+        }
+        VirBackendTarget::C11Oracle => {
+            let superseded_raw_names: BTreeSet<&str> = module
+                .wrappers
+                .iter()
+                .map(|w| w.raw_fn_name.as_str())
+                .collect();
+            let wrapper_names: BTreeSet<&str> =
+                module.wrappers.iter().map(|w| w.name.as_str()).collect();
+
+            for f in &module.functions {
+                if !f.is_pub
+                    || superseded_raw_names.contains(f.name.as_str())
+                    || wrapper_names.contains(f.name.as_str())
+                {
+                    continue;
+                }
+                if let Some(reason) = c11_oracle_non_abi_reason(module, &f.params, &f.ret_ty) {
+                    non_abi_items.push(VirNonAbiItem {
+                        name: f.name.clone(),
+                        reason,
+                    });
+                }
+            }
+
+            for w in &module.wrappers {
+                if !w.is_pub {
+                    continue;
+                }
+                if let Some(reason) = c11_oracle_non_abi_reason(module, &w.params, &w.ret_ty) {
+                    non_abi_items.push(VirNonAbiItem {
+                        name: w.name.clone(),
+                        reason,
+                    });
+                }
+            }
+        }
+    }
+
+    VirBackendBoundaryReport {
+        vir_version,
+        vir_digest,
+        target,
+        execution_dependencies,
+        integer_representation_notes,
+        wasm_exports,
+        non_abi_items,
+    }
+}
+
+fn build_int_repr_notes(
+    target: VirBackendTarget,
+    reprs: &BTreeSet<VirIntRepr>,
+    has_bool: bool,
+) -> Vec<String> {
+    let mut notes = Vec::new();
+    match target {
+        VirBackendTarget::Rust => {
+            if reprs.contains(&VirIntRepr::BigInt) {
+                notes.push(
+                    "BigInt (`Int`): represented as `vouch_rt::Int` (`num_bigint::BigInt`) with truncated-toward-zero division/remainder and explicit zero-divisor panic."
+                        .to_string(),
+                );
+            }
+            if reprs.contains(&VirIntRepr::CheckedU64) {
+                notes.push(
+                    "CheckedU64 (`u64`): represented as Rust `u64` with explicit checked arithmetic (`vouch_rt::u64_checked_*`)."
+                        .to_string(),
+                );
+            }
+            if reprs.contains(&VirIntRepr::CheckedI64) {
+                notes.push(
+                    "CheckedI64 (`i64`): represented as Rust `i64` with explicit checked arithmetic (`vouch_rt::i64_checked_*`)."
+                        .to_string(),
+                );
+            }
+            if reprs.contains(&VirIntRepr::CheckedI128) {
+                notes.push(
+                    "CheckedI128 (`i128`): represented as Rust `i128` with explicit checked arithmetic (`vouch_rt::i128_checked_*`)."
+                        .to_string(),
+                );
+            }
+            if notes.is_empty() {
+                notes.push("No integer representations used in module.".to_string());
+            }
+        }
+        VirBackendTarget::Wasm => {
+            if reprs.contains(&VirIntRepr::CheckedU64) {
+                notes.push(
+                    "CheckedU64 (`u64`): crosses WASM scalar C-ABI as 64-bit unsigned `u64` (`i64` WASM value type); overflow/div-by-zero traps inside `vouch_core`."
+                        .to_string(),
+                );
+            }
+            if reprs.contains(&VirIntRepr::CheckedI64) {
+                notes.push(
+                    "CheckedI64 (`i64`): crosses WASM scalar C-ABI as signed `i64`; overflow/div-by-zero traps inside `vouch_core`."
+                        .to_string(),
+                );
+            }
+            if has_bool {
+                notes.push(
+                    "Bool (`bool`): crosses WASM scalar C-ABI as `i32` (`BoolAsI32`: nonzero -> `true`, `0` -> `false` on input; `0`/`1` on return)."
+                        .to_string(),
+                );
+            }
+            if reprs.contains(&VirIntRepr::BigInt) {
+                notes.push(
+                    "BigInt (`Int`): executed inside `vouch_core` via `vouch_rt::Int` (`no_std + alloc`); excluded from raw scalar WASM exports."
+                        .to_string(),
+                );
+            }
+            if reprs.contains(&VirIntRepr::CheckedI128) {
+                notes.push(
+                    "CheckedI128 (`i128`): executed inside `vouch_core` via `vouch_rt::i128_checked_*`; excluded from direct scalar WASM exports."
+                        .to_string(),
+                );
+            }
+            if notes.is_empty() {
+                notes.push(
+                    "No integer or boolean scalar representations used in module.".to_string(),
+                );
+            }
+        }
+        VirBackendTarget::C11Oracle => {
+            notes.push(
+                "vouch-c11-abi-v1: `size_t` encodes static slice (`List`) and canonical map (`Map`) lengths with zero heap allocation."
+                    .to_string(),
+            );
+            if reprs.contains(&VirIntRepr::BigInt) {
+                notes.push(
+                    "BigInt (`Int`): lowered to signed `int64_t` (`<prefix>_int_t`); static export fails closed with `IntOutOfI64Range` outside `i64::MIN..=i64::MAX`."
+                        .to_string(),
+                );
+            }
+            if reprs.contains(&VirIntRepr::CheckedU64) {
+                notes.push("CheckedU64 (`u64`): lowered to C11 `uint64_t`.".to_string());
+            }
+            if reprs.contains(&VirIntRepr::CheckedI64) {
+                notes.push(
+                    "CheckedI64 (`i64`): signed 64-bit integer fits C11 `int64_t`.".to_string(),
+                );
+            }
+            if reprs.contains(&VirIntRepr::CheckedI128) {
+                notes.push(
+                    "CheckedI128 (`i128`): no `vouch-c11-abi-v1` representation (cannot be emitted as `int64_t`/`uint64_t`)."
+                        .to_string(),
+                );
+            }
+        }
+    }
+    notes
+}
+
+fn classify_wasm_callable(
+    name: &str,
+    is_wrapper: bool,
+    params: &[VirParam],
+    ret_ty: &VirType,
+) -> Result<VirWasmExportEntry, VirNonAbiItem> {
+    if name == "memory" {
+        return Err(VirNonAbiItem {
+            name: name.to_string(),
+            reason: "export symbol 'memory' is reserved by WASM linear memory".to_string(),
+        });
+    }
+
+    let mut wasm_params = Vec::with_capacity(params.len());
+    for p in params {
+        if p.mode != VirPassMode::ByVal {
+            return Err(VirNonAbiItem {
+                name: name.to_string(),
+                reason: format!(
+                    "parameter '{}' uses {:?} passing mode (stays inside safe Rust `vouch_core`)",
+                    p.name, p.mode
+                ),
+            });
+        }
+        let (abi, checked_pred) =
+            classify_wasm_scalar_type(&p.ty).map_err(|why| VirNonAbiItem {
+                name: name.to_string(),
+                reason: format!("parameter '{}': {why}", p.name),
+            })?;
+        wasm_params.push(VirWasmExportParam {
+            name: p.name.clone(),
+            abi,
+            checked_pred,
+        });
+    }
+
+    let (ret, ret_checked_pred) =
+        classify_wasm_scalar_type(ret_ty).map_err(|why| VirNonAbiItem {
+            name: name.to_string(),
+            reason: format!("return type: {why}"),
+        })?;
+
+    let requires_checked_validation = wasm_params.iter().any(|p| p.checked_pred.is_some());
+
+    Ok(VirWasmExportEntry {
+        vir_name: name.to_string(),
+        wasm_export_name: name.to_string(),
+        is_wrapper,
+        params: wasm_params,
+        ret,
+        ret_checked_pred,
+        requires_checked_validation,
+    })
+}
+
+fn classify_wasm_scalar_type(ty: &VirType) -> Result<(VirWasmScalarKind, Option<String>), String> {
+    match ty {
+        VirType::Unit => Ok((VirWasmScalarKind::Unit, None)),
+        VirType::Bool => Ok((VirWasmScalarKind::BoolAsI32, None)),
+        VirType::Int(VirIntRepr::CheckedU64) => Ok((VirWasmScalarKind::U64, None)),
+        VirType::Int(VirIntRepr::CheckedI64) => Ok((VirWasmScalarKind::I64, None)),
+        VirType::Checked { inner, pred_fn } => match inner.as_ref() {
+            VirType::Unit => Ok((VirWasmScalarKind::Unit, Some(pred_fn.clone()))),
+            VirType::Bool => Ok((VirWasmScalarKind::BoolAsI32, Some(pred_fn.clone()))),
+            VirType::Int(VirIntRepr::CheckedU64) => {
+                Ok((VirWasmScalarKind::U64, Some(pred_fn.clone())))
+            }
+            VirType::Int(VirIntRepr::CheckedI64) => {
+                Ok((VirWasmScalarKind::I64, Some(pred_fn.clone())))
+            }
+            other => Err(format!(
+                "Checked<{}> with predicate '{pred_fn}' is not a scalar WASM C-ABI type",
+                describe_vir_type(other)
+            )),
+        },
+        VirType::Int(VirIntRepr::BigInt) => Err(
+            "arbitrary-precision Int (`BigInt`) is not a scalar WASM C-ABI export type".to_string(),
+        ),
+        VirType::Int(VirIntRepr::CheckedI128) => {
+            Err("128-bit integer (`i128`) is not a scalar WASM C-ABI export type".to_string())
+        }
+        VirType::Tuple(_) => Err("Tuple type is not a scalar WASM C-ABI export type".to_string()),
+        VirType::Option(_) => Err("Option type is not a scalar WASM C-ABI export type".to_string()),
+        VirType::List(_) => Err("List type is not a scalar WASM C-ABI export type".to_string()),
+        VirType::Map(_, _) => Err("Map type is not a scalar WASM C-ABI export type".to_string()),
+        VirType::Struct(name) => Err(format!(
+            "Struct '{name}' is not a scalar WASM C-ABI export type"
+        )),
+        VirType::Enum(name) => Err(format!(
+            "Enum '{name}' is not a scalar WASM C-ABI export type"
+        )),
+    }
+}
+
+fn describe_vir_type(ty: &VirType) -> String {
+    match ty {
+        VirType::Unit => "()".to_string(),
+        VirType::Bool => "bool".to_string(),
+        VirType::Int(VirIntRepr::BigInt) => "Int".to_string(),
+        VirType::Int(VirIntRepr::CheckedU64) => "u64".to_string(),
+        VirType::Int(VirIntRepr::CheckedI64) => "i64".to_string(),
+        VirType::Int(VirIntRepr::CheckedI128) => "i128".to_string(),
+        VirType::Tuple(_) => "Tuple".to_string(),
+        VirType::Option(_) => "Option".to_string(),
+        VirType::List(_) => "List".to_string(),
+        VirType::Map(_, _) => "Map".to_string(),
+        VirType::Struct(n) => format!("Struct({n})"),
+        VirType::Enum(n) => format!("Enum({n})"),
+        VirType::Checked { inner, pred_fn } => {
+            format!("Checked<{}, {pred_fn}>", describe_vir_type(inner))
+        }
+    }
+}
+
+fn c11_oracle_non_abi_reason(
+    module: &VirModule,
+    params: &[VirParam],
+    ret_ty: &VirType,
+) -> Option<String> {
+    for p in params {
+        if p.mode.is_mut_inout() {
+            return Some(format!(
+                "parameter '{}' uses mutating {:?} mode (requires value-adapted oracle for static C11 headers)",
+                p.name, p.mode
+            ));
+        }
+        if type_contains_i128(module, &p.ty, &mut BTreeSet::new()) {
+            return Some(format!(
+                "parameter '{}' uses CheckedI128 (`i128`), which has no `vouch-c11-abi-v1` layout",
+                p.name
+            ));
+        }
+    }
+    if type_contains_i128(module, ret_ty, &mut BTreeSet::new()) {
+        return Some(
+            "return type uses CheckedI128 (`i128`), which has no `vouch-c11-abi-v1` layout"
+                .to_string(),
+        );
+    }
+    None
+}
+
+fn type_contains_i128(module: &VirModule, ty: &VirType, visited: &mut BTreeSet<String>) -> bool {
+    match ty {
+        VirType::Unit
+        | VirType::Bool
+        | VirType::Int(VirIntRepr::BigInt | VirIntRepr::CheckedU64 | VirIntRepr::CheckedI64) => {
+            false
+        }
+        VirType::Int(VirIntRepr::CheckedI128) => true,
+        VirType::Tuple(ts) => ts.iter().any(|t| type_contains_i128(module, t, visited)),
+        VirType::Option(inner) | VirType::List(inner) | VirType::Checked { inner, .. } => {
+            type_contains_i128(module, inner, visited)
+        }
+        VirType::Map(k, v) => {
+            type_contains_i128(module, k, visited) || type_contains_i128(module, v, visited)
+        }
+        VirType::Struct(name) => {
+            if !visited.insert(format!("S:{name}")) {
+                return false;
+            }
+            module.find_struct(name).is_some_and(|s| {
+                s.fields
+                    .iter()
+                    .any(|(_, t)| type_contains_i128(module, t, visited))
+            })
+        }
+        VirType::Enum(name) => {
+            if !visited.insert(format!("E:{name}")) {
+                return false;
+            }
+            module.find_enum(name).is_some_and(|e| {
+                e.variants.iter().any(|(_, p)| {
+                    p.as_ref()
+                        .is_some_and(|t| type_contains_i128(module, t, visited))
+                })
+            })
+        }
+    }
+}
+
+fn collect_module_int_reprs(module: &VirModule) -> BTreeSet<VirIntRepr> {
+    let mut reprs = BTreeSet::new();
+    for s in &module.structs {
+        for (_, t) in &s.fields {
+            collect_type_int_reprs(t, &mut reprs);
+        }
+    }
+    for e in &module.enums {
+        for (_, p) in &e.variants {
+            if let Some(t) = p {
+                collect_type_int_reprs(t, &mut reprs);
+            }
+        }
+    }
+    for f in &module.functions {
+        for p in &f.params {
+            collect_type_int_reprs(&p.ty, &mut reprs);
+        }
+        collect_type_int_reprs(&f.ret_ty, &mut reprs);
+        collect_expr_int_reprs(&f.body, &mut reprs);
+    }
+    for w in &module.wrappers {
+        for p in &w.params {
+            collect_type_int_reprs(&p.ty, &mut reprs);
+        }
+        collect_type_int_reprs(&w.ret_ty, &mut reprs);
+        for sp in &w.staged_params {
+            collect_type_int_reprs(&sp.ty, &mut reprs);
+        }
+        for via in [&w.candidate_via, &w.fallback_via].into_iter().flatten() {
+            for arm in &via.arms {
+                collect_pattern_int_reprs(&arm.pattern, &mut reprs);
+                if let Some(g) = &arm.guard {
+                    collect_expr_int_reprs(g, &mut reprs);
+                }
+                collect_expr_int_reprs(&arm.obs_expr, &mut reprs);
+            }
+        }
+    }
+    reprs
+}
+
+fn collect_type_int_reprs(ty: &VirType, reprs: &mut BTreeSet<VirIntRepr>) {
+    match ty {
+        VirType::Unit | VirType::Bool | VirType::Struct(_) | VirType::Enum(_) => {}
+        VirType::Int(r) => {
+            reprs.insert(*r);
+        }
+        VirType::Tuple(elems) => {
+            for e in elems {
+                collect_type_int_reprs(e, reprs);
+            }
+        }
+        VirType::Option(inner) | VirType::List(inner) | VirType::Checked { inner, .. } => {
+            collect_type_int_reprs(inner, reprs);
+        }
+        VirType::Map(k, v) => {
+            collect_type_int_reprs(k, reprs);
+            collect_type_int_reprs(v, reprs);
+        }
+    }
+}
+
+fn collect_pattern_int_reprs(pat: &VirPattern, reprs: &mut BTreeSet<VirIntRepr>) {
+    match pat {
+        VirPattern::Wildcard
+        | VirPattern::Bind(_)
+        | VirPattern::BoolLit(_)
+        | VirPattern::OptionNone => {}
+        VirPattern::IntLit(_) => {
+            reprs.insert(VirIntRepr::BigInt);
+        }
+        VirPattern::U64Lit(_) => {
+            reprs.insert(VirIntRepr::CheckedU64);
+        }
+        VirPattern::I64Lit(_) => {
+            reprs.insert(VirIntRepr::CheckedI64);
+        }
+        VirPattern::I128Lit(_) => {
+            reprs.insert(VirIntRepr::CheckedI128);
+        }
+        VirPattern::Tuple(ps) => {
+            for p in ps {
+                collect_pattern_int_reprs(p, reprs);
+            }
+        }
+        VirPattern::OptionSome(inner) => collect_pattern_int_reprs(inner, reprs),
+        VirPattern::EnumVariant { payload, .. } => {
+            if let Some(p) = payload {
+                collect_pattern_int_reprs(p, reprs);
+            }
+        }
+    }
+}
+
+fn collect_stmt_int_reprs(stmt: &VirStmt, reprs: &mut BTreeSet<VirIntRepr>) {
+    match stmt {
+        VirStmt::Let { ty, value, .. } => {
+            collect_type_int_reprs(ty, reprs);
+            collect_expr_int_reprs(value, reprs);
+        }
+        VirStmt::Assign { value, .. } | VirStmt::Expr(value) => {
+            collect_expr_int_reprs(value, reprs);
+        }
+        VirStmt::MapSet { key, val, .. } => {
+            collect_expr_int_reprs(key, reprs);
+            collect_expr_int_reprs(val, reprs);
+        }
+        VirStmt::MapRemove { key, .. } => collect_expr_int_reprs(key, reprs),
+        VirStmt::ListPush { elem, .. } => collect_expr_int_reprs(elem, reprs),
+        VirStmt::ForList {
+            elem_pat,
+            list,
+            body,
+        } => {
+            collect_pattern_int_reprs(elem_pat, reprs);
+            collect_expr_int_reprs(list, reprs);
+            for s in body {
+                collect_stmt_int_reprs(s, reprs);
+            }
+        }
+        VirStmt::ForMap {
+            key_pat,
+            val_pat,
+            map,
+            body,
+        } => {
+            collect_pattern_int_reprs(key_pat, reprs);
+            collect_pattern_int_reprs(val_pat, reprs);
+            collect_expr_int_reprs(map, reprs);
+            for s in body {
+                collect_stmt_int_reprs(s, reprs);
+            }
+        }
+        VirStmt::Break | VirStmt::Continue => {}
+    }
+}
+
+fn collect_expr_int_reprs(expr: &VirExpr, reprs: &mut BTreeSet<VirIntRepr>) {
+    match expr {
+        VirExpr::Unit | VirExpr::BoolLit(_) | VirExpr::Var(_) | VirExpr::OldBase(_) => {}
+        VirExpr::IntLit(_) => {
+            reprs.insert(VirIntRepr::BigInt);
+        }
+        VirExpr::U64Lit(_) => {
+            reprs.insert(VirIntRepr::CheckedU64);
+        }
+        VirExpr::I64Lit(_) => {
+            reprs.insert(VirIntRepr::CheckedI64);
+        }
+        VirExpr::I128Lit(_) => {
+            reprs.insert(VirIntRepr::CheckedI128);
+        }
+        VirExpr::Unary {
+            operand_ty, expr, ..
+        } => {
+            collect_type_int_reprs(operand_ty, reprs);
+            collect_expr_int_reprs(expr, reprs);
+        }
+        VirExpr::Binary {
+            operand_ty,
+            lhs,
+            rhs,
+            ..
+        } => {
+            collect_type_int_reprs(operand_ty, reprs);
+            collect_expr_int_reprs(lhs, reprs);
+            collect_expr_int_reprs(rhs, reprs);
+        }
+        VirExpr::TupleLit(items) => {
+            for it in items {
+                collect_expr_int_reprs(it, reprs);
+            }
+        }
+        VirExpr::TupleProj { tuple, .. } => collect_expr_int_reprs(tuple, reprs),
+        VirExpr::OptionSome(inner)
+        | VirExpr::FieldAccess { base: inner, .. }
+        | VirExpr::Return(inner) => collect_expr_int_reprs(inner, reprs),
+        VirExpr::OptionNone { elem_ty } => collect_type_int_reprs(elem_ty, reprs),
+        VirExpr::ListLit { elem_ty, items } => {
+            collect_type_int_reprs(elem_ty, reprs);
+            for it in items {
+                collect_expr_int_reprs(it, reprs);
+            }
+        }
+        VirExpr::MapLit {
+            key_ty,
+            val_ty,
+            entries,
+        } => {
+            collect_type_int_reprs(key_ty, reprs);
+            collect_type_int_reprs(val_ty, reprs);
+            for (k, v) in entries {
+                collect_expr_int_reprs(k, reprs);
+                collect_expr_int_reprs(v, reprs);
+            }
+        }
+        VirExpr::StructLit { fields, .. } => {
+            for (_, v) in fields {
+                collect_expr_int_reprs(v, reprs);
+            }
+        }
+        VirExpr::EnumVariant { payload, .. } => {
+            if let Some(p) = payload {
+                collect_expr_int_reprs(p, reprs);
+            }
+        }
+        VirExpr::Call { args, .. } => {
+            for a in args {
+                collect_expr_int_reprs(&a.expr, reprs);
+            }
+        }
+        VirExpr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            collect_expr_int_reprs(cond, reprs);
+            collect_expr_int_reprs(then_branch, reprs);
+            if let Some(eb) = else_branch {
+                collect_expr_int_reprs(eb, reprs);
+            }
+        }
+        VirExpr::Match { scrutinee, arms } => {
+            collect_expr_int_reprs(scrutinee, reprs);
+            for arm in arms {
+                collect_pattern_int_reprs(&arm.pattern, reprs);
+                if let Some(g) = &arm.guard {
+                    collect_expr_int_reprs(g, reprs);
+                }
+                collect_expr_int_reprs(&arm.body, reprs);
+            }
+        }
+        VirExpr::Block { stmts, tail } => {
+            for s in stmts {
+                collect_stmt_int_reprs(s, reprs);
+            }
+            if let Some(t) = tail {
+                collect_expr_int_reprs(t, reprs);
+            }
+        }
+        VirExpr::ContainerOp(op) => match op {
+            VirContainerOp::ListConcat { lhs, rhs } => {
+                collect_expr_int_reprs(lhs, reprs);
+                collect_expr_int_reprs(rhs, reprs);
+            }
+            VirContainerOp::ListLen(e)
+            | VirContainerOp::ListSumInt(e)
+            | VirContainerOp::MapLen(e) => {
+                reprs.insert(VirIntRepr::BigInt);
+                collect_expr_int_reprs(e, reprs);
+            }
+            VirContainerOp::ListIsEmpty(e)
+            | VirContainerOp::MapIsEmpty(e)
+            | VirContainerOp::MapKeys(e)
+            | VirContainerOp::MapValues(e) => collect_expr_int_reprs(e, reprs),
+            VirContainerOp::ListGet { list: a, index: b } => {
+                reprs.insert(VirIntRepr::BigInt);
+                collect_expr_int_reprs(a, reprs);
+                collect_expr_int_reprs(b, reprs);
+            }
+            VirContainerOp::ListContains { list: a, elem: b }
+            | VirContainerOp::ListPush { list: a, elem: b }
+            | VirContainerOp::MapContains { map: a, key: b }
+            | VirContainerOp::MapGet { map: a, key: b }
+            | VirContainerOp::MapRemove { map: a, key: b } => {
+                collect_expr_int_reprs(a, reprs);
+                collect_expr_int_reprs(b, reprs);
+            }
+            VirContainerOp::MapInsert { map, key, val } => {
+                collect_expr_int_reprs(map, reprs);
+                collect_expr_int_reprs(key, reprs);
+                collect_expr_int_reprs(val, reprs);
+            }
+            VirContainerOp::ListMap {
+                list,
+                param_ty,
+                body,
+                ..
+            }
+            | VirContainerOp::ListFilter {
+                list,
+                param_ty,
+                body,
+                ..
+            } => {
+                collect_expr_int_reprs(list, reprs);
+                collect_type_int_reprs(param_ty, reprs);
+                collect_expr_int_reprs(body, reprs);
+            }
+            VirContainerOp::ListFold {
+                list,
+                init,
+                acc_ty,
+                elem_ty,
+                body,
+                ..
+            } => {
+                collect_expr_int_reprs(list, reprs);
+                collect_expr_int_reprs(init, reprs);
+                collect_type_int_reprs(acc_ty, reprs);
+                collect_type_int_reprs(elem_ty, reprs);
+                collect_expr_int_reprs(body, reprs);
+            }
+            VirContainerOp::MapMapValues {
+                map,
+                key_ty,
+                val_ty,
+                body,
+                ..
+            } => {
+                collect_expr_int_reprs(map, reprs);
+                collect_type_int_reprs(key_ty, reprs);
+                collect_type_int_reprs(val_ty, reprs);
+                collect_expr_int_reprs(body, reprs);
+            }
+        },
+        VirExpr::CheckedCheck { inner_ty, expr, .. }
+        | VirExpr::CheckedFromProved { inner_ty, expr, .. }
+        | VirExpr::CheckedValue { inner_ty, expr, .. } => {
+            collect_type_int_reprs(inner_ty, reprs);
+            collect_expr_int_reprs(expr, reprs);
+        }
+    }
+}
+
+fn module_uses_bool(module: &VirModule) -> bool {
+    module
+        .functions
+        .iter()
+        .any(|f| f.params.iter().any(|p| type_uses_bool(&p.ty)) || type_uses_bool(&f.ret_ty))
+        || module
+            .wrappers
+            .iter()
+            .any(|w| w.params.iter().any(|p| type_uses_bool(&p.ty)) || type_uses_bool(&w.ret_ty))
+}
+
+fn type_uses_bool(ty: &VirType) -> bool {
+    match ty {
+        VirType::Bool => true,
+        VirType::Checked { inner, .. } => type_uses_bool(inner),
+        VirType::Tuple(ts) => ts.iter().any(type_uses_bool),
+        VirType::Option(inner) | VirType::List(inner) => type_uses_bool(inner),
+        VirType::Map(k, v) => type_uses_bool(k) || type_uses_bool(v),
+        _ => false,
     }
 }
 
@@ -1570,5 +2418,247 @@ mod tests {
         assert_ne!(m_check_a.digest(), m_check_b.digest());
         assert_ne!(m_check_a.digest(), m_from_proved.digest());
         assert_ne!(m_from_proved.digest(), m_val.digest());
+    }
+
+    #[test]
+    fn backend_boundary_classifies_scalar_checked_non_abi_and_wrapper_supersession() {
+        let checked_u64 = VirType::Checked {
+            inner: Box::new(VirType::u64()),
+            pred_fn: "is_nonzero_u64".to_string(),
+        };
+
+        let mut module = VirModule::with_wrappers(
+            vec![],
+            vec![],
+            vec![
+                // Private predicate helper: not exported, not listed in non_abi_items.
+                VirFn {
+                    is_pub: false,
+                    name: "is_nonzero_u64".to_string(),
+                    params: vec![VirParam {
+                        name: "x".to_string(),
+                        ty: VirType::u64(),
+                        mode: VirPassMode::ByVal,
+                    }],
+                    ret_ty: VirType::Bool,
+                    body: VirExpr::Binary {
+                        op: VirBinOp::Ne,
+                        operand_ty: VirType::u64(),
+                        lhs: Box::new(VirExpr::Var("x".to_string())),
+                        rhs: Box::new(VirExpr::U64Lit(0)),
+                    },
+                },
+                // Exportable plain scalar function (`u64`, `i64`, `bool`, `()`).
+                VirFn {
+                    is_pub: true,
+                    name: "scalar_mix".to_string(),
+                    params: vec![
+                        VirParam {
+                            name: "a".to_string(),
+                            ty: VirType::u64(),
+                            mode: VirPassMode::ByVal,
+                        },
+                        VirParam {
+                            name: "b".to_string(),
+                            ty: VirType::i64(),
+                            mode: VirPassMode::ByVal,
+                        },
+                        VirParam {
+                            name: "flag".to_string(),
+                            ty: VirType::Bool,
+                            mode: VirPassMode::ByVal,
+                        },
+                        VirParam {
+                            name: "u".to_string(),
+                            ty: VirType::Unit,
+                            mode: VirPassMode::ByVal,
+                        },
+                    ],
+                    ret_ty: VirType::Bool,
+                    body: VirExpr::Var("flag".to_string()),
+                },
+                // Exportable Checked<u64, is_nonzero_u64> param + return.
+                VirFn {
+                    is_pub: true,
+                    name: "checked_step".to_string(),
+                    params: vec![VirParam {
+                        name: "n".to_string(),
+                        ty: checked_u64.clone(),
+                        mode: VirPassMode::ByVal,
+                    }],
+                    ret_ty: checked_u64.clone(),
+                    body: VirExpr::Var("n".to_string()),
+                },
+                // Non-ABI: BigInt + List + inout Map.
+                VirFn {
+                    is_pub: true,
+                    name: "big_sum".to_string(),
+                    params: vec![VirParam {
+                        name: "xs".to_string(),
+                        ty: VirType::List(Box::new(VirType::big_int())),
+                        mode: VirPassMode::ByRef,
+                    }],
+                    ret_ty: VirType::big_int(),
+                    body: VirExpr::ContainerOp(VirContainerOp::ListSumInt(Box::new(VirExpr::Var(
+                        "xs".to_string(),
+                    )))),
+                },
+                // Public raw helper superseded by @verify wrapper below: must NEVER export!
+                VirFn {
+                    is_pub: true,
+                    name: "guarded_add__raw".to_string(),
+                    params: vec![VirParam {
+                        name: "x".to_string(),
+                        ty: VirType::u64(),
+                        mode: VirPassMode::ByVal,
+                    }],
+                    ret_ty: VirType::u64(),
+                    body: VirExpr::Var("x".to_string()),
+                },
+            ],
+            vec![
+                VirWitnessWrapper {
+                    is_pub: true,
+                    name: "guarded_add".to_string(),
+                    params: vec![VirParam {
+                        name: "x".to_string(),
+                        ty: VirType::u64(),
+                        mode: VirPassMode::ByVal,
+                    }],
+                    ret_ty: VirType::u64(),
+                    raw_fn_name: "guarded_add__raw".to_string(),
+                    fallback_fn_name: "guarded_add_fb".to_string(),
+                    fallback_staged_fn_name: None,
+                    witness_fn_name: "guarded_add_w".to_string(),
+                    witness_param_modes: vec![VirPassMode::ByVal, VirPassMode::ByVal],
+                    staged_params: vec![],
+                    candidate_via: None,
+                    fallback_via: None,
+                },
+                VirWitnessWrapper {
+                    is_pub: true,
+                    name: "mutate_map".to_string(),
+                    params: vec![VirParam {
+                        name: "m".to_string(),
+                        ty: VirType::Map(Box::new(VirType::u64()), Box::new(VirType::big_int())),
+                        mode: VirPassMode::InOutMut,
+                    }],
+                    ret_ty: VirType::Unit,
+                    raw_fn_name: "mutate_map__raw".to_string(),
+                    fallback_fn_name: "mutate_map_fb".to_string(),
+                    fallback_staged_fn_name: None,
+                    witness_fn_name: "mutate_map_w".to_string(),
+                    witness_param_modes: vec![VirPassMode::ByRef],
+                    staged_params: vec![],
+                    candidate_via: None,
+                    fallback_via: None,
+                },
+            ],
+        );
+
+        let wasm_report = check_backend_boundary(&module, VirBackendTarget::Wasm);
+        assert_eq!(wasm_report.vir_version, VIR_VERSION);
+        assert_eq!(wasm_report.vir_digest, module.digest());
+        assert_eq!(wasm_report.target, VirBackendTarget::Wasm);
+        assert!(
+            wasm_report
+                .execution_dependencies
+                .iter()
+                .any(|d| d.contains("wasm32-unknown-unknown"))
+        );
+        assert!(
+            wasm_report
+                .integer_representation_notes
+                .iter()
+                .any(|n| n.contains("BigInt"))
+        );
+        assert!(
+            wasm_report
+                .integer_representation_notes
+                .iter()
+                .any(|n| n.contains("CheckedU64"))
+        );
+        assert!(
+            wasm_report
+                .integer_representation_notes
+                .iter()
+                .any(|n| n.contains("CheckedI64"))
+        );
+
+        let export_names: Vec<&str> = wasm_report
+            .wasm_exports
+            .iter()
+            .map(|e| e.wasm_export_name.as_str())
+            .collect();
+        assert_eq!(
+            export_names,
+            vec!["scalar_mix", "checked_step", "guarded_add"]
+        );
+        assert!(!export_names.contains(&"guarded_add__raw"));
+
+        let scalar_entry = &wasm_report.wasm_exports[0];
+        assert!(!scalar_entry.is_wrapper);
+        assert!(!scalar_entry.requires_checked_validation);
+        assert_eq!(scalar_entry.ret, VirWasmScalarKind::BoolAsI32);
+        assert_eq!(scalar_entry.params[0].abi, VirWasmScalarKind::U64);
+        assert_eq!(scalar_entry.params[1].abi, VirWasmScalarKind::I64);
+        assert_eq!(scalar_entry.params[2].abi, VirWasmScalarKind::BoolAsI32);
+        assert_eq!(scalar_entry.params[3].abi, VirWasmScalarKind::Unit);
+
+        let checked_entry = &wasm_report.wasm_exports[1];
+        assert!(checked_entry.requires_checked_validation);
+        assert_eq!(
+            checked_entry.params[0].checked_pred.as_deref(),
+            Some("is_nonzero_u64")
+        );
+        assert_eq!(
+            checked_entry.ret_checked_pred.as_deref(),
+            Some("is_nonzero_u64")
+        );
+        assert_eq!(checked_entry.ret, VirWasmScalarKind::U64);
+
+        let wrapper_entry = &wasm_report.wasm_exports[2];
+        assert!(wrapper_entry.is_wrapper);
+        assert!(!wrapper_entry.requires_checked_validation);
+
+        let non_abi_names: Vec<&str> = wasm_report
+            .non_abi_items
+            .iter()
+            .map(|i| i.name.as_str())
+            .collect();
+        assert!(non_abi_names.contains(&"big_sum"));
+        assert!(non_abi_names.contains(&"guarded_add__raw"));
+        assert!(non_abi_names.contains(&"mutate_map"));
+
+        let rust_report = check_backend_boundary(&module, VirBackendTarget::Rust);
+        assert_eq!(rust_report.target, VirBackendTarget::Rust);
+        assert!(rust_report.wasm_exports.is_empty());
+        assert!(rust_report.non_abi_items.is_empty());
+
+        let c11_report = check_backend_boundary(&module, VirBackendTarget::C11Oracle);
+        assert_eq!(c11_report.target, VirBackendTarget::C11Oracle);
+        assert!(c11_report.wasm_exports.is_empty());
+        assert!(
+            c11_report
+                .non_abi_items
+                .iter()
+                .any(|i| i.name == "mutate_map")
+        );
+        assert!(
+            c11_report
+                .integer_representation_notes
+                .iter()
+                .any(|n| n.contains("IntOutOfI64Range"))
+        );
+
+        // Removing public flag from superseded raw helper omits it from non_abi_items cleanly.
+        module.functions[4].is_pub = false;
+        let wasm_report_priv = check_backend_boundary(&module, VirBackendTarget::Wasm);
+        assert!(
+            !wasm_report_priv
+                .non_abi_items
+                .iter()
+                .any(|i| i.name == "guarded_add__raw")
+        );
     }
 }

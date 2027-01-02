@@ -13,12 +13,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use vouch_vir::{
-    VirBinOp, VirCallArg, VirContainerOp, VirEnumDecl, VirExpr, VirFn, VirIntRepr,
-    VirIsolationMode, VirModule, VirPassMode, VirPattern, VirStmt, VirStructDecl, VirType,
-    VirUnaryOp, VirViaSpec, VirWitnessWrapper,
+    VirBackendTarget, VirBinOp, VirCallArg, VirContainerOp, VirEnumDecl, VirExpr, VirFn,
+    VirIntRepr, VirIsolationMode, VirModule, VirPassMode, VirPattern, VirStmt, VirStructDecl,
+    VirType, VirUnaryOp, VirViaSpec, VirWasmExportEntry, VirWasmScalarKind, VirWitnessWrapper,
+    check_backend_boundary,
 };
 
 /// Emit standalone, `#![forbid(unsafe_code)]` Rust source code for `module`.
@@ -26,6 +28,527 @@ pub fn emit_rust(module: &VirModule) -> String {
     let mut emitter = RustEmitter::new(module);
     emitter.emit_module();
     emitter.out
+}
+
+/// Emit standalone `#![no_std]` Rust source targeting `wasm32-unknown-unknown`
+/// `--crate-type cdylib`.
+///
+/// The entire generated VIR program lives inside `#[forbid(unsafe_code)] pub mod vouch_core`.
+/// Only thin `#[allow(unsafe_code)] #[unsafe(export_name = "...")]` FFI shims for scalar
+/// boundary-approved items (and the `#[cfg(all(target_arch = "wasm32", not(test)))]`
+/// panic/allocator runtime glue) sit outside `vouch_core`. Every `Checked<T, P>` scalar
+/// parameter is validated via `Checked::check(raw)` and traps (`panic!`) on failure.
+pub fn emit_wasm_rust(module: &VirModule) -> String {
+    let boundary = check_backend_boundary(module, VirBackendTarget::Wasm);
+
+    let mut core_emitter = RustEmitter::new(module);
+    core_emitter.emit_core_items();
+
+    let mut out = String::new();
+    out.push_str("#![no_std]\n");
+    out.push_str("#![deny(unsafe_code)]\n");
+    out.push_str(
+        "#![allow(unused_imports, unused_variables, unused_mut, unused_parens, dead_code, unreachable_code, non_snake_case)]\n\n",
+    );
+    out.push_str("extern crate alloc;\n\n");
+    out.push_str("#[forbid(unsafe_code)]\n");
+    out.push_str("pub mod vouch_core {\n");
+    for line in core_emitter.out.lines() {
+        if line.is_empty() {
+            out.push('\n');
+        } else {
+            out.push_str("    ");
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out.push_str("}\n");
+
+    let mut used_shim_names = BTreeSet::new();
+    for entry in &boundary.wasm_exports {
+        out.push('\n');
+        emit_wasm_export_shim(&mut out, entry, &mut used_shim_names);
+    }
+
+    out.push_str(
+        "\n#[cfg(all(target_arch = \"wasm32\", not(test)))]\n\
+         mod __vouch_wasm_rt {\n\
+         \x20   use core::alloc::{GlobalAlloc, Layout};\n\
+         \x20   use core::cell::UnsafeCell;\n\
+         \x20   use core::panic::PanicInfo;\n\
+         \x20   use core::ptr;\n\
+         \x20   use core::sync::atomic::{AtomicBool, Ordering};\n\
+         \n\
+         \x20   #[panic_handler]\n\
+         \x20   fn panic(_info: &PanicInfo) -> ! {\n\
+         \x20       core::arch::wasm32::unreachable()\n\
+         \x20   }\n\
+         \n\
+         \x20   struct BumpState {\n\
+         \x20       cur: usize,\n\
+         \x20       end: usize,\n\
+         \x20   }\n\
+         \n\
+         \x20   struct SyncState(UnsafeCell<BumpState>);\n\
+         \n\
+         \x20   #[allow(unsafe_code)]\n\
+         \x20   unsafe impl Sync for SyncState {}\n\
+         \n\
+         \x20   static LOCK: AtomicBool = AtomicBool::new(false);\n\
+         \x20   static STATE: SyncState = SyncState(UnsafeCell::new(BumpState { cur: 0, end: 0 }));\n\
+         \n\
+         \x20   struct WasmPageAlloc;\n\
+         \n\
+         \x20   #[global_allocator]\n\
+         \x20   static ALLOC: WasmPageAlloc = WasmPageAlloc;\n\
+         \n\
+         \x20   #[allow(unsafe_code)]\n\
+         \x20   unsafe impl GlobalAlloc for WasmPageAlloc {\n\
+         \x20       unsafe fn alloc(&self, layout: Layout) -> *mut u8 {\n\
+         \x20           let align = layout.align().max(1);\n\
+         \x20           let size = layout.size();\n\
+         \x20           if size == 0 {\n\
+         \x20               return ptr::without_provenance_mut(align);\n\
+         \x20           }\n\
+         \x20           while LOCK.swap(true, Ordering::Acquire) {}\n\
+         \x20           let st = unsafe { &mut *STATE.0.get() };\n\
+         \x20           let mut aligned = (st.cur + (align - 1)) & !(align - 1);\n\
+         \x20           let Some(mut next) = aligned.checked_add(size) else {\n\
+         \x20               LOCK.store(false, Ordering::Release);\n\
+         \x20               return ptr::null_mut();\n\
+         \x20           };\n\
+         \x20           if st.end == 0 || next > st.end {\n\
+         \x20               let needed = if st.end == 0 {\n\
+         \x20                   size.saturating_add(align)\n\
+         \x20               } else {\n\
+         \x20                   next - st.end\n\
+         \x20               };\n\
+         \x20               let pages = needed.div_ceil(65536).max(1);\n\
+         \x20               let prev = core::arch::wasm32::memory_grow::<0>(pages);\n\
+         \x20               if prev == usize::MAX {\n\
+         \x20                   LOCK.store(false, Ordering::Release);\n\
+         \x20                   return ptr::null_mut();\n\
+         \x20               }\n\
+         \x20               let prev_end = prev.saturating_mul(65536);\n\
+         \x20               let new_end = prev.saturating_add(pages).saturating_mul(65536);\n\
+         \x20               if st.end == 0 || prev_end != st.end {\n\
+         \x20                   aligned = (prev_end + (align - 1)) & !(align - 1);\n\
+         \x20                   let Some(fresh_next) = aligned.checked_add(size) else {\n\
+         \x20                       LOCK.store(false, Ordering::Release);\n\
+         \x20                       return ptr::null_mut();\n\
+         \x20                   };\n\
+         \x20                   next = fresh_next;\n\
+         \x20               }\n\
+         \x20               if next > new_end {\n\
+         \x20                   LOCK.store(false, Ordering::Release);\n\
+         \x20                   return ptr::null_mut();\n\
+         \x20               }\n\
+         \x20               st.end = new_end;\n\
+         \x20           }\n\
+         \x20           st.cur = next;\n\
+         \x20           LOCK.store(false, Ordering::Release);\n\
+         \x20           ptr::with_exposed_provenance_mut(aligned)\n\
+         \x20       }\n\
+         \n\
+         \x20       unsafe fn dealloc(&self, _ptr: *mut u8, _layout: Layout) {}\n\
+         \x20   }\n\
+         }\n",
+    );
+
+    out
+}
+
+fn wasm_scalar_rust_ty(kind: VirWasmScalarKind) -> &'static str {
+    match kind {
+        VirWasmScalarKind::Unit => "()",
+        VirWasmScalarKind::BoolAsI32 => "bool",
+        VirWasmScalarKind::U64 => "u64",
+        VirWasmScalarKind::I64 => "i64",
+    }
+}
+
+fn sanitize_wasm_shim_ident(export_name: &str, used: &mut BTreeSet<String>) -> String {
+    let mut base = String::from("__vouch_wasm_export_");
+    for ch in export_name.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            base.push(ch);
+        } else {
+            let _ = write!(base, "_x{:02x}_", ch as u32);
+        }
+    }
+    let mut cand = base.clone();
+    let mut suffix = 2usize;
+    while !used.insert(cand.clone()) {
+        cand = format!("{base}_{suffix}");
+        suffix += 1;
+    }
+    cand
+}
+
+fn emit_wasm_export_shim(
+    out: &mut String,
+    entry: &VirWasmExportEntry,
+    used_shim_names: &mut BTreeSet<String>,
+) {
+    let shim_fn = sanitize_wasm_shim_ident(&entry.wasm_export_name, used_shim_names);
+    let mut abi_params = Vec::new();
+    for (idx, p) in entry.params.iter().enumerate() {
+        match p.abi {
+            VirWasmScalarKind::Unit => {}
+            VirWasmScalarKind::BoolAsI32 => abi_params.push(format!("__vouch_arg_{idx}: i32")),
+            VirWasmScalarKind::U64 => abi_params.push(format!("__vouch_arg_{idx}: u64")),
+            VirWasmScalarKind::I64 => abi_params.push(format!("__vouch_arg_{idx}: i64")),
+        }
+    }
+
+    let ret_sig = match entry.ret {
+        VirWasmScalarKind::Unit => String::new(),
+        VirWasmScalarKind::BoolAsI32 => " -> i32".to_string(),
+        VirWasmScalarKind::U64 => " -> u64".to_string(),
+        VirWasmScalarKind::I64 => " -> i64".to_string(),
+    };
+
+    let _ = writeln!(out, "#[allow(unsafe_code)]");
+    let _ = writeln!(out, "#[unsafe(export_name = {:?})]", entry.wasm_export_name);
+    let _ = writeln!(
+        out,
+        "pub extern \"C\" fn {shim_fn}({}){ret_sig} {{",
+        abi_params.join(", ")
+    );
+
+    let mut call_args = Vec::with_capacity(entry.params.len());
+    for (idx, p) in entry.params.iter().enumerate() {
+        let raw_expr = match p.abi {
+            VirWasmScalarKind::Unit => "()".to_string(),
+            VirWasmScalarKind::BoolAsI32 => format!("__vouch_arg_{idx} != 0"),
+            VirWasmScalarKind::U64 | VirWasmScalarKind::I64 => format!("__vouch_arg_{idx}"),
+        };
+        if let Some(pred_fn) = &p.checked_pred {
+            let inner_ty = wasm_scalar_rust_ty(p.abi);
+            let marker = pred_marker_ident(pred_fn);
+            let checked_var = format!("__vouch_checked_{idx}");
+            let fail_msg = format!(
+                "vouch wasm abi: checked precondition '{}' failed for parameter '{}'",
+                pred_fn, p.name
+            );
+            let _ = writeln!(
+                out,
+                "    let {checked_var} = vouch_core::__vouch_checked::Checked::<{inner_ty}, vouch_core::{marker}>::check({raw_expr})\n\
+                 \x20       .unwrap_or_else(|| panic!({fail_msg:?}));"
+            );
+            call_args.push(checked_var);
+        } else {
+            call_args.push(raw_expr);
+        }
+    }
+
+    let core_callee = rust_ident(&entry.vir_name);
+    let _ = writeln!(
+        out,
+        "    let __vouch_ret = vouch_core::{core_callee}({});",
+        call_args.join(", ")
+    );
+    let ret_val_expr = if entry.ret_checked_pred.is_some() {
+        "__vouch_ret.into_value()"
+    } else {
+        "__vouch_ret"
+    };
+    match entry.ret {
+        VirWasmScalarKind::Unit => {
+            let _ = writeln!(out, "    let _ = {ret_val_expr};");
+        }
+        VirWasmScalarKind::BoolAsI32 => {
+            let _ = writeln!(out, "    i32::from({ret_val_expr})");
+        }
+        VirWasmScalarKind::U64 | VirWasmScalarKind::I64 => {
+            let _ = writeln!(out, "    {ret_val_expr}");
+        }
+    }
+    out.push_str("}\n");
+}
+
+/// Summary parsed directly from a compiled WebAssembly binary module.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WasmBinaryInspection {
+    pub magic_ok: bool,
+    pub version: u32,
+    pub imports: Vec<(String, String)>,
+    pub exports: Vec<String>,
+    pub byte_len: usize,
+}
+
+/// Strictly parse a WebAssembly binary module header, Import section (ID 2), and
+/// Export section (ID 7) using checked ULEB128 and UTF-8 validation.
+pub fn inspect_wasm_binary(bytes: &[u8]) -> Result<WasmBinaryInspection, String> {
+    if bytes.len() < 8 {
+        return Err(format!(
+            "truncated WASM binary header: expected at least 8 bytes, got {}",
+            bytes.len()
+        ));
+    }
+    if &bytes[0..4] != b"\0asm" {
+        return Err(format!(
+            "invalid WASM magic bytes: expected \\0asm, got {:02x?}",
+            &bytes[0..4]
+        ));
+    }
+    let version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    if version != 1 {
+        return Err(format!(
+            "unsupported WASM binary version {version} (expected 1)"
+        ));
+    }
+
+    let mut imports = Vec::new();
+    let mut exports = Vec::new();
+    let mut pos = 8usize;
+
+    while pos < bytes.len() {
+        let section_id = bytes[pos];
+        pos += 1;
+        let section_len = read_uleb128_u32(bytes, &mut pos)? as usize;
+        let section_end = pos
+            .checked_add(section_len)
+            .ok_or_else(|| "WASM section length overflow".to_string())?;
+        if section_end > bytes.len() {
+            return Err(format!(
+                "truncated WASM section {section_id}: declared end {section_end} > binary length {}",
+                bytes.len()
+            ));
+        }
+
+        let sec_slice = &bytes[..section_end];
+        let mut cur = pos;
+
+        if section_id == 2 {
+            let count = read_uleb128_u32(sec_slice, &mut cur)?;
+            for _ in 0..count {
+                let module_name = read_wasm_name(sec_slice, &mut cur)?;
+                let field_name = read_wasm_name(sec_slice, &mut cur)?;
+                let kind = read_wasm_byte(sec_slice, &mut cur)?;
+                match kind {
+                    0x00 => {
+                        let _typeidx = read_uleb128_u32(sec_slice, &mut cur)?;
+                    }
+                    0x01 => {
+                        let _elemtype = read_wasm_byte(sec_slice, &mut cur)?;
+                        skip_wasm_limits(sec_slice, &mut cur)?;
+                    }
+                    0x02 => {
+                        skip_wasm_limits(sec_slice, &mut cur)?;
+                    }
+                    0x03 => {
+                        let _valtype = read_wasm_byte(sec_slice, &mut cur)?;
+                        let _mutability = read_wasm_byte(sec_slice, &mut cur)?;
+                    }
+                    0x04 => {
+                        let _attr = read_wasm_byte(sec_slice, &mut cur)?;
+                        let _typeidx = read_uleb128_u32(sec_slice, &mut cur)?;
+                    }
+                    other => {
+                        return Err(format!("invalid WASM import descriptor kind 0x{other:02x}"));
+                    }
+                }
+                imports.push((module_name, field_name));
+            }
+            if cur != section_end {
+                return Err(format!(
+                    "WASM import section size mismatch: parsed to {cur}, expected {section_end}"
+                ));
+            }
+        } else if section_id == 7 {
+            let count = read_uleb128_u32(sec_slice, &mut cur)?;
+            for _ in 0..count {
+                let export_name = read_wasm_name(sec_slice, &mut cur)?;
+                let kind = read_wasm_byte(sec_slice, &mut cur)?;
+                if kind > 0x04 {
+                    return Err(format!("invalid WASM export descriptor kind 0x{kind:02x}"));
+                }
+                let _idx = read_uleb128_u32(sec_slice, &mut cur)?;
+                exports.push(export_name);
+            }
+            if cur != section_end {
+                return Err(format!(
+                    "WASM export section size mismatch: parsed to {cur}, expected {section_end}"
+                ));
+            }
+        }
+
+        pos = section_end;
+    }
+
+    Ok(WasmBinaryInspection {
+        magic_ok: true,
+        version,
+        imports,
+        exports,
+        byte_len: bytes.len(),
+    })
+}
+
+fn read_wasm_byte(bytes: &[u8], pos: &mut usize) -> Result<u8, String> {
+    let b = bytes
+        .get(*pos)
+        .copied()
+        .ok_or_else(|| "unexpected EOF reading WASM byte".to_string())?;
+    *pos += 1;
+    Ok(b)
+}
+
+fn read_uleb128_u32(bytes: &[u8], pos: &mut usize) -> Result<u32, String> {
+    let mut val = 0u32;
+    let mut shift = 0u32;
+    for step in 0..5 {
+        let byte = read_wasm_byte(bytes, pos)?;
+        if step == 4 && ((byte & 0x80) != 0 || (byte & 0xf0) != 0) {
+            return Err("WASM ULEB128 u32 overflow".to_string());
+        }
+        val |= u32::from(byte & 0x7f) << shift;
+        if (byte & 0x80) == 0 {
+            return Ok(val);
+        }
+        shift += 7;
+    }
+    Err("WASM ULEB128 u32 exceeded 5 bytes".to_string())
+}
+
+fn read_uleb128_u64(bytes: &[u8], pos: &mut usize) -> Result<u64, String> {
+    let mut val = 0u64;
+    let mut shift = 0u32;
+    for step in 0..10 {
+        let byte = read_wasm_byte(bytes, pos)?;
+        if step == 9 && ((byte & 0x80) != 0 || (byte & 0xfe) != 0) {
+            return Err("WASM ULEB128 u64 overflow".to_string());
+        }
+        val |= u64::from(byte & 0x7f) << shift;
+        if (byte & 0x80) == 0 {
+            return Ok(val);
+        }
+        shift += 7;
+    }
+    Err("WASM ULEB128 u64 exceeded 10 bytes".to_string())
+}
+
+fn read_wasm_name(bytes: &[u8], pos: &mut usize) -> Result<String, String> {
+    let len = read_uleb128_u32(bytes, pos)? as usize;
+    let end = pos
+        .checked_add(len)
+        .ok_or_else(|| "WASM name length overflow".to_string())?;
+    if end > bytes.len() {
+        return Err(format!(
+            "truncated WASM UTF-8 name: need {end} bytes, have {}",
+            bytes.len()
+        ));
+    }
+    let s = core::str::from_utf8(&bytes[*pos..end])
+        .map_err(|e| format!("invalid UTF-8 in WASM name: {e}"))?;
+    *pos = end;
+    Ok(s.to_string())
+}
+
+fn skip_wasm_limits(bytes: &[u8], pos: &mut usize) -> Result<(), String> {
+    let flags = read_wasm_byte(bytes, pos)?;
+    let _min = read_uleb128_u64(bytes, pos)?;
+    if (flags & 0x01) != 0 {
+        let _max = read_uleb128_u64(bytes, pos)?;
+    }
+    Ok(())
+}
+
+/// Return `true` if `rustc` has the `wasm32-unknown-unknown` standard library target installed.
+pub fn wasm32_target_installed() -> bool {
+    let Ok(out) = Command::new("rustc")
+        .arg("--target")
+        .arg("wasm32-unknown-unknown")
+        .arg("--print")
+        .arg("target-libdir")
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let dir_str = String::from_utf8_lossy(&out.stdout);
+    let libdir = Path::new(dir_str.trim());
+    let Ok(entries) = std::fs::read_dir(libdir) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        e.file_name()
+            .to_str()
+            .is_some_and(|n| n.starts_with("libcore-") && n.ends_with(".rlib"))
+    })
+}
+
+/// Compile `wasm_rust_source` to a real `wasm32-unknown-unknown` `--crate-type cdylib`
+/// `.wasm` binary at `out_wasm`, building `vouch-rt` for `wasm32-unknown-unknown` if needed,
+/// and return the parsed [`WasmBinaryInspection`].
+pub fn compile_wasm_cdylib(
+    wasm_rust_source: &str,
+    out_wasm: &Path,
+    target_dir_hint: Option<&Path>,
+) -> Result<WasmBinaryInspection, RustCompileError> {
+    if !wasm32_target_installed() {
+        return Err(RustCompileError::CompileFailed {
+            stage: "wasm32 target check".to_string(),
+            stderr: "rustc target 'wasm32-unknown-unknown' is not installed".to_string(),
+            exit_code: None,
+        });
+    }
+
+    let link_info = ensure_wasm_vouch_rt_link_info(target_dir_hint)?;
+
+    if let Some(parent) = out_wasm.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| RustCompileError::Io(format!("creating {}: {e}", parent.display())))?;
+    }
+
+    let temp_dir = TempDirGuard::new("vouch_codegen_wasm")?;
+    let src_path = temp_dir.path().join("vouch_gen_wasm.rs");
+    std::fs::write(&src_path, wasm_rust_source)
+        .map_err(|e| RustCompileError::Io(format!("writing {}: {e}", src_path.display())))?;
+
+    let mut cmd = Command::new("rustc");
+    cmd.arg("--target")
+        .arg("wasm32-unknown-unknown")
+        .arg("--crate-type")
+        .arg("cdylib")
+        .arg("--crate-name")
+        .arg("vouch_gen_wasm")
+        .arg("--edition")
+        .arg("2024")
+        .arg("-D")
+        .arg("warnings")
+        .arg("--extern")
+        .arg(format!("vouch_rt={}", link_info.rlib_path.display()));
+    for dir in &link_info.dep_dirs {
+        cmd.arg("-L").arg(format!("dependency={}", dir.display()));
+    }
+    let output = cmd
+        .arg(&src_path)
+        .arg("-o")
+        .arg(out_wasm)
+        .output()
+        .map_err(|e| RustCompileError::Io(format!("spawning rustc for wasm32: {e}")))?;
+
+    if !output.status.success() {
+        return Err(RustCompileError::CompileFailed {
+            stage: "wasm32 cdylib compilation".to_string(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            exit_code: output.status.code(),
+        });
+    }
+
+    let wasm_bytes = std::fs::read(out_wasm)
+        .map_err(|e| RustCompileError::Io(format!("reading {}: {e}", out_wasm.display())))?;
+    inspect_wasm_binary(&wasm_bytes).map_err(|err| RustCompileError::CompileFailed {
+        stage: "wasm binary inspection".to_string(),
+        stderr: err,
+        exit_code: None,
+    })
 }
 
 /// Captured result of running a compiled generated-Rust test harness.
@@ -398,6 +921,159 @@ fn find_newest_vouch_rt_in_dir(dir: &Path) -> Option<PathBuf> {
     matches.into_iter().next().map(|(_, p)| p)
 }
 
+static WASM_RT_BUILD_LOCK: Mutex<()> = Mutex::new(());
+
+fn find_workspace_root() -> Option<PathBuf> {
+    for root in [
+        option_env!("CARGO_MANIFEST_DIR").map(PathBuf::from),
+        std::env::current_dir().ok(),
+        std::env::current_exe().ok(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for anc in root.ancestors() {
+            if anc.join("Cargo.toml").is_file()
+                && anc
+                    .join("crates")
+                    .join("vouch-rt")
+                    .join("Cargo.toml")
+                    .is_file()
+            {
+                return Some(anc.to_path_buf());
+            }
+        }
+    }
+    None
+}
+
+fn find_wasm_vouch_rt_link_info(
+    target_dir_hint: Option<&Path>,
+) -> Result<VouchRtLinkInfo, RustCompileError> {
+    let mut profile_dirs: Vec<PathBuf> = Vec::new();
+    let mut flat_deps_dirs: Vec<PathBuf> = Vec::new();
+
+    let mut push_target_base = |base: &Path| {
+        for sub in [
+            base.join("wasm32-unknown-unknown").join("debug"),
+            base.join("wasm32-unknown-unknown").join("release"),
+            base.join("debug"),
+            base.join("release"),
+            base.to_path_buf(),
+        ] {
+            if sub.is_dir() {
+                let deps = sub.join("deps");
+                if !flat_deps_dirs.contains(&deps) {
+                    flat_deps_dirs.push(deps);
+                }
+                if !profile_dirs.contains(&sub) {
+                    profile_dirs.push(sub);
+                }
+            }
+        }
+    };
+
+    if let Some(hint) = target_dir_hint {
+        push_target_base(hint);
+    } else {
+        if let Ok(td) = std::env::var("CARGO_TARGET_DIR") {
+            push_target_base(Path::new(&td));
+        }
+        if let Some(ws) = find_workspace_root() {
+            push_target_base(&ws.join("target"));
+        }
+        for root in [
+            option_env!("CARGO_MANIFEST_DIR").map(PathBuf::from),
+            std::env::current_dir().ok(),
+            std::env::current_exe().ok(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            for anc in root.ancestors() {
+                let td = anc.join("target");
+                if td.is_dir() {
+                    push_target_base(&td);
+                }
+            }
+        }
+    }
+
+    for dir in &flat_deps_dirs {
+        if let Some(rlib) = find_newest_vouch_rt_in_dir(dir) {
+            return Ok(VouchRtLinkInfo {
+                rlib_path: rlib,
+                dep_dirs: vec![dir.clone()],
+            });
+        }
+    }
+
+    for prof_dir in &profile_dirs {
+        let build_dir = prof_dir.join("build");
+        if let Some(info) = find_vouch_rt_in_build_dir(&build_dir) {
+            return Ok(info);
+        }
+    }
+
+    let mut searched = flat_deps_dirs;
+    for pd in profile_dirs {
+        let bd = pd.join("build");
+        if !searched.contains(&bd) {
+            searched.push(bd);
+        }
+    }
+    Err(RustCompileError::VouchRtNotFound { searched })
+}
+
+fn ensure_wasm_vouch_rt_link_info(
+    target_dir_hint: Option<&Path>,
+) -> Result<VouchRtLinkInfo, RustCompileError> {
+    if let Ok(info) = find_wasm_vouch_rt_link_info(target_dir_hint) {
+        return Ok(info);
+    }
+
+    let _guard = WASM_RT_BUILD_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Ok(info) = find_wasm_vouch_rt_link_info(target_dir_hint) {
+        return Ok(info);
+    }
+
+    let ws_root = find_workspace_root().ok_or_else(|| RustCompileError::CompileFailed {
+        stage: "wasm32 vouch-rt build".to_string(),
+        stderr: "could not locate vouch workspace Cargo.toml to build vouch-rt for wasm32-unknown-unknown".to_string(),
+        exit_code: None,
+    })?;
+
+    let cargo_bin = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let mut cmd = Command::new(cargo_bin);
+    cmd.arg("build")
+        .arg("--locked")
+        .arg("--target")
+        .arg("wasm32-unknown-unknown")
+        .arg("-p")
+        .arg("vouch-rt")
+        .arg("--manifest-path")
+        .arg(ws_root.join("Cargo.toml"));
+    if let Some(hint) = target_dir_hint {
+        cmd.arg("--target-dir").arg(hint);
+    }
+
+    let build_out = cmd.output().map_err(|e| {
+        RustCompileError::Io(format!("spawning cargo build for wasm32 vouch-rt: {e}"))
+    })?;
+
+    if !build_out.status.success() {
+        return Err(RustCompileError::CompileFailed {
+            stage: "wasm32 vouch-rt build".to_string(),
+            stderr: String::from_utf8_lossy(&build_out.stderr).into_owned(),
+            exit_code: build_out.status.code(),
+        });
+    }
+
+    find_wasm_vouch_rt_link_info(target_dir_hint)
+}
+
 struct TempDirGuard {
     path: PathBuf,
 }
@@ -558,6 +1234,10 @@ impl<'a> RustEmitter<'a> {
             "#![allow(unused_imports, unused_variables, unused_mut, unused_parens, dead_code, unreachable_code, non_snake_case)]\n\n",
         );
         self.out.push_str("extern crate alloc;\n\n");
+        self.emit_core_items();
+    }
+
+    fn emit_core_items(&mut self) {
         self.out.push_str("use alloc::vec;\n");
         self.out.push_str("use alloc::vec::Vec;\n");
         self.out.push_str("use vouch_rt::*;\n");

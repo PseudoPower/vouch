@@ -1,0 +1,83 @@
+schema = "vouch-certs-lock-v1"
+vcl_version = "vcl-k2-v2"
+
+[[entries]]
+kind = "vpf"
+proof_path = "proofs/all_laws.vpf"
+proof_sha256 = "410b8d0aef5c6fc5a58b92bf74845cb1bf9827d8df56083e1c655e773a1a8b25"
+vcl_version = "vcl-k2-v2"
+theorem_id = "settle_model::conservation"
+property_kind = "ContractLaw"
+obligation_id = "law:settle/conservation@settle_model"
+obligation_digest = "4eeb8fa3a2f321fd905bb7ae9438c7a72d05bbfadc4798568502df90473ceb73"
+target_name = "settle_model"
+target_digest = "5b029ac7858a0fc24544320b81fa74704c6378a47dd17ad2b3d9bb2301408db2"
+env_digest = "a4473fa3b2e4d9fc8907679bd12da539cf60f8df67eb4ef92a92c6170f8a3a0b"
+proof_digest = "fbe3c0c53fc52acd853c65098425dc849c2f5c93fa1e817710295ba54dcca9fa"
+proved_proposition = "(forall before: Map<u64, Int>. (forall txs: List<Struct#0>. (nonnegative(before) ==> (match settle_model(before, txs) { Outcome::Commit(p$200464) => (list_sum(map_values_list(p$200464)) == list_sum(map_values_list(before))), Outcome::Reject => true }))))"
+proof_source = "vpf"
+assumptions = [
+    "SIR-to-VCL lowering faithfully preserves source program semantics",
+    "Frontend and SIR-to-VCL lowering faithfully translate source contract/law obligation into VCL goal",
+]
+
+[[entries]]
+kind = "vpf"
+proof_path = "proofs/all_laws.vpf"
+proof_sha256 = "410b8d0aef5c6fc5a58b92bf74845cb1bf9827d8df56083e1c655e773a1a8b25"
+vcl_version = "vcl-k2-v2"
+theorem_id = "settle_model::empty_batch"
+property_kind = "ContractLaw"
+obligation_id = "law:settle/empty_batch@settle_model"
+obligation_digest = "5b4e848d7f0311fe838520d1ea4e245d392878cdc879290fb400b115fed584f3"
+target_name = "settle_model"
+target_digest = "5b029ac7858a0fc24544320b81fa74704c6378a47dd17ad2b3d9bb2301408db2"
+env_digest = "a4473fa3b2e4d9fc8907679bd12da539cf60f8df67eb4ef92a92c6170f8a3a0b"
+proof_digest = "fbe3c0c53fc52acd853c65098425dc849c2f5c93fa1e817710295ba54dcca9fa"
+proved_proposition = "(forall l: Map<u64, Int>. (nonnegative(l) ==> (settle_model(l, []) == Outcome::Commit(l))))"
+proof_source = "vpf"
+assumptions = [
+    "SIR-to-VCL lowering faithfully preserves source program semantics",
+    "Frontend and SIR-to-VCL lowering faithfully translate source contract/law obligation into VCL goal",
+]
+
+[[entries]]
+kind = "vpf"
+proof_path = "proofs/all_laws.vpf"
+proof_sha256 = "410b8d0aef5c6fc5a58b92bf74845cb1bf9827d8df56083e1c655e773a1a8b25"
+vcl_version = "vcl-k2-v2"
+theorem_id = "settle_model::split_two"
+property_kind = "ContractLaw"
+obligation_id = "law:settle/split_two@settle_model"
+obligation_digest = "e093f969d5f482a111dcd78b3ef6f9540ed9a40697d4c975b0cc57b5b796e6c5"
+target_name = "settle_model"
+target_digest = "5b029ac7858a0fc24544320b81fa74704c6378a47dd17ad2b3d9bb2301408db2"
+env_digest = "a4473fa3b2e4d9fc8907679bd12da539cf60f8df67eb4ef92a92c6170f8a3a0b"
+proof_digest = "fbe3c0c53fc52acd853c65098425dc849c2f5c93fa1e817710295ba54dcca9fa"
+proved_proposition = "(forall l: Map<u64, Int>. (forall a: u64. (forall b: u64. (nonnegative(l) ==> ((if (if (a != b) then map_contains(l, a) else false) then map_contains(l, b) else false) ==> (settle_model(l, [Transfer(a, b, 2)]) == settle_model(l, [Transfer(a, b, 1), Transfer(a, b, 1)])))))))"
+proof_source = "vpf"
+assumptions = [
+    "SIR-to-VCL lowering faithfully preserves source program semantics",
+    "Frontend and SIR-to-VCL lowering faithfully translate source contract/law obligation into VCL goal",
+]
+
+[[entries]]
+kind = "vpf"
+proof_path = "proofs/all_laws.vpf"
+proof_sha256 = "410b8d0aef5c6fc5a58b92bf74845cb1bf9827d8df56083e1c655e773a1a8b25"
+vcl_version = "vcl-k2-v2"
+theorem_id = "settle_model::swap_neighbors"
+property_kind = "ContractLaw"
+obligation_id = "law:settle/swap_neighbors@settle_model"
+obligation_digest = "3c07afc42152538339d340e8e49f88cc1beb375dabe6464cc165702563b8c77b"
+target_name = "settle_model"
+target_digest = "5b029ac7858a0fc24544320b81fa74704c6378a47dd17ad2b3d9bb2301408db2"
+env_digest = "a4473fa3b2e4d9fc8907679bd12da539cf60f8df67eb4ef92a92c6170f8a3a0b"
+proof_digest = "fbe3c0c53fc52acd853c65098425dc849c2f5c93fa1e817710295ba54dcca9fa"
+proved_proposition = "(forall l: Map<u64, Int>. (forall prefix: List<Struct#0>. (forall a: Struct#0. (forall b: Struct#0. (forall suffix: List<Struct#0>. (nonnegative(l) ==> (settle_model(l, ((prefix ++ [a, b]) ++ suffix)) == settle_model(l, ((prefix ++ [b, a]) ++ suffix)))))))))"
+proof_source = "vpf"
+assumptions = [
+    "SIR-to-VCL lowering faithfully preserves source program semantics",
+    "Frontend and SIR-to-VCL lowering faithfully translate source contract/law obligation into VCL goal",
+]
+

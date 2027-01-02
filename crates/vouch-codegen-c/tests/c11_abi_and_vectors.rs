@@ -842,3 +842,204 @@ fn fail_closed_int_out_of_range_cyclic_layout_and_invalid_prefix() {
         C11ExportError::CyclicValueLayout { .. }
     ));
 }
+
+fn compile_and_run_c11_cartos_strict(dir: &Scratch, c_source: &str) -> String {
+    let c_path = dir.path("strict_driver.c");
+    let bin_path = dir.path("strict_driver_bin");
+    fs::write(&c_path, c_source).unwrap();
+
+    let cc_out = Command::new("cc")
+        .arg("-std=c11")
+        .arg("-Wall")
+        .arg("-Wextra")
+        .arg("-Werror")
+        .arg("-Wpedantic")
+        .arg("-Wshadow")
+        .arg("-Wconversion")
+        .arg("-Wframe-larger-than=512")
+        .arg("-I")
+        .arg(&dir.0)
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("failed to execute `cc`");
+    assert!(
+        cc_out.status.success(),
+        "C11 CartOS strict compilation failed:\nstdout={}\nstderr={}\nsource=\n{}",
+        String::from_utf8_lossy(&cc_out.stdout),
+        String::from_utf8_lossy(&cc_out.stderr),
+        c_source
+    );
+
+    let run_out = Command::new(&bin_path)
+        .output()
+        .expect("failed to execute compiled C11 binary");
+    assert!(
+        run_out.status.success(),
+        "C11 strict test binary exited with {:?}:\nstdout={}\nstderr={}",
+        run_out.status.code(),
+        String::from_utf8_lossy(&run_out.stdout),
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    String::from_utf8(run_out.stdout).unwrap()
+}
+
+#[test]
+fn cartos_strict_c11_flags_shadow_conversion_and_frame_size() {
+    let src = r#"
+pub total fn is_pos_u64(x: u64) -> bool {
+    x > 0u64
+}
+
+pub type PosU64 = Checked<u64, is_pos_u64>
+
+pub struct Item {
+    id: PosU64,
+    ok: bool,
+    tag: Int,
+}
+
+pub enum Msg {
+    Empty,
+    Batch((Option<Int>, List<List<Item>>, Map<u64, Item>)),
+}
+
+pub total fn process_msg(
+    a: Item,
+    b: Msg,
+    i: u64,
+    tc: Option<Int>,
+    actual: (),
+) -> Msg {
+    let _ = a;
+    let _ = i;
+    let _ = tc;
+    let _ = actual;
+    b
+}
+"#;
+
+    let (_sm, res) = compile_single("strict_cartos.vch", src);
+    let module = res.expect("strict_cartos.vch must compile");
+    let prefix = validate_prefix("cart").unwrap();
+    let fn_decl = module.find_function("process_msg").unwrap();
+
+    let item_struct = module.find_struct("Item").unwrap();
+    let msg_enum = module.find_enum("Msg").unwrap();
+    let pos_fn = module.find_function("is_pos_u64").unwrap();
+
+    let mk_item = |id_u64: u64, ok: bool, tag: i64| SirValue::Struct {
+        id: item_struct.id,
+        name: "Item".to_string(),
+        fields: vec![
+            (
+                "id".to_string(),
+                SirValue::Checked {
+                    pred_id: pos_fn.id,
+                    pred_name: "is_pos_u64".to_string(),
+                    value: Box::new(SirValue::U64(id_u64)),
+                },
+            ),
+            ("ok".to_string(), SirValue::Bool(ok)),
+            ("tag".to_string(), SirValue::Int(BigInt::from(tag))),
+        ],
+    };
+
+    let item0 = mk_item(1, true, -5);
+    let item1 = mk_item(7, false, 99);
+    let mut item_map = BTreeMap::new();
+    item_map.insert(SirValue::U64(10), item0.clone());
+    item_map.insert(SirValue::U64(20), item1.clone());
+
+    let msg_batch = SirValue::Enum {
+        id: msg_enum.id,
+        enum_name: "Msg".to_string(),
+        variant_idx: 1,
+        variant_name: "Batch".to_string(),
+        payload: Some(Box::new(SirValue::Tuple(vec![
+            SirValue::Option(Some(Box::new(SirValue::Int(BigInt::from(-123))))),
+            SirValue::List(vec![
+                SirValue::List(vec![item0.clone()]),
+                SirValue::List(vec![]),
+            ]),
+            SirValue::Map(item_map),
+        ]))),
+    };
+    let msg_empty = SirValue::Enum {
+        id: msg_enum.id,
+        enum_name: "Msg".to_string(),
+        variant_idx: 0,
+        variant_name: "Empty".to_string(),
+        payload: None,
+    };
+
+    let cases = vec![
+        C11OracleCase {
+            name: "batch_case".to_string(),
+            kind: C11CaseKind::DecisionExact,
+            inputs: vec![
+                item0,
+                msg_batch.clone(),
+                SirValue::U64(42),
+                SirValue::Option(Some(Box::new(SirValue::Int(BigInt::from(1))))),
+                SirValue::Tuple(vec![]),
+            ],
+            expected: Some(msg_batch),
+        },
+        C11OracleCase {
+            name: "empty_case".to_string(),
+            kind: C11CaseKind::SampledOracle,
+            inputs: vec![
+                item1,
+                msg_empty.clone(),
+                SirValue::U64(0),
+                SirValue::Option(None),
+                SirValue::Tuple(vec![]),
+            ],
+            expected: Some(msg_empty),
+        },
+    ];
+
+    let header = emit_c11_oracle_header(
+        &module,
+        &prefix,
+        "process_msg",
+        &fn_decl.semantic_digest,
+        &fn_decl.params,
+        &fn_decl.ret_ty,
+        &cases,
+    )
+    .expect("strict header emission must succeed");
+
+    let dir = Scratch::new("cartos_strict");
+    fs::write(dir.path("strict.h"), &header).unwrap();
+
+    // Declare file-scope globals named `a`, `b`, `i`, `tc`, `actual` before including the header
+    // to prove `-Wshadow` never fires on any generated inline helper or loop index.
+    let driver = r#"
+static int a = 1;
+static int b = 2;
+static int i = 3;
+static int tc = 4;
+static int actual = 5;
+
+#include "strict.h"
+#include <assert.h>
+#include <stdio.h>
+
+int main(void) {
+    assert(a + b + i + tc + actual == 15);
+    assert(CART_PROCESS_MSG_CASE_COUNT == 2u);
+    assert(cart_process_msg_check_output(&cart_process_msg_cases[0], &cart_process_msg_cases[0].input.b));
+    assert(cart_process_msg_check_output(&cart_process_msg_cases[1], &cart_process_msg_cases[1].input.b));
+    assert(!cart_process_msg_check_output(&cart_process_msg_cases[0], &cart_process_msg_cases[1].input.b));
+    assert(cart_eq_unit(&cart_process_msg_cases[0].input.actual, &cart_process_msg_cases[1].input.actual));
+    printf("CARTOS_STRICT_C11_OK\n");
+    return 0;
+}
+"#;
+
+    let stdout = compile_and_run_c11_cartos_strict(&dir, driver);
+    assert!(stdout.contains("CARTOS_STRICT_C11_OK"));
+}

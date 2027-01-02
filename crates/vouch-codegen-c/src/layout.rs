@@ -551,10 +551,13 @@ impl C11LayoutRegistry {
             let _ = writeln!(out, "typedef struct {{ uint8_t _unit; }} {p_lo}_unit_t;");
             let _ = writeln!(
                 out,
-                "VOUCH_C11_UNUSED static inline bool {p_lo}_eq_unit(const {p_lo}_unit_t *a, const {p_lo}_unit_t *b) {{"
+                "VOUCH_C11_UNUSED static inline bool {p_lo}_eq_unit(const {p_lo}_unit_t *_vouch_a, const {p_lo}_unit_t *_vouch_b) {{"
             );
-            let _ = writeln!(out, "    if (a == b) {{ return true; }}");
-            let _ = writeln!(out, "    if (a == NULL || b == NULL) {{ return false; }}");
+            let _ = writeln!(out, "    if (_vouch_a == _vouch_b) {{ return true; }}");
+            let _ = writeln!(
+                out,
+                "    if (_vouch_a == NULL || _vouch_b == NULL) {{ return false; }}"
+            );
             let _ = writeln!(out, "    return true;");
             let _ = writeln!(out, "}}");
             let _ = writeln!(out, "#endif\n");
@@ -617,7 +620,7 @@ impl C11LayoutRegistry {
                 let _ = writeln!(out, "#define {p_up}_EQ_FWD_{guard}_DEFINED");
                 let _ = writeln!(
                     out,
-                    "VOUCH_C11_UNUSED static inline bool {eq_name}(const {c_ty} *a, const {c_ty} *b);",
+                    "VOUCH_C11_UNUSED static inline bool {eq_name}(const {c_ty} *_vouch_a, const {c_ty} *_vouch_b);",
                     c_ty = info.c_type
                 );
                 let _ = writeln!(out, "#endif");
@@ -759,55 +762,81 @@ impl C11LayoutRegistry {
     ) {
         let _ = writeln!(
             out,
-            "VOUCH_C11_UNUSED static inline bool {eq_name}(const {c_ty} *a, const {c_ty} *b) {{",
+            "VOUCH_C11_UNUSED static inline bool {eq_name}(const {c_ty} *_vouch_a, const {c_ty} *_vouch_b) {{",
             c_ty = info.c_type
         );
-        let _ = writeln!(out, "    if (a == b) {{ return true; }}");
-        let _ = writeln!(out, "    if (a == NULL || b == NULL) {{ return false; }}");
+        let _ = writeln!(out, "    if (_vouch_a == _vouch_b) {{ return true; }}");
+        let _ = writeln!(
+            out,
+            "    if (_vouch_a == NULL || _vouch_b == NULL) {{ return false; }}"
+        );
 
         match node {
             LayoutNode::Type(ValType::Tuple(ts)) => {
                 for (idx, t) in ts.iter().enumerate() {
-                    let cmp = self.field_eq_expr(t, &format!("a->f{idx}"), &format!("b->f{idx}"));
+                    let cmp = self.field_eq_expr(
+                        t,
+                        &format!("_vouch_a->f{idx}"),
+                        &format!("_vouch_b->f{idx}"),
+                    );
                     let _ = writeln!(out, "    if (!({cmp})) {{ return false; }}");
                 }
                 let _ = writeln!(out, "    return true;");
             }
             LayoutNode::Type(ValType::Option(inner)) => {
-                let _ = writeln!(out, "    if (a->is_some != b->is_some) {{ return false; }}");
-                let _ = writeln!(out, "    if (!a->is_some) {{ return true; }}");
-                let cmp = self.field_eq_expr(inner, "a->value", "b->value");
+                let _ = writeln!(
+                    out,
+                    "    if (_vouch_a->is_some != _vouch_b->is_some) {{ return false; }}"
+                );
+                let _ = writeln!(out, "    if (!_vouch_a->is_some) {{ return true; }}");
+                let cmp = self.field_eq_expr(inner, "_vouch_a->value", "_vouch_b->value");
                 let _ = writeln!(out, "    return {cmp};");
             }
             LayoutNode::Type(ValType::List(elem)) => {
-                let _ = writeln!(out, "    if (a->len != b->len) {{ return false; }}");
-                let _ = writeln!(out, "    for (size_t i = 0u; i < a->len; ++i) {{");
-                let cmp = self.field_eq_expr(elem, "a->data[i]", "b->data[i]");
+                let _ = writeln!(
+                    out,
+                    "    if (_vouch_a->len != _vouch_b->len) {{ return false; }}"
+                );
+                let _ = writeln!(
+                    out,
+                    "    for (size_t _vouch_i = (size_t)0u; _vouch_i < _vouch_a->len; ++_vouch_i) {{"
+                );
+                let cmp = self.field_eq_expr(
+                    elem,
+                    "_vouch_a->data[_vouch_i]",
+                    "_vouch_b->data[_vouch_i]",
+                );
                 let _ = writeln!(out, "        if (!({cmp})) {{ return false; }}");
                 let _ = writeln!(out, "    }}");
                 let _ = writeln!(out, "    return true;");
             }
             LayoutNode::MapEntry(k, v) => {
-                let kcmp = self.field_eq_expr(k, "a->key", "b->key");
-                let vcmp = self.field_eq_expr(v, "a->value", "b->value");
-                let _ = writeln!(out, "    return ({kcmp}) && ({vcmp});");
+                let kcmp = self.field_eq_expr(k, "_vouch_a->key", "_vouch_b->key");
+                let vcmp = self.field_eq_expr(v, "_vouch_a->value", "_vouch_b->value");
+                let _ = writeln!(out, "    return (bool)(({kcmp}) && ({vcmp}));");
             }
             LayoutNode::Type(ValType::Map(k, v)) => {
                 let entry_eq = self.types[&LayoutNode::MapEntry(k.clone(), v.clone())]
                     .eq_fn
                     .as_deref()
                     .expect("entry eq fn");
-                let _ = writeln!(out, "    if (a->len != b->len) {{ return false; }}");
-                let _ = writeln!(out, "    for (size_t i = 0u; i < a->len; ++i) {{");
                 let _ = writeln!(
                     out,
-                    "        if (!{entry_eq}(&a->entries[i], &b->entries[i])) {{ return false; }}"
+                    "    if (_vouch_a->len != _vouch_b->len) {{ return false; }}"
+                );
+                let _ = writeln!(
+                    out,
+                    "    for (size_t _vouch_i = (size_t)0u; _vouch_i < _vouch_a->len; ++_vouch_i) {{"
+                );
+                let _ = writeln!(
+                    out,
+                    "        if (!{entry_eq}(&_vouch_a->entries[_vouch_i], &_vouch_b->entries[_vouch_i])) {{ return false; }}"
                 );
                 let _ = writeln!(out, "    }}");
                 let _ = writeln!(out, "    return true;");
             }
             LayoutNode::Type(ValType::Checked { inner, .. }) => {
-                let cmp = self.field_eq_expr(inner, "a->value", "b->value");
+                let cmp = self.field_eq_expr(inner, "_vouch_a->value", "_vouch_b->value");
                 let _ = writeln!(out, "    return {cmp};");
             }
             LayoutNode::Type(ValType::Struct(sid, _)) => {
@@ -817,8 +846,8 @@ impl C11LayoutRegistry {
                     for ((_, fty), c_fname) in sdecl.fields.iter().zip(&sinfo.c_fields) {
                         let cmp = self.field_eq_expr(
                             fty,
-                            &format!("a->{c_fname}"),
-                            &format!("b->{c_fname}"),
+                            &format!("_vouch_a->{c_fname}"),
+                            &format!("_vouch_b->{c_fname}"),
                         );
                         let _ = writeln!(out, "    if (!({cmp})) {{ return false; }}");
                     }
@@ -828,18 +857,21 @@ impl C11LayoutRegistry {
             LayoutNode::Type(ValType::Enum(eid, _)) => {
                 let edecl = module.enum_decl(*eid).expect("validated enum");
                 let einfo = &self.enums[eid];
-                let _ = writeln!(out, "    if (a->tag != b->tag) {{ return false; }}");
+                let _ = writeln!(
+                    out,
+                    "    if (_vouch_a->tag != _vouch_b->tag) {{ return false; }}"
+                );
                 if !einfo.has_payload {
                     let _ = writeln!(out, "    return true;");
                 } else {
-                    let _ = writeln!(out, "    switch (a->tag) {{");
+                    let _ = writeln!(out, "    switch (_vouch_a->tag) {{");
                     for (idx, (_, pty_opt)) in edecl.variants.iter().enumerate() {
                         let tag_const = &einfo.tag_consts[idx];
                         if let (Some(pty), Some(mem)) = (pty_opt, &einfo.union_members[idx]) {
                             let cmp = self.field_eq_expr(
                                 pty,
-                                &format!("a->data.{mem}"),
-                                &format!("b->data.{mem}"),
+                                &format!("_vouch_a->data.{mem}"),
+                                &format!("_vouch_b->data.{mem}"),
                             );
                             let _ = writeln!(out, "    case {tag_const}: return {cmp};");
                         } else {
@@ -851,7 +883,7 @@ impl C11LayoutRegistry {
                 }
             }
             LayoutNode::Type(ValType::Bool | ValType::Int | ValType::U64) => {
-                let _ = writeln!(out, "    return *a == *b;");
+                let _ = writeln!(out, "    return (bool)(*_vouch_a == *_vouch_b);");
             }
         }
         let _ = writeln!(out, "}}");
@@ -859,7 +891,9 @@ impl C11LayoutRegistry {
 
     pub fn field_eq_expr(&self, ty: &ValType, lhs_lval: &str, rhs_lval: &str) -> String {
         match ty {
-            ValType::Bool | ValType::Int | ValType::U64 => format!("{lhs_lval} == {rhs_lval}"),
+            ValType::Bool | ValType::Int | ValType::U64 => {
+                format!("(bool)(({lhs_lval}) == ({rhs_lval}))")
+            }
             _ => {
                 let eq = self.eq_fn(ty).expect("compound eq helper");
                 format!("{eq}(&({lhs_lval}), &({rhs_lval}))")

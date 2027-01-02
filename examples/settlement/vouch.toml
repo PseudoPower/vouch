@@ -1,0 +1,59 @@
+[project]
+name = "settlement"
+files = ["v1.vch", "fast.vch"]
+decisions = "decisions"
+certs_lock = "vouch.certs.lock"
+
+[layout]
+specs = ["v1.vch"]
+src = ["fast.vch"]
+proofs = ["proofs/all_laws.vpf"]
+
+[assumptions]
+allowed = []
+
+[[proofs]]
+kind = "vpf"
+path = "proofs/all_laws.vpf"
+target = "settle_model"
+
+[[gates]]
+target = "settle_model"
+property = "law:conservation"
+allow_evidence = ["Proved"]
+
+[[gates]]
+target = "settle_model"
+property = "law:empty_batch"
+allow_evidence = ["Proved"]
+
+[[gates]]
+target = "settle_model"
+property = "law:swap_neighbors"
+allow_evidence = ["Proved"]
+
+[[gates]]
+target = "settle_model"
+property = "law:split_two"
+allow_evidence = ["Proved"]
+
+[[gates]]
+target = "settle_model"
+property = "decisions"
+allow_evidence = ["ProvedClosed"]
+
+[[gates]]
+target = "settle_batch"
+property = "decisions"
+allow_evidence = ["ProvedClosed"]
+
+[[gates]]
+target = "settle_model"
+property = "resource_bound"
+allow_evidence = ["UnknownAllowed"]
+
+[[gates]]
+target = "settle_model"
+property = "resource_bound"
+allow_evidence = ["Proved"]
+required = false
