@@ -578,6 +578,7 @@ pub enum VirBackendTarget {
     Rust,
     Wasm,
     C11Oracle,
+    C11,
 }
 
 /// Scalar wire representation at the raw `wasm32-unknown-unknown` C-ABI boundary.
@@ -637,7 +638,10 @@ pub fn check_backend_boundary(
     let vir_version = module.vir_version.clone();
     let vir_digest = module.digest();
     let int_reprs = collect_module_int_reprs(module);
-    let has_bool = module_uses_bool(module);
+    let has_bool = match target {
+        VirBackendTarget::C11 => module_uses_bool_anywhere(module),
+        _ => module_uses_bool(module),
+    };
 
     let execution_dependencies = match target {
         VirBackendTarget::Rust => vec![
@@ -658,6 +662,21 @@ pub fn check_backend_boundary(
             "vouch-codegen-c (vouch-c11-abi-v1)".to_string(),
             "ISO C11 compiler (-std=c11, <stdbool.h>, <stddef.h>, <stdint.h>)".to_string(),
         ],
+        VirBackendTarget::C11 => {
+            let mut deps = vec![
+                format!("vouch-vir ({vir_version})"),
+                "vouch-codegen-c (Route B v0, vouch-c11-abi-v1)".to_string(),
+                "ISO C11 compiler (-std=c11, <stdbool.h>, <stddef.h>, <stdint.h>, <stdlib.h> / VOUCH_C11_TRAP)"
+                    .to_string(),
+            ];
+            if module_uses_checked(module) {
+                deps.push(
+                    "C11 Checked<T, P> encapsulation: struct `.value` is readable in C11; external C callers must construct Checked values via `<prefix>_<checked>_check(...)` rather than raw struct literals"
+                        .to_string(),
+                );
+            }
+            deps
+        }
     };
 
     let integer_representation_notes = build_int_repr_notes(target, &int_reprs, has_bool);
@@ -769,6 +788,9 @@ pub fn check_backend_boundary(
                 }
             }
         }
+        VirBackendTarget::C11 => {
+            collect_c11_route_b_non_abi_items(module, &mut non_abi_items);
+        }
     }
 
     VirBackendBoundaryReport {
@@ -877,6 +899,39 @@ fn build_int_repr_notes(
             if reprs.contains(&VirIntRepr::CheckedI128) {
                 notes.push(
                     "CheckedI128 (`i128`): no `vouch-c11-abi-v1` representation (cannot be emitted as `int64_t`/`uint64_t`)."
+                        .to_string(),
+                );
+            }
+        }
+        VirBackendTarget::C11 => {
+            notes.push(
+                "Route B v0 calling convention: scalars (`()`, `bool`, `u64`, `Checked<Scalar, P>`) pass by value; composite values (`Struct`, `Enum`, `Tuple`, `Option`, `Checked<Composite, P>`) pass by non-null `const T *`; all return values pass by value."
+                    .to_string(),
+            );
+            if reprs.contains(&VirIntRepr::CheckedU64) {
+                notes.push(
+                    "CheckedU64 (`u64`): lowered to C11 `uint64_t` with portable explicit checked arithmetic (`<prefix>_u64_checked_*`); overflow or division/remainder by zero invokes `VOUCH_C11_TRAP()` (default `abort()`)."
+                        .to_string(),
+                );
+            }
+            if has_bool {
+                notes.push("Bool (`bool`): lowered to `<stdbool.h>` `bool`.".to_string());
+            }
+            if reprs.contains(&VirIntRepr::BigInt) {
+                notes.push(
+                    "BigInt (`Int`): fail-closed rejected in Route B v0 (zero-heap ISO C11 has no arbitrary-precision integer)."
+                        .to_string(),
+                );
+            }
+            if reprs.contains(&VirIntRepr::CheckedI64) {
+                notes.push(
+                    "CheckedI64 (`i64`): fail-closed rejected in Route B v0 (deferred to v1)."
+                        .to_string(),
+                );
+            }
+            if reprs.contains(&VirIntRepr::CheckedI128) {
+                notes.push(
+                    "CheckedI128 (`i128`): fail-closed rejected in Route B v0 (no portable ISO C11 128-bit integer)."
                         .to_string(),
                 );
             }
@@ -1411,6 +1466,760 @@ fn type_uses_bool(ty: &VirType) -> bool {
         VirType::Option(inner) | VirType::List(inner) => type_uses_bool(inner),
         VirType::Map(k, v) => type_uses_bool(k) || type_uses_bool(v),
         _ => false,
+    }
+}
+
+fn module_uses_bool_anywhere(module: &VirModule) -> bool {
+    if module_uses_bool(module) {
+        return true;
+    }
+    if module
+        .structs
+        .iter()
+        .any(|s| s.fields.iter().any(|(_, t)| type_uses_bool(t)))
+    {
+        return true;
+    }
+    if module.enums.iter().any(|e| {
+        e.variants
+            .iter()
+            .any(|(_, p)| p.as_ref().is_some_and(type_uses_bool))
+    }) {
+        return true;
+    }
+    module.functions.iter().any(|f| expr_uses_bool(&f.body))
+}
+
+fn pattern_uses_bool(pat: &VirPattern) -> bool {
+    match pat {
+        VirPattern::BoolLit(_) => true,
+        VirPattern::Tuple(ps) => ps.iter().any(pattern_uses_bool),
+        VirPattern::OptionSome(inner) => pattern_uses_bool(inner),
+        VirPattern::EnumVariant { payload, .. } => {
+            payload.as_deref().is_some_and(pattern_uses_bool)
+        }
+        _ => false,
+    }
+}
+
+fn stmt_uses_bool(stmt: &VirStmt) -> bool {
+    match stmt {
+        VirStmt::Let { ty, value, .. } => type_uses_bool(ty) || expr_uses_bool(value),
+        VirStmt::Assign { value, .. } | VirStmt::Expr(value) => expr_uses_bool(value),
+        VirStmt::MapSet { key, val, .. } => expr_uses_bool(key) || expr_uses_bool(val),
+        VirStmt::MapRemove { key, .. } => expr_uses_bool(key),
+        VirStmt::ListPush { elem, .. } => expr_uses_bool(elem),
+        VirStmt::ForList {
+            elem_pat,
+            list,
+            body,
+        } => pattern_uses_bool(elem_pat) || expr_uses_bool(list) || body.iter().any(stmt_uses_bool),
+        VirStmt::ForMap {
+            key_pat,
+            val_pat,
+            map,
+            body,
+        } => {
+            pattern_uses_bool(key_pat)
+                || pattern_uses_bool(val_pat)
+                || expr_uses_bool(map)
+                || body.iter().any(stmt_uses_bool)
+        }
+        VirStmt::Break | VirStmt::Continue => false,
+    }
+}
+
+fn expr_uses_bool(expr: &VirExpr) -> bool {
+    match expr {
+        VirExpr::BoolLit(_) => true,
+        VirExpr::Unary {
+            op,
+            operand_ty,
+            expr,
+        } => matches!(op, VirUnaryOp::Not) || type_uses_bool(operand_ty) || expr_uses_bool(expr),
+        VirExpr::Binary {
+            op,
+            operand_ty,
+            lhs,
+            rhs,
+        } => {
+            matches!(
+                op,
+                VirBinOp::Eq
+                    | VirBinOp::Ne
+                    | VirBinOp::Lt
+                    | VirBinOp::Le
+                    | VirBinOp::Gt
+                    | VirBinOp::Ge
+                    | VirBinOp::And
+                    | VirBinOp::Or
+            ) || type_uses_bool(operand_ty)
+                || expr_uses_bool(lhs)
+                || expr_uses_bool(rhs)
+        }
+        VirExpr::TupleLit(items) => items.iter().any(expr_uses_bool),
+        VirExpr::TupleProj { tuple, .. } => expr_uses_bool(tuple),
+        VirExpr::OptionSome(inner)
+        | VirExpr::FieldAccess { base: inner, .. }
+        | VirExpr::Return(inner) => expr_uses_bool(inner),
+        VirExpr::OptionNone { elem_ty } => type_uses_bool(elem_ty),
+        VirExpr::ListLit { elem_ty, items } => {
+            type_uses_bool(elem_ty) || items.iter().any(expr_uses_bool)
+        }
+        VirExpr::MapLit {
+            key_ty,
+            val_ty,
+            entries,
+        } => {
+            type_uses_bool(key_ty)
+                || type_uses_bool(val_ty)
+                || entries
+                    .iter()
+                    .any(|(k, v)| expr_uses_bool(k) || expr_uses_bool(v))
+        }
+        VirExpr::StructLit { fields, .. } => fields.iter().any(|(_, v)| expr_uses_bool(v)),
+        VirExpr::EnumVariant { payload, .. } => payload.as_deref().is_some_and(expr_uses_bool),
+        VirExpr::Call { args, .. } => args.iter().any(|a| expr_uses_bool(&a.expr)),
+        VirExpr::If { .. } => true,
+        VirExpr::Match { scrutinee, arms } => {
+            expr_uses_bool(scrutinee)
+                || arms.iter().any(|arm| {
+                    pattern_uses_bool(&arm.pattern)
+                        || arm.guard.is_some()
+                        || expr_uses_bool(&arm.body)
+                })
+        }
+        VirExpr::Block { stmts, tail } => {
+            stmts.iter().any(stmt_uses_bool) || tail.as_deref().is_some_and(expr_uses_bool)
+        }
+        VirExpr::CheckedCheck { inner_ty, expr, .. }
+        | VirExpr::CheckedFromProved { inner_ty, expr, .. }
+        | VirExpr::CheckedValue { inner_ty, expr, .. } => {
+            type_uses_bool(inner_ty) || expr_uses_bool(expr)
+        }
+        _ => false,
+    }
+}
+
+fn module_uses_checked(module: &VirModule) -> bool {
+    if module
+        .structs
+        .iter()
+        .any(|s| s.fields.iter().any(|(_, t)| type_uses_checked(t)))
+    {
+        return true;
+    }
+    if module.enums.iter().any(|e| {
+        e.variants
+            .iter()
+            .any(|(_, p)| p.as_ref().is_some_and(type_uses_checked))
+    }) {
+        return true;
+    }
+    if module.functions.iter().any(|f| {
+        f.params.iter().any(|p| type_uses_checked(&p.ty))
+            || type_uses_checked(&f.ret_ty)
+            || expr_uses_checked(&f.body)
+    }) {
+        return true;
+    }
+    module.wrappers.iter().any(|w| {
+        w.params.iter().any(|p| type_uses_checked(&p.ty))
+            || type_uses_checked(&w.ret_ty)
+            || w.staged_params.iter().any(|sp| type_uses_checked(&sp.ty))
+    })
+}
+
+fn type_uses_checked(ty: &VirType) -> bool {
+    match ty {
+        VirType::Checked { .. } => true,
+        VirType::Tuple(ts) => ts.iter().any(type_uses_checked),
+        VirType::Option(inner) | VirType::List(inner) => type_uses_checked(inner),
+        VirType::Map(k, v) => type_uses_checked(k) || type_uses_checked(v),
+        _ => false,
+    }
+}
+
+fn stmt_uses_checked(stmt: &VirStmt) -> bool {
+    match stmt {
+        VirStmt::Let { ty, value, .. } => type_uses_checked(ty) || expr_uses_checked(value),
+        VirStmt::Assign { value, .. } | VirStmt::Expr(value) => expr_uses_checked(value),
+        VirStmt::MapSet { key, val, .. } => expr_uses_checked(key) || expr_uses_checked(val),
+        VirStmt::MapRemove { key, .. } => expr_uses_checked(key),
+        VirStmt::ListPush { elem, .. } => expr_uses_checked(elem),
+        VirStmt::ForList { list, body, .. } => {
+            expr_uses_checked(list) || body.iter().any(stmt_uses_checked)
+        }
+        VirStmt::ForMap { map, body, .. } => {
+            expr_uses_checked(map) || body.iter().any(stmt_uses_checked)
+        }
+        VirStmt::Break | VirStmt::Continue => false,
+    }
+}
+
+fn expr_uses_checked(expr: &VirExpr) -> bool {
+    match expr {
+        VirExpr::CheckedCheck { .. }
+        | VirExpr::CheckedFromProved { .. }
+        | VirExpr::CheckedValue { .. } => true,
+        VirExpr::Unary {
+            operand_ty, expr, ..
+        } => type_uses_checked(operand_ty) || expr_uses_checked(expr),
+        VirExpr::Binary {
+            operand_ty,
+            lhs,
+            rhs,
+            ..
+        } => type_uses_checked(operand_ty) || expr_uses_checked(lhs) || expr_uses_checked(rhs),
+        VirExpr::TupleLit(items) => items.iter().any(expr_uses_checked),
+        VirExpr::TupleProj { tuple, .. } => expr_uses_checked(tuple),
+        VirExpr::OptionSome(inner)
+        | VirExpr::FieldAccess { base: inner, .. }
+        | VirExpr::Return(inner) => expr_uses_checked(inner),
+        VirExpr::OptionNone { elem_ty } => type_uses_checked(elem_ty),
+        VirExpr::ListLit { elem_ty, items } => {
+            type_uses_checked(elem_ty) || items.iter().any(expr_uses_checked)
+        }
+        VirExpr::MapLit {
+            key_ty,
+            val_ty,
+            entries,
+        } => {
+            type_uses_checked(key_ty)
+                || type_uses_checked(val_ty)
+                || entries
+                    .iter()
+                    .any(|(k, v)| expr_uses_checked(k) || expr_uses_checked(v))
+        }
+        VirExpr::StructLit { fields, .. } => fields.iter().any(|(_, v)| expr_uses_checked(v)),
+        VirExpr::EnumVariant { payload, .. } => payload.as_deref().is_some_and(expr_uses_checked),
+        VirExpr::Call { args, .. } => args.iter().any(|a| expr_uses_checked(&a.expr)),
+        VirExpr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            expr_uses_checked(cond)
+                || expr_uses_checked(then_branch)
+                || else_branch.as_deref().is_some_and(expr_uses_checked)
+        }
+        VirExpr::Match { scrutinee, arms } => {
+            expr_uses_checked(scrutinee)
+                || arms.iter().any(|arm| {
+                    arm.guard.as_ref().is_some_and(expr_uses_checked)
+                        || expr_uses_checked(&arm.body)
+                })
+        }
+        VirExpr::Block { stmts, tail } => {
+            stmts.iter().any(stmt_uses_checked) || tail.as_deref().is_some_and(expr_uses_checked)
+        }
+        _ => false,
+    }
+}
+
+fn collect_c11_route_b_non_abi_items(module: &VirModule, out: &mut Vec<VirNonAbiItem>) {
+    let mut raw_to_wrapper: std::collections::BTreeMap<&str, &str> =
+        std::collections::BTreeMap::new();
+    let mut seen_raw_fns: BTreeSet<&str> = BTreeSet::new();
+
+    for w in &module.wrappers {
+        raw_to_wrapper.insert(w.raw_fn_name.as_str(), w.name.as_str());
+        out.push(VirNonAbiItem {
+            name: w.name.clone(),
+            reason: "@verify witness wrapper is unsupported in Route B v0 (deferred to v2)"
+                .to_string(),
+        });
+    }
+
+    for s in &module.structs {
+        let mut reasons = Vec::new();
+        let mut visited = BTreeSet::new();
+        visited.insert(format!("S:{}", s.name));
+        for (fname, fty) in &s.fields {
+            c11_route_b_type_reasons(
+                module,
+                fty,
+                &format!("field '{fname}'"),
+                &mut visited,
+                &mut reasons,
+            );
+        }
+        if !reasons.is_empty() {
+            out.push(VirNonAbiItem {
+                name: s.name.clone(),
+                reason: join_unique_reasons(reasons),
+            });
+        }
+    }
+
+    for e in &module.enums {
+        let mut reasons = Vec::new();
+        if e.variants.is_empty() {
+            reasons.push("empty enum has no valid ISO C11 representation".to_string());
+        }
+        let mut visited = BTreeSet::new();
+        visited.insert(format!("E:{}", e.name));
+        for (vname, payload) in &e.variants {
+            if let Some(pty) = payload {
+                c11_route_b_type_reasons(
+                    module,
+                    pty,
+                    &format!("variant '{vname}' payload"),
+                    &mut visited,
+                    &mut reasons,
+                );
+            }
+        }
+        if !reasons.is_empty() {
+            out.push(VirNonAbiItem {
+                name: e.name.clone(),
+                reason: join_unique_reasons(reasons),
+            });
+        }
+    }
+
+    for f in &module.functions {
+        let mut reasons = Vec::new();
+        if let Some(wrapper_name) = raw_to_wrapper.get(f.name.as_str()) {
+            seen_raw_fns.insert(f.name.as_str());
+            reasons.push(format!(
+                "raw helper for @verify witness wrapper '{wrapper_name}' is unsupported in Route B v0 (deferred to v2)"
+            ));
+        }
+        for p in &f.params {
+            if !matches!(p.mode, VirPassMode::ByVal | VirPassMode::ByRef) {
+                reasons.push(format!(
+                    "parameter '{}' uses unsupported passing mode {:?} in Route B v0",
+                    p.name, p.mode
+                ));
+            }
+            c11_route_b_type_reasons(
+                module,
+                &p.ty,
+                &format!("parameter '{}'", p.name),
+                &mut BTreeSet::new(),
+                &mut reasons,
+            );
+        }
+        c11_route_b_type_reasons(
+            module,
+            &f.ret_ty,
+            "return type",
+            &mut BTreeSet::new(),
+            &mut reasons,
+        );
+        c11_route_b_expr_reasons(module, &f.body, &mut reasons);
+        if !reasons.is_empty() {
+            out.push(VirNonAbiItem {
+                name: f.name.clone(),
+                reason: join_unique_reasons(reasons),
+            });
+        }
+    }
+
+    // Ensure every wrapper's raw_fn_name is reported even if absent from `module.functions`.
+    for w in &module.wrappers {
+        if !seen_raw_fns.contains(w.raw_fn_name.as_str()) {
+            out.push(VirNonAbiItem {
+                name: w.raw_fn_name.clone(),
+                reason: format!(
+                    "raw helper for @verify witness wrapper '{}' is unsupported in Route B v0 (deferred to v2)",
+                    w.name
+                ),
+            });
+        }
+    }
+}
+
+fn join_unique_reasons(reasons: Vec<String>) -> String {
+    let mut seen = BTreeSet::new();
+    let mut ordered = Vec::new();
+    for r in reasons {
+        if seen.insert(r.clone()) {
+            ordered.push(r);
+        }
+    }
+    ordered.join("; ")
+}
+
+fn c11_route_b_type_reasons(
+    module: &VirModule,
+    ty: &VirType,
+    ctx: &str,
+    visited: &mut BTreeSet<String>,
+    reasons: &mut Vec<String>,
+) {
+    match ty {
+        VirType::Unit | VirType::Bool | VirType::Int(VirIntRepr::CheckedU64) => {}
+        VirType::Int(VirIntRepr::BigInt) => {
+            reasons.push(format!(
+                "{ctx}: BigInt (`Int`) is unsupported in Route B v0"
+            ));
+        }
+        VirType::Int(VirIntRepr::CheckedI64) => {
+            reasons.push(format!(
+                "{ctx}: CheckedI64 (`i64`) is unsupported in Route B v0 (deferred to v1)"
+            ));
+        }
+        VirType::Int(VirIntRepr::CheckedI128) => {
+            reasons.push(format!(
+                "{ctx}: CheckedI128 (`i128`) is unsupported in Route B v0"
+            ));
+        }
+        VirType::List(_) => {
+            reasons.push(format!(
+                "{ctx}: List<T> is unsupported in Route B v0 (deferred to v1)"
+            ));
+        }
+        VirType::Map(_, _) => {
+            reasons.push(format!(
+                "{ctx}: Map<K, V> is unsupported in Route B v0 (deferred to v2)"
+            ));
+        }
+        VirType::Tuple(ts) => {
+            for t in ts {
+                c11_route_b_type_reasons(module, t, ctx, visited, reasons);
+            }
+        }
+        VirType::Option(inner) | VirType::Checked { inner, .. } => {
+            c11_route_b_type_reasons(module, inner, ctx, visited, reasons);
+        }
+        VirType::Struct(name) => {
+            if !visited.insert(format!("S:{name}")) {
+                return;
+            }
+            if let Some(s) = module.find_struct(name) {
+                for (_, fty) in &s.fields {
+                    c11_route_b_type_reasons(module, fty, ctx, visited, reasons);
+                }
+            }
+        }
+        VirType::Enum(name) => {
+            if !visited.insert(format!("E:{name}")) {
+                return;
+            }
+            if let Some(e) = module.find_enum(name) {
+                if e.variants.is_empty() {
+                    reasons.push(format!(
+                        "{ctx}: empty enum '{name}' is unsupported in Route B v0"
+                    ));
+                }
+                for (_, p) in &e.variants {
+                    if let Some(pty) = p {
+                        c11_route_b_type_reasons(module, pty, ctx, visited, reasons);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn c11_route_b_pattern_reasons(pat: &VirPattern, reasons: &mut Vec<String>) {
+    match pat {
+        VirPattern::Wildcard
+        | VirPattern::Bind(_)
+        | VirPattern::BoolLit(_)
+        | VirPattern::U64Lit(_)
+        | VirPattern::OptionNone => {}
+        VirPattern::IntLit(_) => {
+            reasons.push("pattern IntLit (`BigInt`) is unsupported in Route B v0".to_string());
+        }
+        VirPattern::I64Lit(_) => {
+            reasons.push(
+                "pattern I64Lit (`i64`) is unsupported in Route B v0 (deferred to v1)".to_string(),
+            );
+        }
+        VirPattern::I128Lit(_) => {
+            reasons.push("pattern I128Lit (`i128`) is unsupported in Route B v0".to_string());
+        }
+        VirPattern::Tuple(ps) => {
+            for p in ps {
+                c11_route_b_pattern_reasons(p, reasons);
+            }
+        }
+        VirPattern::OptionSome(inner) => c11_route_b_pattern_reasons(inner, reasons),
+        VirPattern::EnumVariant { payload, .. } => {
+            if let Some(p) = payload {
+                c11_route_b_pattern_reasons(p, reasons);
+            }
+        }
+    }
+}
+
+fn c11_route_b_stmt_reasons(module: &VirModule, stmt: &VirStmt, reasons: &mut Vec<String>) {
+    match stmt {
+        VirStmt::Let {
+            name, ty, value, ..
+        } => {
+            c11_route_b_type_reasons(
+                module,
+                ty,
+                &format!("local '{name}'"),
+                &mut BTreeSet::new(),
+                reasons,
+            );
+            c11_route_b_expr_reasons(module, value, reasons);
+        }
+        VirStmt::Assign { value, .. } | VirStmt::Expr(value) => {
+            c11_route_b_expr_reasons(module, value, reasons);
+        }
+        VirStmt::MapSet { key, val, .. } => {
+            reasons.push("statement MapSet is unsupported in Route B v0".to_string());
+            c11_route_b_expr_reasons(module, key, reasons);
+            c11_route_b_expr_reasons(module, val, reasons);
+        }
+        VirStmt::MapRemove { key, .. } => {
+            reasons.push("statement MapRemove is unsupported in Route B v0".to_string());
+            c11_route_b_expr_reasons(module, key, reasons);
+        }
+        VirStmt::ListPush { elem, .. } => {
+            reasons.push("statement ListPush is unsupported in Route B v0".to_string());
+            c11_route_b_expr_reasons(module, elem, reasons);
+        }
+        VirStmt::ForList {
+            elem_pat,
+            list,
+            body,
+        } => {
+            reasons.push(
+                "statement ForList is unsupported in Route B v0 (deferred to v1)".to_string(),
+            );
+            c11_route_b_pattern_reasons(elem_pat, reasons);
+            c11_route_b_expr_reasons(module, list, reasons);
+            for s in body {
+                c11_route_b_stmt_reasons(module, s, reasons);
+            }
+        }
+        VirStmt::ForMap {
+            key_pat,
+            val_pat,
+            map,
+            body,
+        } => {
+            reasons
+                .push("statement ForMap is unsupported in Route B v0 (deferred to v2)".to_string());
+            c11_route_b_pattern_reasons(key_pat, reasons);
+            c11_route_b_pattern_reasons(val_pat, reasons);
+            c11_route_b_expr_reasons(module, map, reasons);
+            for s in body {
+                c11_route_b_stmt_reasons(module, s, reasons);
+            }
+        }
+        VirStmt::Break => {
+            reasons
+                .push("statement Break is unsupported in Route B v0 (deferred to v1)".to_string());
+        }
+        VirStmt::Continue => {
+            reasons.push(
+                "statement Continue is unsupported in Route B v0 (deferred to v1)".to_string(),
+            );
+        }
+    }
+}
+
+fn c11_route_b_expr_reasons(module: &VirModule, expr: &VirExpr, reasons: &mut Vec<String>) {
+    match expr {
+        VirExpr::Unit | VirExpr::BoolLit(_) | VirExpr::U64Lit(_) | VirExpr::Var(_) => {}
+        VirExpr::IntLit(_) => {
+            reasons.push("expression IntLit (`BigInt`) is unsupported in Route B v0".to_string());
+        }
+        VirExpr::I64Lit(_) => {
+            reasons.push(
+                "expression I64Lit (`i64`) is unsupported in Route B v0 (deferred to v1)"
+                    .to_string(),
+            );
+        }
+        VirExpr::I128Lit(_) => {
+            reasons.push("expression I128Lit (`i128`) is unsupported in Route B v0".to_string());
+        }
+        VirExpr::OldBase(_) => {
+            reasons.push("expression OldBase is unsupported in Route B v0".to_string());
+        }
+        VirExpr::Unary {
+            op,
+            operand_ty,
+            expr,
+        } => {
+            c11_route_b_type_reasons(
+                module,
+                operand_ty,
+                "unary operand",
+                &mut BTreeSet::new(),
+                reasons,
+            );
+            match op {
+                VirUnaryOp::Neg => {
+                    reasons.push("expression Unary::Neg is unsupported in Route B v0".to_string());
+                }
+                VirUnaryOp::Not if *operand_ty != VirType::Bool => {
+                    reasons.push(format!(
+                        "expression Unary::Not on non-bool operand '{}' is unsupported in Route B v0",
+                        describe_vir_type(operand_ty)
+                    ));
+                }
+                VirUnaryOp::Not => {}
+            }
+            c11_route_b_expr_reasons(module, expr, reasons);
+        }
+        VirExpr::Binary {
+            op,
+            operand_ty,
+            lhs,
+            rhs,
+        } => {
+            c11_route_b_type_reasons(
+                module,
+                operand_ty,
+                "binary operand",
+                &mut BTreeSet::new(),
+                reasons,
+            );
+            match op {
+                VirBinOp::Add
+                | VirBinOp::Sub
+                | VirBinOp::Mul
+                | VirBinOp::Div
+                | VirBinOp::Mod
+                | VirBinOp::Lt
+                | VirBinOp::Le
+                | VirBinOp::Gt
+                | VirBinOp::Ge
+                    if *operand_ty != VirType::u64() =>
+                {
+                    reasons.push(format!(
+                        "binary operator {:?} on '{}' is unsupported in Route B v0 (only CheckedU64 is supported)",
+                        op,
+                        describe_vir_type(operand_ty)
+                    ));
+                }
+                VirBinOp::And | VirBinOp::Or if *operand_ty != VirType::Bool => {
+                    reasons.push(format!(
+                        "logical operator {:?} on non-bool '{}' is unsupported in Route B v0",
+                        op,
+                        describe_vir_type(operand_ty)
+                    ));
+                }
+                _ => {}
+            }
+            c11_route_b_expr_reasons(module, lhs, reasons);
+            c11_route_b_expr_reasons(module, rhs, reasons);
+        }
+        VirExpr::TupleLit(items) => {
+            for item in items {
+                c11_route_b_expr_reasons(module, item, reasons);
+            }
+        }
+        VirExpr::TupleProj { tuple, .. } => c11_route_b_expr_reasons(module, tuple, reasons),
+        VirExpr::OptionSome(inner)
+        | VirExpr::FieldAccess { base: inner, .. }
+        | VirExpr::Return(inner) => c11_route_b_expr_reasons(module, inner, reasons),
+        VirExpr::OptionNone { elem_ty } => {
+            c11_route_b_type_reasons(
+                module,
+                elem_ty,
+                "OptionNone element",
+                &mut BTreeSet::new(),
+                reasons,
+            );
+        }
+        VirExpr::ListLit { elem_ty, items } => {
+            reasons.push("expression ListLit is unsupported in Route B v0".to_string());
+            c11_route_b_type_reasons(
+                module,
+                elem_ty,
+                "ListLit element",
+                &mut BTreeSet::new(),
+                reasons,
+            );
+            for item in items {
+                c11_route_b_expr_reasons(module, item, reasons);
+            }
+        }
+        VirExpr::MapLit {
+            key_ty,
+            val_ty,
+            entries,
+        } => {
+            reasons.push("expression MapLit is unsupported in Route B v0".to_string());
+            c11_route_b_type_reasons(module, key_ty, "MapLit key", &mut BTreeSet::new(), reasons);
+            c11_route_b_type_reasons(
+                module,
+                val_ty,
+                "MapLit value",
+                &mut BTreeSet::new(),
+                reasons,
+            );
+            for (k, v) in entries {
+                c11_route_b_expr_reasons(module, k, reasons);
+                c11_route_b_expr_reasons(module, v, reasons);
+            }
+        }
+        VirExpr::StructLit { fields, .. } => {
+            for (_, v) in fields {
+                c11_route_b_expr_reasons(module, v, reasons);
+            }
+        }
+        VirExpr::EnumVariant { payload, .. } => {
+            if let Some(p) = payload {
+                c11_route_b_expr_reasons(module, p, reasons);
+            }
+        }
+        VirExpr::Call { args, .. } => {
+            for arg in args {
+                if arg.is_inout || !matches!(arg.pass_mode, VirPassMode::ByVal | VirPassMode::ByRef)
+                {
+                    reasons.push(format!(
+                        "call argument uses unsupported passing mode {:?} in Route B v0",
+                        arg.pass_mode
+                    ));
+                }
+                c11_route_b_expr_reasons(module, &arg.expr, reasons);
+            }
+        }
+        VirExpr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            c11_route_b_expr_reasons(module, cond, reasons);
+            c11_route_b_expr_reasons(module, then_branch, reasons);
+            if let Some(eb) = else_branch {
+                c11_route_b_expr_reasons(module, eb, reasons);
+            }
+        }
+        VirExpr::Match { scrutinee, arms } => {
+            c11_route_b_expr_reasons(module, scrutinee, reasons);
+            for arm in arms {
+                c11_route_b_pattern_reasons(&arm.pattern, reasons);
+                if let Some(g) = &arm.guard {
+                    c11_route_b_expr_reasons(module, g, reasons);
+                }
+                c11_route_b_expr_reasons(module, &arm.body, reasons);
+            }
+        }
+        VirExpr::Block { stmts, tail } => {
+            for s in stmts {
+                c11_route_b_stmt_reasons(module, s, reasons);
+            }
+            if let Some(t) = tail {
+                c11_route_b_expr_reasons(module, t, reasons);
+            }
+        }
+        VirExpr::ContainerOp(_) => {
+            reasons.push("expression ContainerOp is unsupported in Route B v0".to_string());
+        }
+        VirExpr::CheckedCheck { inner_ty, expr, .. }
+        | VirExpr::CheckedFromProved { inner_ty, expr, .. }
+        | VirExpr::CheckedValue { inner_ty, expr, .. } => {
+            c11_route_b_type_reasons(
+                module,
+                inner_ty,
+                "Checked inner type",
+                &mut BTreeSet::new(),
+                reasons,
+            );
+            c11_route_b_expr_reasons(module, expr, reasons);
+        }
     }
 }
 
@@ -2660,5 +3469,282 @@ mod tests {
                 .iter()
                 .any(|i| i.name == "guarded_add__raw")
         );
+    }
+
+    #[test]
+    fn rb01_c11_route_b_boundary_accepts_pure_v0_and_reports_all_unsupported_constructs() {
+        let checked_u64 = VirType::Checked {
+            inner: Box::new(VirType::u64()),
+            pred_fn: "is_nonzero".to_string(),
+        };
+
+        let pure_v0 = VirModule::new(
+            vec![VirStructDecl {
+                is_pub: true,
+                name: "Pair".to_string(),
+                fields: vec![
+                    ("a".to_string(), VirType::u64()),
+                    ("ok".to_string(), VirType::Bool),
+                ],
+            }],
+            vec![VirEnumDecl {
+                is_pub: true,
+                name: "Choice".to_string(),
+                variants: vec![
+                    ("None".to_string(), None),
+                    ("One".to_string(), Some(VirType::Struct("Pair".to_string()))),
+                ],
+            }],
+            vec![
+                VirFn {
+                    is_pub: true,
+                    name: "is_nonzero".to_string(),
+                    params: vec![VirParam {
+                        name: "x".to_string(),
+                        ty: VirType::u64(),
+                        mode: VirPassMode::ByVal,
+                    }],
+                    ret_ty: VirType::Bool,
+                    body: VirExpr::Binary {
+                        op: VirBinOp::Ne,
+                        operand_ty: VirType::u64(),
+                        lhs: Box::new(VirExpr::Var("x".to_string())),
+                        rhs: Box::new(VirExpr::U64Lit(0)),
+                    },
+                },
+                VirFn {
+                    is_pub: true,
+                    name: "combine".to_string(),
+                    params: vec![
+                        VirParam {
+                            name: "c".to_string(),
+                            ty: VirType::Enum("Choice".to_string()),
+                            mode: VirPassMode::ByRef,
+                        },
+                        VirParam {
+                            name: "n".to_string(),
+                            ty: checked_u64.clone(),
+                            mode: VirPassMode::ByVal,
+                        },
+                        VirParam {
+                            name: "t".to_string(),
+                            ty: VirType::Tuple(vec![VirType::u64(), VirType::Bool]),
+                            mode: VirPassMode::ByRef,
+                        },
+                        VirParam {
+                            name: "o".to_string(),
+                            ty: VirType::Option(Box::new(VirType::u64())),
+                            mode: VirPassMode::ByRef,
+                        },
+                    ],
+                    ret_ty: VirType::u64(),
+                    body: VirExpr::CheckedValue {
+                        inner_ty: VirType::u64(),
+                        pred_fn: "is_nonzero".to_string(),
+                        expr: Box::new(VirExpr::Var("n".to_string())),
+                    },
+                },
+            ],
+        );
+
+        let clean = check_backend_boundary(&pure_v0, VirBackendTarget::C11);
+        assert_eq!(clean.target, VirBackendTarget::C11);
+        assert_eq!(clean.vir_version, VIR_VERSION);
+        assert_eq!(clean.vir_digest, pure_v0.digest());
+        assert!(clean.wasm_exports.is_empty());
+        assert!(
+            clean.non_abi_items.is_empty(),
+            "pure Route B v0 module must have empty non_abi_items, got: {:?}",
+            clean.non_abi_items
+        );
+        assert!(
+            clean
+                .execution_dependencies
+                .iter()
+                .any(|d| d.contains("Route B v0, vouch-c11-abi-v1"))
+        );
+        assert!(
+            clean
+                .execution_dependencies
+                .iter()
+                .any(|d| d.contains("Checked<T, P> encapsulation") && d.contains(".value"))
+        );
+        assert!(
+            clean
+                .integer_representation_notes
+                .iter()
+                .any(|n| n.contains("CheckedU64") && n.contains("VOUCH_C11_TRAP"))
+        );
+        assert!(
+            clean
+                .integer_representation_notes
+                .iter()
+                .any(|n| n.contains("Bool (`bool`)"))
+        );
+
+        // Module containing every Route B v0 unsupported construct (both in signatures and bodies).
+        let mixed = VirModule::with_wrappers(
+            vec![],
+            vec![],
+            vec![
+                VirFn {
+                    is_pub: true,
+                    name: "uses_bigint".to_string(),
+                    params: vec![VirParam {
+                        name: "x".to_string(),
+                        ty: VirType::big_int(),
+                        mode: VirPassMode::ByRef,
+                    }],
+                    ret_ty: VirType::big_int(),
+                    body: VirExpr::Var("x".to_string()),
+                },
+                VirFn {
+                    is_pub: true,
+                    name: "uses_i64".to_string(),
+                    params: vec![VirParam {
+                        name: "x".to_string(),
+                        ty: VirType::i64(),
+                        mode: VirPassMode::ByVal,
+                    }],
+                    ret_ty: VirType::i64(),
+                    body: VirExpr::Unary {
+                        op: VirUnaryOp::Neg,
+                        operand_ty: VirType::i64(),
+                        expr: Box::new(VirExpr::Var("x".to_string())),
+                    },
+                },
+                VirFn {
+                    is_pub: true,
+                    name: "uses_i128".to_string(),
+                    params: vec![VirParam {
+                        name: "x".to_string(),
+                        ty: VirType::i128(),
+                        mode: VirPassMode::ByVal,
+                    }],
+                    ret_ty: VirType::i128(),
+                    body: VirExpr::Var("x".to_string()),
+                },
+                VirFn {
+                    is_pub: true,
+                    name: "uses_list_loop".to_string(),
+                    params: vec![VirParam {
+                        name: "xs".to_string(),
+                        ty: VirType::List(Box::new(VirType::u64())),
+                        mode: VirPassMode::ByRef,
+                    }],
+                    ret_ty: VirType::u64(),
+                    body: VirExpr::Block {
+                        stmts: vec![VirStmt::ForList {
+                            elem_pat: VirPattern::Bind("x".to_string()),
+                            list: VirExpr::Var("xs".to_string()),
+                            body: vec![VirStmt::Break],
+                        }],
+                        tail: Some(Box::new(VirExpr::U64Lit(0))),
+                    },
+                },
+                VirFn {
+                    is_pub: true,
+                    name: "uses_map_container".to_string(),
+                    params: vec![VirParam {
+                        name: "m".to_string(),
+                        ty: VirType::Map(Box::new(VirType::u64()), Box::new(VirType::u64())),
+                        mode: VirPassMode::InOutMut,
+                    }],
+                    ret_ty: VirType::Bool,
+                    body: VirExpr::ContainerOp(VirContainerOp::MapIsEmpty(Box::new(VirExpr::Var(
+                        "m".to_string(),
+                    )))),
+                },
+                VirFn {
+                    is_pub: false,
+                    name: "body_only_unsupported".to_string(),
+                    params: vec![VirParam {
+                        name: "x".to_string(),
+                        ty: VirType::u64(),
+                        mode: VirPassMode::ByVal,
+                    }],
+                    ret_ty: VirType::u64(),
+                    body: VirExpr::Block {
+                        stmts: vec![VirStmt::Expr(VirExpr::OldBase("x".to_string()))],
+                        tail: Some(Box::new(VirExpr::Var("x".to_string()))),
+                    },
+                },
+                VirFn {
+                    is_pub: false,
+                    name: "wrapped_fn__raw".to_string(),
+                    params: vec![VirParam {
+                        name: "x".to_string(),
+                        ty: VirType::u64(),
+                        mode: VirPassMode::ByVal,
+                    }],
+                    ret_ty: VirType::u64(),
+                    body: VirExpr::Var("x".to_string()),
+                },
+            ],
+            vec![VirWitnessWrapper {
+                is_pub: true,
+                name: "wrapped_fn".to_string(),
+                params: vec![VirParam {
+                    name: "x".to_string(),
+                    ty: VirType::u64(),
+                    mode: VirPassMode::ByVal,
+                }],
+                ret_ty: VirType::u64(),
+                raw_fn_name: "wrapped_fn__raw".to_string(),
+                fallback_fn_name: "wrapped_fn_fb".to_string(),
+                fallback_staged_fn_name: None,
+                witness_fn_name: "wrapped_fn_w".to_string(),
+                witness_param_modes: vec![VirPassMode::ByVal, VirPassMode::ByVal],
+                staged_params: vec![],
+                candidate_via: None,
+                fallback_via: None,
+            }],
+        );
+
+        let rejected = check_backend_boundary(&mixed, VirBackendTarget::C11);
+        assert!(
+            !rejected
+                .execution_dependencies
+                .iter()
+                .any(|d| d.contains("Checked<T, P> encapsulation")),
+            "module without Checked should not report Checked encapsulation note"
+        );
+        assert!(
+            rejected
+                .integer_representation_notes
+                .iter()
+                .any(|n| n.contains("BigInt") && n.contains("fail-closed"))
+        );
+        assert!(
+            rejected
+                .integer_representation_notes
+                .iter()
+                .any(|n| n.contains("CheckedI64") && n.contains("fail-closed"))
+        );
+        assert!(
+            rejected
+                .integer_representation_notes
+                .iter()
+                .any(|n| n.contains("CheckedI128") && n.contains("fail-closed"))
+        );
+
+        let by_name: std::collections::BTreeMap<&str, &str> = rejected
+            .non_abi_items
+            .iter()
+            .map(|i| (i.name.as_str(), i.reason.as_str()))
+            .collect();
+        assert!(by_name["uses_bigint"].contains("BigInt"));
+        assert!(by_name["uses_i64"].contains("CheckedI64"));
+        assert!(by_name["uses_i64"].contains("Unary::Neg"));
+        assert!(by_name["uses_i128"].contains("CheckedI128"));
+        assert!(by_name["uses_list_loop"].contains("List<T>"));
+        assert!(by_name["uses_list_loop"].contains("ForList"));
+        assert!(by_name["uses_list_loop"].contains("Break"));
+        assert!(by_name["uses_map_container"].contains("InOutMut"));
+        assert!(by_name["uses_map_container"].contains("Map<K, V>"));
+        assert!(by_name["uses_map_container"].contains("ContainerOp"));
+        assert!(by_name["body_only_unsupported"].contains("OldBase"));
+        assert!(by_name["wrapped_fn"].contains("@verify witness wrapper"));
+        assert!(by_name["wrapped_fn__raw"].contains("wrapped_fn"));
     }
 }

@@ -11,8 +11,9 @@ use clap::{Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 
 use vouch_codegen_c::{
-    C11ExportError, C11ExportErrorKind, C11ExportOptions, export_c11_header,
-    resolve_target_signature, validate_prefix,
+    C11_ABI_VERSION, C11CodegenError, C11CodegenOptions, C11ExportError, C11ExportErrorKind,
+    C11ExportOptions, emit_c11_header, export_c11_header, resolve_target_signature,
+    validate_prefix,
 };
 use vouch_explore::{
     CheckFinding, CheckReport, ContractDiffReport, CorpusCase, CrossProbeReport, FalsifyReport,
@@ -54,6 +55,7 @@ pub enum OutputFormat {
 pub enum CodegenTarget {
     Rust,
     Wasm,
+    C,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -356,6 +358,10 @@ pub enum Command {
 
         #[arg(long, value_enum)]
         target: CodegenTarget,
+
+        /// C11 symbol prefix (valid `[a-zA-Z_][a-zA-Z0-9_]*`, default: `vouch`; only valid with `--target c`).
+        #[arg(long)]
+        prefix: Option<String>,
 
         #[arg(short = 'o', long)]
         output: Option<PathBuf>,
@@ -794,6 +800,7 @@ fn execute_cli(cli: Cli) -> CliOutcome {
         Command::Codegen {
             files,
             target,
+            prefix,
             output,
             proof,
             alethe,
@@ -804,6 +811,7 @@ fn execute_cli(cli: Cli) -> CliOutcome {
             format,
             &files,
             target,
+            prefix.as_deref(),
             output.as_deref(),
             &proof,
             &alethe,
@@ -5947,11 +5955,20 @@ fn verify_codegen_auto_checked_fn(
     }
 }
 
+fn c11_codegen_error_diag(err: &C11CodegenError) -> Diagnostic {
+    let code = match err {
+        C11CodegenError::InvalidPrefix { .. } => DiagCode::E0001IoOrCli,
+        _ => DiagCode::E0301KernelAdmission,
+    };
+    Diagnostic::new(code, err.to_string(), None)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn exec_codegen(
     format: OutputFormat,
     files: &[PathBuf],
     target: CodegenTarget,
+    prefix: Option<&str>,
     output_path: Option<&Path>,
     proof_paths: &[PathBuf],
     alethe_paths: &[PathBuf],
@@ -5959,6 +5976,21 @@ fn exec_codegen(
     obligations: &[String],
     fuel: u64,
 ) -> CliOutcome {
+    if prefix.is_some() && target != CodegenTarget::C {
+        let d = Diagnostic::new(
+            DiagCode::E0001IoOrCli,
+            "`codegen --prefix` is only supported with `--target c`",
+            None,
+        );
+        return render_diagnostics(format, None, &[d]);
+    }
+    let effective_c_prefix = prefix.unwrap_or("vouch");
+    if target == CodegenTarget::C
+        && let Err(err) = validate_prefix(effective_c_prefix)
+    {
+        return render_diagnostics(format, None, &[c11_error_diag(&err)]);
+    }
+
     if (!proof_targets.is_empty() || !obligations.is_empty()) && alethe_paths.is_empty() {
         let d = Diagnostic::new(
             DiagCode::E0001IoOrCli,
@@ -6120,6 +6152,20 @@ fn exec_codegen(
                 wants_wasm_bin.then(|| output_path.unwrap()),
             )
         }
+        CodegenTarget::C => {
+            let c_out = match emit_c11_header(
+                &vir,
+                &C11CodegenOptions {
+                    prefix: effective_c_prefix,
+                },
+            ) {
+                Ok(out) => out,
+                Err(err) => {
+                    return render_diagnostics(format, Some(&sm), &[c11_codegen_error_diag(&err)]);
+                }
+            };
+            ("c", c_out.header, VirBackendTarget::C11, None)
+        }
     };
     let boundary = check_backend_boundary(&vir, boundary_target);
 
@@ -6208,6 +6254,16 @@ fn exec_codegen(
                             }),
                         );
                     }
+                } else if target == CodegenTarget::C {
+                    obj.insert(
+                        "abi_version".to_string(),
+                        serde_json::json!(C11_ABI_VERSION),
+                    );
+                    obj.insert("prefix".to_string(), serde_json::json!(effective_c_prefix));
+                    obj.insert(
+                        "non_abi_items".to_string(),
+                        serde_json::to_value(&boundary.non_abi_items).unwrap(),
+                    );
                 }
                 if output_path.is_none() {
                     obj.insert("source".to_string(), serde_json::json!(generated));
@@ -6226,6 +6282,19 @@ fn exec_codegen(
                 format!(", wrappers={}", wrapper_names.join(", "))
             };
             if let Some(out_path) = output_path {
+                if target == CodegenTarget::C {
+                    return CliOutcome {
+                        exit_code: 0,
+                        stdout: format!(
+                            "codegen c => {} (abi={C11_ABI_VERSION}, vir={}, digest={}, prefix={effective_c_prefix}, functions={})\n",
+                            out_path.display(),
+                            vir.vir_version,
+                            &vir_digest[..12],
+                            fn_names.join(", ")
+                        ),
+                        stderr: String::new(),
+                    };
+                }
                 let wasm_suffix = wasm_binary_info
                     .as_ref()
                     .map(|wb| {

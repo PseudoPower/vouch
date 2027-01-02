@@ -5,9 +5,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use vouch_front::ast::{EnumId, StructId, ValType};
+use vouch_front::sema::FnId;
 use vouch_sir::SirModule;
+use vouch_vir::{VirIntRepr, VirModule, VirType};
 
 use crate::C11ExportError;
+use crate::codegen::C11CodegenError;
 
 /// Version string for the shared C11 ABI layout contract (`Route A` & `Route B`).
 pub const C11_ABI_VERSION: &str = "vouch-c11-abi-v1";
@@ -229,6 +232,245 @@ pub struct EnumLayoutInfo {
     pub has_payload: bool,
 }
 
+/// Read-only declaration catalog shared by Route A (`SirModule`) and Route B (`VirModule`).
+pub(crate) trait LayoutDeclCatalog {
+    fn struct_fields(&self, id: StructId) -> Option<&[(String, ValType)]>;
+    fn enum_variants(&self, id: EnumId) -> Option<&[(String, Option<ValType>)]>;
+}
+
+impl LayoutDeclCatalog for SirModule {
+    fn struct_fields(&self, id: StructId) -> Option<&[(String, ValType)]> {
+        self.struct_decl(id).map(|s| s.fields.as_slice())
+    }
+
+    fn enum_variants(&self, id: EnumId) -> Option<&[(String, Option<ValType>)]> {
+        self.enum_decl(id).map(|e| e.variants.as_slice())
+    }
+}
+
+/// Adapter exposing a validated Route B v0 `VirModule` as a `LayoutDeclCatalog`
+/// with `vouch-c11-abi-v1` type-slug parity with Route A.
+#[derive(Debug, Clone)]
+pub(crate) struct VirLayoutCatalog {
+    struct_ids: BTreeMap<String, StructId>,
+    enum_ids: BTreeMap<String, EnumId>,
+    structs: Vec<Vec<(String, ValType)>>,
+    enums: Vec<Vec<(String, Option<ValType>)>>,
+    pred_ids: BTreeMap<String, FnId>,
+    pred_slug_names: BTreeMap<String, String>,
+}
+
+impl VirLayoutCatalog {
+    pub(crate) fn from_vir(module: &VirModule) -> Result<Self, C11CodegenError> {
+        let mut struct_ids = BTreeMap::new();
+        for (idx, s) in module.structs.iter().enumerate() {
+            let sid =
+                StructId(
+                    u32::try_from(idx).map_err(|_| C11CodegenError::InternalInvariant {
+                        detail: "struct index overflow".to_string(),
+                    })?,
+                );
+            if struct_ids.insert(s.name.clone(), sid).is_some() {
+                return Err(C11CodegenError::SymbolCollision {
+                    symbol: s.name.clone(),
+                    detail: format!("duplicate struct declaration '{}'", s.name),
+                });
+            }
+        }
+
+        let mut enum_ids = BTreeMap::new();
+        for (idx, e) in module.enums.iter().enumerate() {
+            if e.variants.is_empty() {
+                return Err(C11CodegenError::EmptyEnum {
+                    enum_name: e.name.clone(),
+                });
+            }
+            let eid =
+                EnumId(
+                    u32::try_from(idx).map_err(|_| C11CodegenError::InternalInvariant {
+                        detail: "enum index overflow".to_string(),
+                    })?,
+                );
+            if enum_ids.insert(e.name.clone(), eid).is_some() {
+                return Err(C11CodegenError::SymbolCollision {
+                    symbol: e.name.clone(),
+                    detail: format!("duplicate enum declaration '{}'", e.name),
+                });
+            }
+        }
+
+        let fn_names: BTreeSet<&str> = module.functions.iter().map(|f| f.name.as_str()).collect();
+        let mut pred_ids = BTreeMap::new();
+        let mut pred_slug_names = BTreeMap::new();
+        for (idx, f) in module.functions.iter().enumerate() {
+            let fid = FnId(
+                u32::try_from(idx).map_err(|_| C11CodegenError::InternalInvariant {
+                    detail: "function index overflow".to_string(),
+                })?,
+            );
+            if pred_ids.insert(f.name.clone(), fid).is_some() {
+                return Err(C11CodegenError::SymbolCollision {
+                    symbol: f.name.clone(),
+                    detail: format!("duplicate function declaration '{}'", f.name),
+                });
+            }
+            // Normalize synthetic private `spec` body names (`<name>__body` -> `<name>`)
+            // so `Checked<T, P>` type slugs match Route A `ValType::Checked.pred_name` 100%.
+            let slug_name = if !f.is_pub
+                && let Some(stripped) = f.name.strip_suffix("__body")
+                && !stripped.is_empty()
+                && !fn_names.contains(stripped)
+            {
+                stripped.to_string()
+            } else {
+                f.name.clone()
+            };
+            pred_slug_names.insert(f.name.clone(), slug_name);
+        }
+
+        let mut catalog = Self {
+            struct_ids,
+            enum_ids,
+            structs: Vec::with_capacity(module.structs.len()),
+            enums: Vec::with_capacity(module.enums.len()),
+            pred_ids,
+            pred_slug_names,
+        };
+
+        let mut structs = Vec::with_capacity(module.structs.len());
+        for s in &module.structs {
+            let mut fields = Vec::with_capacity(s.fields.len());
+            for (fname, fty) in &s.fields {
+                let ctx = format!("struct '{}' field '{fname}'", s.name);
+                fields.push((fname.clone(), catalog.vir_type_to_val_type(fty, &ctx)?));
+            }
+            structs.push(fields);
+        }
+        catalog.structs = structs;
+
+        let mut enums = Vec::with_capacity(module.enums.len());
+        for e in &module.enums {
+            let mut variants = Vec::with_capacity(e.variants.len());
+            for (vname, payload) in &e.variants {
+                let p_val = match payload {
+                    Some(pty) => {
+                        let ctx = format!("enum '{}' variant '{vname}' payload", e.name);
+                        Some(catalog.vir_type_to_val_type(pty, &ctx)?)
+                    }
+                    None => None,
+                };
+                variants.push((vname.clone(), p_val));
+            }
+            enums.push(variants);
+        }
+        catalog.enums = enums;
+
+        Ok(catalog)
+    }
+
+    pub(crate) fn struct_id(&self, name: &str) -> Option<StructId> {
+        self.struct_ids.get(name).copied()
+    }
+
+    pub(crate) fn enum_id(&self, name: &str) -> Option<EnumId> {
+        self.enum_ids.get(name).copied()
+    }
+
+    pub(crate) fn vir_type_to_val_type(
+        &self,
+        ty: &VirType,
+        context: &str,
+    ) -> Result<ValType, C11CodegenError> {
+        match ty {
+            VirType::Unit => Ok(ValType::Tuple(vec![])),
+            VirType::Bool => Ok(ValType::Bool),
+            VirType::Int(VirIntRepr::CheckedU64) => Ok(ValType::U64),
+            VirType::Int(VirIntRepr::BigInt) => Err(C11CodegenError::UnsupportedType {
+                context: context.to_string(),
+                ty: "Int (BigInt)".to_string(),
+                reason: "arbitrary-precision BigInt is unsupported in Route B v0".to_string(),
+            }),
+            VirType::Int(VirIntRepr::CheckedI64) => Err(C11CodegenError::UnsupportedType {
+                context: context.to_string(),
+                ty: "i64 (CheckedI64)".to_string(),
+                reason: "CheckedI64 is unsupported in Route B v0 (deferred to v1)".to_string(),
+            }),
+            VirType::Int(VirIntRepr::CheckedI128) => Err(C11CodegenError::UnsupportedType {
+                context: context.to_string(),
+                ty: "i128 (CheckedI128)".to_string(),
+                reason: "CheckedI128 has no portable ISO C11 representation".to_string(),
+            }),
+            VirType::List(_) => Err(C11CodegenError::UnsupportedType {
+                context: context.to_string(),
+                ty: "List<T>".to_string(),
+                reason: "List<T> is unsupported in Route B v0 (deferred to v1)".to_string(),
+            }),
+            VirType::Map(_, _) => Err(C11CodegenError::UnsupportedType {
+                context: context.to_string(),
+                ty: "Map<K, V>".to_string(),
+                reason: "Map<K, V> is unsupported in Route B v0 (deferred to v2)".to_string(),
+            }),
+            VirType::Tuple(elems) => {
+                let mut out = Vec::with_capacity(elems.len());
+                for elem in elems {
+                    out.push(self.vir_type_to_val_type(elem, context)?);
+                }
+                Ok(ValType::Tuple(out))
+            }
+            VirType::Option(inner) => Ok(ValType::Option(Box::new(
+                self.vir_type_to_val_type(inner, context)?,
+            ))),
+            VirType::Struct(name) => {
+                let sid = self.struct_ids.get(name).copied().ok_or_else(|| {
+                    C11CodegenError::UnknownTypeDecl {
+                        kind: "struct",
+                        name: name.clone(),
+                    }
+                })?;
+                Ok(ValType::Struct(sid, name.clone()))
+            }
+            VirType::Enum(name) => {
+                let eid = self.enum_ids.get(name).copied().ok_or_else(|| {
+                    C11CodegenError::UnknownTypeDecl {
+                        kind: "enum",
+                        name: name.clone(),
+                    }
+                })?;
+                Ok(ValType::Enum(eid, name.clone()))
+            }
+            VirType::Checked { inner, pred_fn } => {
+                let pred_id = self.pred_ids.get(pred_fn).copied().ok_or_else(|| {
+                    C11CodegenError::UnknownCheckedPred {
+                        context: context.to_string(),
+                        pred_fn: pred_fn.clone(),
+                    }
+                })?;
+                let pred_name = self
+                    .pred_slug_names
+                    .get(pred_fn)
+                    .cloned()
+                    .unwrap_or_else(|| pred_fn.clone());
+                let inner_val = self.vir_type_to_val_type(inner, context)?;
+                Ok(ValType::Checked {
+                    inner: Box::new(inner_val),
+                    pred_id,
+                    pred_name,
+                })
+            }
+        }
+    }
+}
+
+impl LayoutDeclCatalog for VirLayoutCatalog {
+    fn struct_fields(&self, id: StructId) -> Option<&[(String, ValType)]> {
+        self.structs.get(id.0 as usize).map(Vec::as_slice)
+    }
+
+    fn enum_variants(&self, id: EnumId) -> Option<&[(String, Option<ValType>)]> {
+        self.enums.get(id.0 as usize).map(Vec::as_slice)
+    }
+}
+
 /// Complete, topologically sorted C11 layout registry for a set of root `ValType`s.
 #[derive(Debug, Clone)]
 pub struct C11LayoutRegistry {
@@ -250,6 +492,47 @@ impl C11LayoutRegistry {
         roots: &[ValType],
         extra_reserved: &[String],
     ) -> Result<Self, C11ExportError> {
+        Self::build_with_catalog(module, prefix, roots, extra_reserved)
+    }
+
+    /// Build a collision-free, cycle-checked C11 layout registry for a Route B v0
+    /// `VirModule`, passing `extra_reserved = &[]` for full `vouch-c11-abi-v1` parity
+    /// with Route A.
+    pub(crate) fn build_from_vir(
+        vir: &VirModule,
+        prefix: C11Prefix,
+        roots: &[VirType],
+    ) -> Result<(Self, VirLayoutCatalog), C11CodegenError> {
+        let catalog = VirLayoutCatalog::from_vir(vir)?;
+        let mut val_roots = Vec::with_capacity(roots.len());
+        for ty in roots {
+            val_roots.push(catalog.vir_type_to_val_type(ty, "module type root")?);
+        }
+        let registry = Self::build_with_catalog(&catalog, prefix, &val_roots, &[]).map_err(
+            |err| match err {
+                C11ExportError::InvalidPrefix { prefix, reason } => {
+                    C11CodegenError::InvalidPrefix { prefix, reason }
+                }
+                C11ExportError::CyclicValueLayout { cycle } => {
+                    C11CodegenError::CyclicValueLayout { cycle }
+                }
+                C11ExportError::UnknownTypeDecl { kind, name } => {
+                    C11CodegenError::UnknownTypeDecl { kind, name }
+                }
+                other => C11CodegenError::InternalInvariant {
+                    detail: other.to_string(),
+                },
+            },
+        )?;
+        Ok((registry, catalog))
+    }
+
+    pub(crate) fn build_with_catalog(
+        catalog: &dyn LayoutDeclCatalog,
+        prefix: C11Prefix,
+        roots: &[ValType],
+        extra_reserved: &[String],
+    ) -> Result<Self, C11ExportError> {
         let mut reachable = BTreeSet::new();
         let mut val_deps: BTreeMap<LayoutNode, Vec<LayoutNode>> = BTreeMap::new();
         let mut ptr_deps: BTreeMap<LayoutNode, Vec<LayoutNode>> = BTreeMap::new();
@@ -259,7 +542,7 @@ impl C11LayoutRegistry {
             if !reachable.insert(node.clone()) {
                 continue;
             }
-            let (vdeps, pdeps) = collect_node_deps(module, &node)?;
+            let (vdeps, pdeps) = collect_node_deps(catalog, &node)?;
             for dep in vdeps.iter().chain(pdeps.iter()) {
                 if !reachable.contains(dep) {
                     queue.push(dep.clone());
@@ -384,15 +667,15 @@ impl C11LayoutRegistry {
         for node in &reachable {
             match node {
                 LayoutNode::Type(ValType::Struct(sid, name)) => {
-                    let sdecl =
-                        module
-                            .struct_decl(*sid)
+                    let sfields =
+                        catalog
+                            .struct_fields(*sid)
                             .ok_or(C11ExportError::UnknownTypeDecl {
                                 kind: "struct",
                                 name: name.clone(),
                             })?;
                     let base_slug = sanitize_slug_part(name);
-                    let canon = canonical_node_repr(module, node);
+                    let canon = canonical_node_repr(catalog, node);
                     let (slug, c_type, struct_tag, eq_fn) = alloc_unique_type_names(
                         &prefix,
                         &base_slug,
@@ -401,7 +684,7 @@ impl C11LayoutRegistry {
                         &mut used_idents,
                     );
                     let c_fields =
-                        disambiguate_member_names(sdecl.fields.iter().map(|(f, _)| f.as_str()));
+                        disambiguate_member_names(sfields.iter().map(|(f, _)| f.as_str()));
                     structs.insert(*sid, StructLayoutInfo { c_fields });
                     types.insert(
                         node.clone(),
@@ -415,14 +698,15 @@ impl C11LayoutRegistry {
                     );
                 }
                 LayoutNode::Type(ValType::Enum(eid, name)) => {
-                    let edecl = module
-                        .enum_decl(*eid)
-                        .ok_or(C11ExportError::UnknownTypeDecl {
-                            kind: "enum",
-                            name: name.clone(),
-                        })?;
+                    let evariants =
+                        catalog
+                            .enum_variants(*eid)
+                            .ok_or(C11ExportError::UnknownTypeDecl {
+                                kind: "enum",
+                                name: name.clone(),
+                            })?;
                     let base_slug = sanitize_slug_part(name);
-                    let canon = canonical_node_repr(module, node);
+                    let canon = canonical_node_repr(catalog, node);
                     let (slug, c_type, struct_tag, eq_fn) = alloc_unique_type_names(
                         &prefix,
                         &base_slug,
@@ -432,8 +716,8 @@ impl C11LayoutRegistry {
                     );
                     let tag_enum_type = format!("{}_{}_tag_t", prefix.lower, slug);
                     let enum_upper = slug.to_ascii_uppercase();
-                    let mut tag_consts = Vec::with_capacity(edecl.variants.len());
-                    for (vname, _) in &edecl.variants {
+                    let mut tag_consts = Vec::with_capacity(evariants.len());
+                    for (vname, _) in evariants {
                         let v_upper = sanitize_slug_part(vname).to_ascii_uppercase();
                         let base_tag = format!("{}_{}_{}", prefix.upper, enum_upper, v_upper);
                         let mut tag_cand = base_tag.clone();
@@ -444,16 +728,14 @@ impl C11LayoutRegistry {
                         }
                         tag_consts.push(tag_cand);
                     }
-                    let has_payload = edecl.variants.iter().any(|(_, p)| p.is_some());
-                    let payload_raw: Vec<&str> = edecl
-                        .variants
+                    let has_payload = evariants.iter().any(|(_, p)| p.is_some());
+                    let payload_raw: Vec<&str> = evariants
                         .iter()
                         .filter_map(|(v, p)| p.as_ref().map(|_| v.as_str()))
                         .collect();
                     let disambiguated_payloads = disambiguate_member_names(payload_raw);
                     let mut payload_iter = disambiguated_payloads.into_iter();
-                    let union_members = edecl
-                        .variants
+                    let union_members = evariants
                         .iter()
                         .map(|(_, p)| {
                             if p.is_some() {
@@ -495,11 +777,11 @@ impl C11LayoutRegistry {
             .cloned()
             .collect();
         // Ensure deterministic naming regardless of graph shape by sorting by depth then repr.
-        remaining.sort_by_key(|n| (node_depth(n), canonical_node_repr(module, n)));
+        remaining.sort_by_key(|n| (node_depth(n), canonical_node_repr(catalog, n)));
 
         for node in remaining {
             assign_compound_node_names(
-                module,
+                catalog,
                 &prefix,
                 &node,
                 needs_fwd_decl.contains(&node),
@@ -519,6 +801,39 @@ impl C11LayoutRegistry {
         })
     }
 
+    /// Collect all file-scope ordinary C11 identifiers reserved or emitted by this registry.
+    pub(crate) fn occupied_ordinary_idents(&self) -> BTreeSet<String> {
+        let mut used = BTreeSet::new();
+        for builtin in [
+            format!("{}_int_t", self.prefix.lower),
+            format!("{}_unit_t", self.prefix.lower),
+            format!("{}_eq_unit", self.prefix.lower),
+            format!("{}_eq_int", self.prefix.lower),
+            format!("{}_eq_u64", self.prefix.lower),
+            format!("{}_eq_bool", self.prefix.lower),
+            format!("{}_case_kind_t", self.prefix.lower),
+            format!("{}_CASE_DECISION_EXACT", self.prefix.upper),
+            format!("{}_CASE_DECISION_WHERE", self.prefix.upper),
+            format!("{}_CASE_SAMPLED_ORACLE", self.prefix.upper),
+            format!("{}_CASE_CORPUS_REGRESSION", self.prefix.upper),
+        ] {
+            used.insert(builtin);
+        }
+        for info in self.types.values() {
+            used.insert(info.c_type.clone());
+            if let Some(eq_fn) = &info.eq_fn {
+                used.insert(eq_fn.clone());
+            }
+        }
+        for einfo in self.enums.values() {
+            used.insert(einfo.tag_enum_type.clone());
+            for tc in &einfo.tag_consts {
+                used.insert(tc.clone());
+            }
+        }
+        used
+    }
+
     pub fn c_type(&self, ty: &ValType) -> &str {
         &self.types[&LayoutNode::Type(ty.clone())].c_type
     }
@@ -533,8 +848,122 @@ impl C11LayoutRegistry {
         &self.types[&LayoutNode::MapEntry(Box::new(k.clone()), Box::new(v.clone()))].c_type
     }
 
+    /// Produce a zero/default C11 designated initializer for `ty` (bare `{ ... }` for aggregates,
+    /// scalar literal for `bool`/`u64`/`Int`), keeping Route A's `0ULL` literal format byte-exact.
+    pub fn zero_init(&self, module: &SirModule, ty: &ValType) -> Result<String, C11ExportError> {
+        self.zero_init_inner(module, ty, "0ULL")
+    }
+
+    pub(crate) fn zero_init_with_catalog(
+        &self,
+        catalog: &dyn LayoutDeclCatalog,
+        ty: &ValType,
+    ) -> Result<String, C11ExportError> {
+        self.zero_init_inner(catalog, ty, "UINT64_C(0)")
+    }
+
+    fn zero_init_inner(
+        &self,
+        catalog: &dyn LayoutDeclCatalog,
+        ty: &ValType,
+        u64_zero: &str,
+    ) -> Result<String, C11ExportError> {
+        match ty {
+            ValType::Bool => Ok("false".to_string()),
+            ValType::U64 => Ok(u64_zero.to_string()),
+            ValType::Int => Ok("0LL".to_string()),
+            ValType::Tuple(ts) => {
+                if ts.is_empty() {
+                    Ok("{ ._unit = (uint8_t)0u }".to_string())
+                } else {
+                    let mut parts = Vec::with_capacity(ts.len());
+                    for (idx, t) in ts.iter().enumerate() {
+                        parts.push(format!(
+                            ".f{idx} = {}",
+                            self.zero_init_inner(catalog, t, u64_zero)?
+                        ));
+                    }
+                    Ok(format!("{{ {} }}", parts.join(", ")))
+                }
+            }
+            ValType::Option(inner) => Ok(format!(
+                "{{ .is_some = false, .value = {} }}",
+                self.zero_init_inner(catalog, inner, u64_zero)?
+            )),
+            ValType::List(_) => Ok("{ .data = NULL, .len = (size_t)0u }".to_string()),
+            ValType::Map(_, _) => Ok("{ .entries = NULL, .len = (size_t)0u }".to_string()),
+            ValType::Checked { inner, .. } => Ok(format!(
+                "{{ .value = {} }}",
+                self.zero_init_inner(catalog, inner, u64_zero)?
+            )),
+            ValType::Struct(sid, sname) => {
+                let sfields =
+                    catalog
+                        .struct_fields(*sid)
+                        .ok_or(C11ExportError::UnknownTypeDecl {
+                            kind: "struct",
+                            name: sname.clone(),
+                        })?;
+                if sfields.is_empty() {
+                    Ok("{ ._empty = (uint8_t)0u }".to_string())
+                } else {
+                    let sinfo = &self.structs[sid];
+                    let mut parts = Vec::with_capacity(sfields.len());
+                    for ((_, fty), c_fname) in sfields.iter().zip(&sinfo.c_fields) {
+                        parts.push(format!(
+                            ".{c_fname} = {}",
+                            self.zero_init_inner(catalog, fty, u64_zero)?
+                        ));
+                    }
+                    Ok(format!("{{ {} }}", parts.join(", ")))
+                }
+            }
+            ValType::Enum(eid, ename) => {
+                let evariants =
+                    catalog
+                        .enum_variants(*eid)
+                        .ok_or(C11ExportError::UnknownTypeDecl {
+                            kind: "enum",
+                            name: ename.clone(),
+                        })?;
+                let einfo = &self.enums[eid];
+                let first_tag =
+                    einfo
+                        .tag_consts
+                        .first()
+                        .ok_or(C11ExportError::UnknownTypeDecl {
+                            kind: "enum",
+                            name: ename.clone(),
+                        })?;
+                if !einfo.has_payload {
+                    return Ok(format!("{{ .tag = {first_tag} }}"));
+                }
+                let (first_idx, first_pty) = evariants
+                    .iter()
+                    .enumerate()
+                    .find_map(|(i, (_, p))| p.as_ref().map(|t| (i, t)))
+                    .expect("has_payload guarantees payload variant");
+                let first_mem = einfo.union_members[first_idx]
+                    .as_deref()
+                    .expect("payload union member");
+                Ok(format!(
+                    "{{ .tag = {first_tag}, .data = {{ .{first_mem} = {} }} }}",
+                    self.zero_init_inner(catalog, first_pty, u64_zero)?
+                ))
+            }
+        }
+    }
+
     /// Emit all type definitions, forward declarations, and stack-safe `_eq_` helpers.
     pub fn emit_declarations(&self, module: &SirModule, out: &mut String) {
+        self.emit_declarations_with_catalog(module, out);
+    }
+
+    pub(crate) fn emit_declarations_with_catalog(
+        &self,
+        catalog: &dyn LayoutDeclCatalog,
+        out: &mut String,
+    ) {
         let p_up = &self.prefix.upper;
         let p_lo = &self.prefix.lower;
 
@@ -571,17 +1000,13 @@ impl C11LayoutRegistry {
             }
             let guard = info.c_type.to_ascii_uppercase();
             if let LayoutNode::Type(ValType::Enum(eid, _)) = node {
-                let edecl = &module.enum_decl(*eid).expect("validated enum");
+                let evariants = catalog.enum_variants(*eid).expect("validated enum");
                 let einfo = &self.enums[eid];
                 let _ = writeln!(out, "#ifndef {p_up}_TAG_{guard}_DEFINED");
                 let _ = writeln!(out, "#define {p_up}_TAG_{guard}_DEFINED");
                 let _ = writeln!(out, "typedef enum {{");
-                for (idx, (_, _)) in edecl.variants.iter().enumerate() {
-                    let comma = if idx + 1 < edecl.variants.len() {
-                        ","
-                    } else {
-                        ""
-                    };
+                for (idx, (_, _)) in evariants.iter().enumerate() {
+                    let comma = if idx + 1 < evariants.len() { "," } else { "" };
                     let _ = writeln!(out, "    {} = {idx}{comma}", einfo.tag_consts[idx]);
                 }
                 let _ = writeln!(out, "}} {};", einfo.tag_enum_type);
@@ -604,7 +1029,7 @@ impl C11LayoutRegistry {
             let guard = info.c_type.to_ascii_uppercase();
             let _ = writeln!(out, "#ifndef {p_up}_TY_{guard}_DEFINED");
             let _ = writeln!(out, "#define {p_up}_TY_{guard}_DEFINED");
-            self.emit_type_body(module, node, info, out);
+            self.emit_type_body(catalog, node, info, out);
             let _ = writeln!(out, "#endif\n");
         }
 
@@ -638,7 +1063,7 @@ impl C11LayoutRegistry {
                 let guard = eq_name.to_ascii_uppercase();
                 let _ = writeln!(out, "#ifndef {p_up}_EQ_{guard}_DEFINED");
                 let _ = writeln!(out, "#define {p_up}_EQ_{guard}_DEFINED");
-                self.emit_eq_fn_body(module, node, info, eq_name, out);
+                self.emit_eq_fn_body(catalog, node, info, eq_name, out);
                 let _ = writeln!(out, "#endif\n");
             }
         }
@@ -646,7 +1071,7 @@ impl C11LayoutRegistry {
 
     fn emit_type_body(
         &self,
-        module: &SirModule,
+        catalog: &dyn LayoutDeclCatalog,
         node: &LayoutNode,
         info: &TypeCInfo,
         out: &mut String,
@@ -703,29 +1128,25 @@ impl C11LayoutRegistry {
                 let _ = writeln!(out, "{close}");
             }
             LayoutNode::Type(ValType::Struct(sid, _)) => {
-                let sdecl = module.struct_decl(*sid).expect("validated struct");
+                let sfields = catalog.struct_fields(*sid).expect("validated struct");
                 let sinfo = &self.structs[sid];
                 let _ = writeln!(out, "{open}");
-                if sdecl.fields.is_empty() {
+                if sfields.is_empty() {
                     let _ = writeln!(out, "    uint8_t _empty;");
                 } else {
-                    for ((_, fty), c_fname) in sdecl.fields.iter().zip(&sinfo.c_fields) {
+                    for ((_, fty), c_fname) in sfields.iter().zip(&sinfo.c_fields) {
                         let _ = writeln!(out, "    {} {c_fname};", self.c_type(fty));
                     }
                 }
                 let _ = writeln!(out, "{close}");
             }
             LayoutNode::Type(ValType::Enum(eid, _)) => {
-                let edecl = module.enum_decl(*eid).expect("validated enum");
+                let evariants = catalog.enum_variants(*eid).expect("validated enum");
                 let einfo = &self.enums[eid];
                 if !info.needs_fwd_decl {
                     let _ = writeln!(out, "typedef enum {{");
-                    for (idx, (_, _)) in edecl.variants.iter().enumerate() {
-                        let comma = if idx + 1 < edecl.variants.len() {
-                            ","
-                        } else {
-                            ""
-                        };
+                    for (idx, (_, _)) in evariants.iter().enumerate() {
+                        let comma = if idx + 1 < evariants.len() { "," } else { "" };
                         let _ = writeln!(out, "    {} = {idx}{comma}", einfo.tag_consts[idx]);
                     }
                     let _ = writeln!(out, "}} {};\n", einfo.tag_enum_type);
@@ -739,7 +1160,7 @@ impl C11LayoutRegistry {
                 let _ = writeln!(out, "    {} tag;", einfo.tag_enum_type);
                 if einfo.has_payload {
                     let _ = writeln!(out, "    union {{");
-                    for ((_, pty_opt), mem_opt) in edecl.variants.iter().zip(&einfo.union_members) {
+                    for ((_, pty_opt), mem_opt) in evariants.iter().zip(&einfo.union_members) {
                         if let (Some(pty), Some(mem)) = (pty_opt, mem_opt) {
                             let _ = writeln!(out, "        {} {mem};", self.c_type(pty));
                         }
@@ -754,7 +1175,7 @@ impl C11LayoutRegistry {
 
     fn emit_eq_fn_body(
         &self,
-        module: &SirModule,
+        catalog: &dyn LayoutDeclCatalog,
         node: &LayoutNode,
         info: &TypeCInfo,
         eq_name: &str,
@@ -840,10 +1261,10 @@ impl C11LayoutRegistry {
                 let _ = writeln!(out, "    return {cmp};");
             }
             LayoutNode::Type(ValType::Struct(sid, _)) => {
-                let sdecl = module.struct_decl(*sid).expect("validated struct");
+                let sfields = catalog.struct_fields(*sid).expect("validated struct");
                 let sinfo = &self.structs[sid];
-                if !sdecl.fields.is_empty() {
-                    for ((_, fty), c_fname) in sdecl.fields.iter().zip(&sinfo.c_fields) {
+                if !sfields.is_empty() {
+                    for ((_, fty), c_fname) in sfields.iter().zip(&sinfo.c_fields) {
                         let cmp = self.field_eq_expr(
                             fty,
                             &format!("_vouch_a->{c_fname}"),
@@ -855,7 +1276,7 @@ impl C11LayoutRegistry {
                 let _ = writeln!(out, "    return true;");
             }
             LayoutNode::Type(ValType::Enum(eid, _)) => {
-                let edecl = module.enum_decl(*eid).expect("validated enum");
+                let evariants = catalog.enum_variants(*eid).expect("validated enum");
                 let einfo = &self.enums[eid];
                 let _ = writeln!(
                     out,
@@ -865,7 +1286,7 @@ impl C11LayoutRegistry {
                     let _ = writeln!(out, "    return true;");
                 } else {
                     let _ = writeln!(out, "    switch (_vouch_a->tag) {{");
-                    for (idx, (_, pty_opt)) in edecl.variants.iter().enumerate() {
+                    for (idx, (_, pty_opt)) in evariants.iter().enumerate() {
                         let tag_const = &einfo.tag_consts[idx];
                         if let (Some(pty), Some(mem)) = (pty_opt, &einfo.union_members[idx]) {
                             let cmp = self.field_eq_expr(
@@ -910,7 +1331,7 @@ fn is_primitive_node(node: &LayoutNode) -> bool {
 }
 
 fn collect_node_deps(
-    module: &SirModule,
+    catalog: &dyn LayoutDeclCatalog,
     node: &LayoutNode,
 ) -> Result<(Vec<LayoutNode>, Vec<LayoutNode>), C11ExportError> {
     match node {
@@ -923,15 +1344,15 @@ fn collect_node_deps(
             ValType::List(elem) => Ok((vec![], vec![LayoutNode::Type((**elem).clone())])),
             ValType::Map(k, v) => Ok((vec![], vec![LayoutNode::MapEntry(k.clone(), v.clone())])),
             ValType::Struct(sid, name) => {
-                let sdecl = module
-                    .struct_decl(*sid)
-                    .ok_or(C11ExportError::UnknownTypeDecl {
-                        kind: "struct",
-                        name: name.clone(),
-                    })?;
+                let sfields =
+                    catalog
+                        .struct_fields(*sid)
+                        .ok_or(C11ExportError::UnknownTypeDecl {
+                            kind: "struct",
+                            name: name.clone(),
+                        })?;
                 Ok((
-                    sdecl
-                        .fields
+                    sfields
                         .iter()
                         .map(|(_, fty)| LayoutNode::Type(fty.clone()))
                         .collect(),
@@ -939,15 +1360,15 @@ fn collect_node_deps(
                 ))
             }
             ValType::Enum(eid, name) => {
-                let edecl = module
-                    .enum_decl(*eid)
-                    .ok_or(C11ExportError::UnknownTypeDecl {
-                        kind: "enum",
-                        name: name.clone(),
-                    })?;
+                let evariants =
+                    catalog
+                        .enum_variants(*eid)
+                        .ok_or(C11ExportError::UnknownTypeDecl {
+                            kind: "enum",
+                            name: name.clone(),
+                        })?;
                 Ok((
-                    edecl
-                        .variants
+                    evariants
                         .iter()
                         .filter_map(|(_, p)| p.as_ref().map(|t| LayoutNode::Type(t.clone())))
                         .collect(),
@@ -1162,39 +1583,38 @@ fn val_type_depth(ty: &ValType) -> usize {
     }
 }
 
-fn canonical_node_repr(module: &SirModule, node: &LayoutNode) -> String {
+fn canonical_node_repr(catalog: &dyn LayoutDeclCatalog, node: &LayoutNode) -> String {
     match node {
         LayoutNode::MapEntry(k, v) => format!(
             "MapEntry({}, {})",
-            canonical_val_type(module, k),
-            canonical_val_type(module, v)
+            canonical_val_type(catalog, k),
+            canonical_val_type(catalog, v)
         ),
-        LayoutNode::Type(ty) => canonical_val_type(module, ty),
+        LayoutNode::Type(ty) => canonical_val_type(catalog, ty),
     }
 }
 
-fn canonical_val_type(module: &SirModule, ty: &ValType) -> String {
+fn canonical_val_type(catalog: &dyn LayoutDeclCatalog, ty: &ValType) -> String {
     match ty {
         ValType::Bool => "Bool".to_string(),
         ValType::Int => "Int".to_string(),
         ValType::U64 => "u64".to_string(),
         ValType::Tuple(ts) => {
-            let parts: Vec<String> = ts.iter().map(|t| canonical_val_type(module, t)).collect();
+            let parts: Vec<String> = ts.iter().map(|t| canonical_val_type(catalog, t)).collect();
             format!("Tuple({})", parts.join(","))
         }
-        ValType::Option(inner) => format!("Option({})", canonical_val_type(module, inner)),
-        ValType::List(elem) => format!("List({})", canonical_val_type(module, elem)),
+        ValType::Option(inner) => format!("Option({})", canonical_val_type(catalog, inner)),
+        ValType::List(elem) => format!("List({})", canonical_val_type(catalog, elem)),
         ValType::Map(k, v) => format!(
             "Map({},{})",
-            canonical_val_type(module, k),
-            canonical_val_type(module, v)
+            canonical_val_type(catalog, k),
+            canonical_val_type(catalog, v)
         ),
         ValType::Struct(sid, name) => {
-            let fields = module
-                .struct_decl(*sid)
+            let fields = catalog
+                .struct_fields(*sid)
                 .map(|s| {
-                    s.fields
-                        .iter()
+                    s.iter()
                         .map(|(f, _)| f.as_str())
                         .collect::<Vec<_>>()
                         .join(",")
@@ -1203,11 +1623,10 @@ fn canonical_val_type(module: &SirModule, ty: &ValType) -> String {
             format!("Struct({name}[{fields}])")
         }
         ValType::Enum(eid, name) => {
-            let variants = module
-                .enum_decl(*eid)
+            let variants = catalog
+                .enum_variants(*eid)
                 .map(|e| {
-                    e.variants
-                        .iter()
+                    e.iter()
                         .map(|(v, _)| v.as_str())
                         .collect::<Vec<_>>()
                         .join(",")
@@ -1218,7 +1637,10 @@ fn canonical_val_type(module: &SirModule, ty: &ValType) -> String {
         ValType::Checked {
             inner, pred_name, ..
         } => {
-            format!("Checked({},{pred_name})", canonical_val_type(module, inner))
+            format!(
+                "Checked({},{pred_name})",
+                canonical_val_type(catalog, inner)
+            )
         }
     }
 }
@@ -1275,7 +1697,7 @@ fn alloc_unique_type_names(
 }
 
 fn assign_compound_node_names(
-    module: &SirModule,
+    catalog: &dyn LayoutDeclCatalog,
     prefix: &C11Prefix,
     node: &LayoutNode,
     needs_fwd: bool,
@@ -1318,7 +1740,7 @@ fn assign_compound_node_names(
         _ => return,
     };
 
-    let canon = canonical_node_repr(module, node);
+    let canon = canonical_node_repr(catalog, node);
     let (slug, c_type, struct_tag, eq_fn) =
         alloc_unique_type_names(prefix, &base_slug, &canon, false, used_idents);
     types.insert(

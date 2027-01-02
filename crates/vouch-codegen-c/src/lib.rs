@@ -9,10 +9,12 @@
 
 use std::fmt;
 
+pub mod codegen;
 pub mod layout;
 pub mod oracle;
 pub mod vectors;
 
+pub use codegen::{C11CodegenError, C11CodegenOptions, C11CodegenOutput, emit_c11_header};
 pub use layout::{
     C11_ABI_VERSION, C11LayoutRegistry, C11Prefix, EnumLayoutInfo, LayoutNode, StructLayoutInfo,
     TypeCInfo, is_c11_keyword, sanitize_c_ident, validate_prefix,

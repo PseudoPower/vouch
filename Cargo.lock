@@ -459,6 +459,7 @@ dependencies = [
  "vouch-explore",
  "vouch-front",
  "vouch-sir",
+ "vouch-vir",
 ]
 
 [[package]]

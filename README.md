@@ -60,6 +60,7 @@ cargo run -p vouch-cli -- gate --config examples/settlement/vouch.toml --no-cach
 cargo run -p vouch-cli -- clarify examples/abs/loose.vch --target abs --input 'x=-2..=2' --output '-2..=2'
 cargo run -p vouch-cli -- falsify examples/abs/loose.vch --target abs_bad --local-obligations --obligation ensures_0 --input 'x=-3..=3'
 cargo run -p vouch-cli -- codegen examples/checked/v1.vch --target wasm --proof examples/checked/proofs/checked_sorted.vpf --alethe examples/checked/proofs/clamp_nonneg.alethe --proof-target clamp_nonneg --obligation checked:clamp_nonneg/checked_0@clamp_nonneg -o target/gen/checked_verified.wasm
+cargo run -p vouch-cli -- codegen <module.vch> --target c --prefix <prefix> -o target/gen/<module>.h
 ```
 
 ## 一份契约，两种写法
@@ -82,6 +83,7 @@ spec sum(xs: List<Int>) -> Int {
 
 ## 文档
 
+- [Route B v0 工程设计 · 零堆分配 ISO C11 生产代码生成 (`vouch codegen --target c`)](docs/route-b-c11-codegen-design.md) — 共享 `vouch-c11-abi-v1` 零堆数据布局、目标驱动语句级降级、可移植 `CheckedU64` 算术陷阱与 [RB-02/04/05](crates/vouch-codegen-c/tests/route_b_c11_codegen.rs) · [RB-03/06/07](crates/vouch-cli/tests/route_b_c11_cli_matrix.rs) 验收矩阵
 - [S2.3/K2.2 实施计划 · 跨函数值级 Witness `Checked<T, P>` 与清结算全法则证明](docs/s2-k2-part3-implementation-plan.md) — `Checked<T, P>`（`Checked::check` + 两阶段拓扑防环 `Checked::from_proved`）、`vouch codegen` fail-closed 门禁、`examples/settlement/proofs/all_laws.vpf` 四条 Law 全称证明与 [T84–T95 验收矩阵](crates/vouch-cli/tests/s2_k2_part3_checked_matrix.rs)
 - [CartVM RV32IMC 试水示例 (`examples/cartvm_pilot`)](examples/cartvm_pilot/README.md) — `#![no_std] + alloc` 运行时与生成 Rust 代码交叉编译为 RV32IMC `.cart` 镜像，在 `cartvm` 中实测 `u64` / `BigInt` / `@verify + DeltaMap` 指令开销与堆分配，[回归与对拍测试](crates/vouch-cli/tests/cartvm_pilot.rs)
 - [CartOS L3 内存配额账本建模与 C11 差分验证 (`examples/cart_mem`)](examples/cart_mem/README.md) — `cart_mem.c` 跨代多池账本形式化建模、`probe` 歧义暴露、`falsify` 最小反例缩减、`.vpf`/Alethe 2.0 `vcl-k2-v2` 证明与 31 步 C11 实时差分校验，[验证套件](crates/vouch-cli/tests/cart_mem_pilot.rs) · [路线 A C11 Oracle 导出 (`vouch export-c`)](crates/vouch-cli/tests/c11_export_oracle_matrix.rs)

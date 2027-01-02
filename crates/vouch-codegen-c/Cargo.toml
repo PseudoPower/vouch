@@ -13,3 +13,4 @@ num-traits.workspace = true
 vouch-explore.workspace = true
 vouch-front.workspace = true
 vouch-sir.workspace = true
+vouch-vir.workspace = true
