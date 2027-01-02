@@ -173,7 +173,7 @@ fn t3_check_kernel_verifies_all_ledger_contracts_laws_and_decs() {
     let inplace = example_path("inplace.vch");
 
     for (target, expected_decs) in [
-        ("activate_app_impl", 3usize),
+        ("activate_app_impl", 4usize),
         ("retire_app_impl", 1usize),
         ("commit_ticket_impl", 2usize),
         ("release_ticket_impl", 1usize),
@@ -332,6 +332,7 @@ fn t4_falsify_catches_and_shrinks_buggy_partial_write_and_replays_corpus() {
         1
     );
     assert_eq!(shrink["shrunk_input"]["ledger"]["app_pool_bytes"], 1);
+    assert_eq!(shrink["shrunk_input"]["pool"], "App");
     assert_eq!(
         shrink["final_failure"]["inout_after"]["ledger"]["app_reserved"],
         1
@@ -551,7 +552,7 @@ fn main() {
 
     // Valid reserve succeeds -> CandidateAccepted
     let mut obs_ok = RecordingObserver::new();
-    let st_ok = reserve_guarded_checked(&mut ledger, &int(1), 1u64, &int(0), &int(120), &mut obs_ok)
+    let st_ok = reserve_guarded_checked(&mut ledger, &int(1), 1u64, &MemPool::App, &int(120), &mut obs_ok)
         .expect("valid reserve succeeds");
     assert_eq!(st_ok, MemReserveStatus::Ok(1u64));
     assert_eq!(ledger.app_reserved, int(120));
@@ -565,7 +566,7 @@ fn main() {
     //   and falls back to `reserve_inplace` -> `Ok(ErrQuota)`!
     let snapshot_before_fail = ledger.clone();
     let mut obs_fb = RecordingObserver::new();
-    let st_fb = reserve_guarded_checked(&mut ledger, &int(1), 2u64, &int(0), &int(200), &mut obs_fb)
+    let st_fb = reserve_guarded_checked(&mut ledger, &int(1), 2u64, &MemPool::App, &int(200), &mut obs_fb)
         .expect("fallback recovers cleanly");
     assert_eq!(st_fb, MemReserveStatus::ErrQuota);
     assert_eq!(ledger, snapshot_before_fail, "guarded ledger must remain byte-for-byte untouched");
@@ -587,7 +588,7 @@ fn main() {
 
     // Bare unguarded `reserve_buggy_partial_write` faithfully leaves `app_reserved` dirty (320 instead of 120)!
     let mut dirty = snapshot_before_fail;
-    let st_dirty = reserve_buggy_partial_write(&mut dirty, &int(1), 2u64, &int(0), &int(200));
+    let st_dirty = reserve_buggy_partial_write(&mut dirty, &int(1), 2u64, &MemPool::App, &int(200));
     assert_eq!(st_dirty, MemReserveStatus::ErrQuota);
     assert_eq!(dirty.app_reserved, int(320));
     assert!(!ledger_invariant(&dirty));
@@ -930,7 +931,13 @@ fn apply_reserve(
     bytes: i64,
     out_ticket: &mut u64,
 ) {
-    let model_out = reserve_ticket_impl(l, &int(app_gen), svc_id, &int(pool), &int(bytes));
+    let mpool = match pool {
+        0 => MemPool::App,
+        1 => MemPool::System,
+        2 => MemPool::Background,
+        other => panic!("unexpected pool {other}"),
+    };
+    let model_out = reserve_ticket_impl(l, &int(app_gen), svc_id, &mpool, &int(bytes));
 
     // Cross-check `@verify` `reserve_guarded_checked` (CowStage + fallback) produces identical status + ledger!
     let mut guarded_l = l.clone();
@@ -939,7 +946,7 @@ fn apply_reserve(
         &mut guarded_l,
         &int(app_gen),
         svc_id,
-        &int(pool),
+        &mpool,
         &int(bytes),
         &mut obs,
     )

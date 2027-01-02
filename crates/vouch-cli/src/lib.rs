@@ -1314,7 +1314,7 @@ fn exec_check(
                                 let expected_sir_tuple = match (&ve.projected, ve.adapter_ok) {
                                     (Some(proj), true) => Some(VclValue::Tuple(vec![
                                         VclValue::Bool(true),
-                                        sir_to_vcl_val(proj, c_ret_ty),
+                                        sir_to_vcl_val_in_module(&module, proj, c_ret_ty),
                                     ])),
                                     _ => None,
                                 };
@@ -1333,7 +1333,7 @@ fn exec_check(
                                 }
                                 let expected_rhs_tuple = VclValue::Tuple(vec![
                                     VclValue::Bool(true),
-                                    sir_to_vcl_val(exp_sir, c_ret_ty),
+                                    sir_to_vcl_val_in_module(&module, exp_sir, c_ret_ty),
                                 ]);
                                 if expected_rhs_tuple != cert.canonical_value {
                                     return render_divergence(
@@ -1372,7 +1372,7 @@ fn exec_check(
                                 if let Some(exp_sir) = &dec_expect_sir {
                                     let expected_rhs_tuple = VclValue::Tuple(vec![
                                         VclValue::Bool(true),
-                                        sir_to_vcl_val(exp_sir, c_ret_ty),
+                                        sir_to_vcl_val_in_module(&module, exp_sir, c_ret_ty),
                                     ]);
                                     if expected_rhs_tuple != *rhs_value {
                                         return render_divergence(
@@ -1401,7 +1401,8 @@ fn exec_check(
                                     }
                                     if ve.adapter_ok
                                         && let Some(proj) = &ve.projected
-                                        && sir_to_vcl_val(proj, c_ret_ty) != *vcl_obs
+                                        && sir_to_vcl_val_in_module(&module, proj, c_ret_ty)
+                                            != *vcl_obs
                                     {
                                         return render_divergence(
                                             format,
@@ -1467,7 +1468,9 @@ fn exec_check(
                                     ),
                                 );
                             };
-                            if sir_to_vcl_val(sir_val, &target_fn.ret_ty) != cert.canonical_value {
+                            if sir_to_vcl_val_in_module(&module, sir_val, &target_fn.ret_ty)
+                                != cert.canonical_value
+                            {
                                 return render_divergence(
                                     format,
                                     &format!(
@@ -1476,7 +1479,9 @@ fn exec_check(
                                     ),
                                 );
                             }
-                            if sir_to_vcl_val(exp_sir, &target_fn.ret_ty) != cert.canonical_value {
+                            if sir_to_vcl_val_in_module(&module, exp_sir, &target_fn.ret_ty)
+                                != cert.canonical_value
+                            {
                                 return render_divergence(
                                     format,
                                     &format!(
@@ -1507,7 +1512,8 @@ fn exec_check(
                             ..
                         }) => {
                             if let Some(exp_sir) = &dec_expect_sir
-                                && sir_to_vcl_val(exp_sir, &target_fn.ret_ty) != *rhs_value
+                                && sir_to_vcl_val_in_module(&module, exp_sir, &target_fn.ret_ty)
+                                    != *rhs_value
                             {
                                 return render_divergence(
                                     format,
@@ -1518,7 +1524,8 @@ fn exec_check(
                                 );
                             }
                             if let Some(sir_val) = &sir_eval_opt
-                                && sir_to_vcl_val(sir_val, &target_fn.ret_ty) != *lhs_value
+                                && sir_to_vcl_val_in_module(&module, sir_val, &target_fn.ret_ty)
+                                    != *lhs_value
                             {
                                 return render_divergence(
                                     format,
@@ -1583,7 +1590,7 @@ fn exec_check(
                                 let expected_sir_tuple = match (&ve.projected, ve.adapter_ok) {
                                     (Some(proj), true) => Some(VclValue::Tuple(vec![
                                         VclValue::Bool(true),
-                                        sir_to_vcl_val(proj, c_ret_ty),
+                                        sir_to_vcl_val_in_module(&module, proj, c_ret_ty),
                                     ])),
                                     _ => None,
                                 };
@@ -1712,7 +1719,9 @@ fn exec_check(
                                     ),
                                 );
                             };
-                            if sir_to_vcl_val(sir_val, &target_fn.ret_ty) != cert.canonical_value {
+                            if sir_to_vcl_val_in_module(&module, sir_val, &target_fn.ret_ty)
+                                != cert.canonical_value
+                            {
                                 return render_divergence(
                                     format,
                                     &format!(
@@ -1829,7 +1838,7 @@ fn exec_check(
                         let vcl_args: Vec<VclValue> = contract_x
                             .iter()
                             .zip(&contract.params)
-                            .map(|(v, p)| sir_to_vcl_val(v, &p.ty))
+                            .map(|(v, p)| sir_to_vcl_val_in_module(&module, v, &p.ty))
                             .collect();
                         if let Some(proj) = &ve.projected {
                             let goal = make_closed_via_goal(
@@ -1838,7 +1847,7 @@ fn exec_check(
                                 target_fn.version.clone(),
                                 &vcl_args,
                                 ve.adapter_ok,
-                                sir_to_vcl_val(proj, &contract.ret_ty),
+                                sir_to_vcl_val_in_module(&module, proj, &contract.ret_ty),
                             );
                             match check_eval_eq(&admitted, &goal, budget.fuel_per_eval) {
                                 Ok(cert) => {
@@ -1916,13 +1925,13 @@ fn exec_check(
                         let vcl_args: Vec<VclValue> = x
                             .iter()
                             .zip(&target_fn.params)
-                            .map(|(v, p)| sir_to_vcl_val(v, &p.ty))
+                            .map(|(v, p)| sir_to_vcl_val_in_module(&module, v, &p.ty))
                             .collect();
                         let goal = make_closed_value_goal(
                             format!("{}::point_{idx}", target_fn.name),
                             target_fn,
                             &vcl_args,
-                            sir_to_vcl_val(&sir_val, &target_fn.ret_ty),
+                            sir_to_vcl_val_in_module(&module, &sir_val, &target_fn.ret_ty),
                         );
                         match check_eval_eq(&admitted, &goal, budget.fuel_per_eval) {
                             Ok(cert) => {
@@ -2475,6 +2484,14 @@ pub fn verify_certificate_binding(
 }
 
 pub fn sir_to_vcl_val(v: &SirValue, ty: &ValType) -> VclValue {
+    sir_to_vcl_val_opt(None, v, ty)
+}
+
+pub fn sir_to_vcl_val_in_module(module: &SirModule, v: &SirValue, ty: &ValType) -> VclValue {
+    sir_to_vcl_val_opt(Some(module), v, ty)
+}
+
+fn sir_to_vcl_val_opt(module: Option<&SirModule>, v: &SirValue, ty: &ValType) -> VclValue {
     match (v, ty) {
         (SirValue::Bool(b), ValType::Bool) => VclValue::Bool(*b),
         (SirValue::Int(n), ValType::Int) => VclValue::Int(n.clone()),
@@ -2486,7 +2503,7 @@ pub fn sir_to_vcl_val(v: &SirValue, ty: &ValType) -> VclValue {
                 VclValue::Tuple(
                     vs.iter()
                         .zip(ts)
-                        .map(|(iv, it)| sir_to_vcl_val(iv, it))
+                        .map(|(iv, it)| sir_to_vcl_val_opt(module, iv, it))
                         .collect(),
                 )
             }
@@ -2495,16 +2512,22 @@ pub fn sir_to_vcl_val(v: &SirValue, ty: &ValType) -> VclValue {
             elem_ty: lower_val_type(inner_ty),
             value: opt
                 .as_ref()
-                .map(|iv| Box::new(sir_to_vcl_val(iv, inner_ty))),
+                .map(|iv| Box::new(sir_to_vcl_val_opt(module, iv, inner_ty))),
         },
         (SirValue::List(items), ValType::List(elem_ty)) => VclValue::List {
             elem_ty: lower_val_type(elem_ty),
-            items: items.iter().map(|iv| sir_to_vcl_val(iv, elem_ty)).collect(),
+            items: items
+                .iter()
+                .map(|iv| sir_to_vcl_val_opt(module, iv, elem_ty))
+                .collect(),
         },
         (SirValue::Map(entries), ValType::Map(kty, vty)) => {
             let mut ventries = BTreeMap::new();
             for (k, val) in entries {
-                ventries.insert(sir_to_vcl_val(k, kty), sir_to_vcl_val(val, vty));
+                ventries.insert(
+                    sir_to_vcl_val_opt(module, k, kty),
+                    sir_to_vcl_val_opt(module, val, vty),
+                );
             }
             VclValue::Map {
                 key_ty: lower_val_type(kty),
@@ -2512,13 +2535,33 @@ pub fn sir_to_vcl_val(v: &SirValue, ty: &ValType) -> VclValue {
                 entries: ventries,
             }
         }
-        (SirValue::Struct { id, fields, .. }, ValType::Struct(_, _)) => {
-            // Note: `fields` in SirValue are already in declared field order; convert recursively by value shape.
+        (SirValue::Struct { id, fields, .. }, ValType::Struct(sid, _)) => {
+            let sdecl_opt = module.and_then(|m| m.struct_decl(*sid).or_else(|| m.struct_decl(*id)));
             VclValue::Struct {
                 id: StructId(id.0),
                 fields: fields
                     .iter()
-                    .map(|(_, fv)| sir_val_untyped_to_vcl(fv))
+                    .enumerate()
+                    .map(|(idx, (fname, fv))| {
+                        let fty_opt = sdecl_opt.and_then(|sdecl| {
+                            sdecl
+                                .fields
+                                .get(idx)
+                                .filter(|(n, _)| n == fname)
+                                .map(|(_, t)| t)
+                                .or_else(|| {
+                                    sdecl
+                                        .fields
+                                        .iter()
+                                        .find(|(n, _)| n == fname)
+                                        .map(|(_, t)| t)
+                                })
+                        });
+                        match fty_opt {
+                            Some(fty) => sir_to_vcl_val_opt(module, fv, fty),
+                            None => sir_val_untyped_to_vcl(fv),
+                        }
+                    })
                     .collect(),
             }
         }
@@ -2529,19 +2572,28 @@ pub fn sir_to_vcl_val(v: &SirValue, ty: &ValType) -> VclValue {
                 payload,
                 ..
             },
-            ValType::Enum(_, _),
-        ) => VclValue::Enum {
-            id: EnumId(id.0),
-            variant_idx: *variant_idx,
-            payload: payload
-                .as_ref()
-                .map(|pv| Box::new(sir_val_untyped_to_vcl(pv))),
-        },
+            ValType::Enum(eid, _),
+        ) => {
+            let edecl_opt = module.and_then(|m| m.enum_decl(*eid).or_else(|| m.enum_decl(*id)));
+            let pty_opt = edecl_opt
+                .and_then(|e| e.variants.get(*variant_idx))
+                .and_then(|(_, pty)| pty.as_ref());
+            VclValue::Enum {
+                id: EnumId(id.0),
+                variant_idx: *variant_idx,
+                payload: payload.as_ref().map(|pv| {
+                    Box::new(match pty_opt {
+                        Some(pty) => sir_to_vcl_val_opt(module, pv, pty),
+                        None => sir_val_untyped_to_vcl(pv),
+                    })
+                }),
+            }
+        }
         (SirValue::Checked { pred_id, value, .. }, ValType::Checked { inner, .. }) => {
             VclValue::Checked {
                 inner_ty: lower_val_type(inner),
                 pred: DefId(pred_id.0),
-                value: Box::new(sir_to_vcl_val(value, inner)),
+                value: Box::new(sir_to_vcl_val_opt(module, value, inner)),
             }
         }
         _ => sir_val_untyped_to_vcl(v),
@@ -4287,13 +4339,13 @@ fn exec_audit(
                             let sir_tuple = match (&ve.projected, ve.adapter_ok) {
                                 (Some(proj), true) => Some(VclValue::Tuple(vec![
                                     VclValue::Bool(true),
-                                    sir_to_vcl_val(proj, c_ret_ty),
+                                    sir_to_vcl_val_in_module(&module, proj, c_ret_ty),
                                 ])),
                                 _ => None,
                             };
                             let exp_tuple = VclValue::Tuple(vec![
                                 VclValue::Bool(true),
-                                sir_to_vcl_val(&exp_sir, c_ret_ty),
+                                sir_to_vcl_val_in_module(&module, &exp_sir, c_ret_ty),
                             ]);
                             if sir_tuple.as_ref() != Some(&cert.canonical_value)
                                 || exp_tuple != cert.canonical_value
@@ -4324,8 +4376,9 @@ fn exec_audit(
                                     );
                                 }
                             };
-                            if sir_to_vcl_val(&sir_val, &target_fn.ret_ty) != cert.canonical_value
-                                || sir_to_vcl_val(&exp_sir, &target_fn.ret_ty)
+                            if sir_to_vcl_val_in_module(&module, &sir_val, &target_fn.ret_ty)
+                                != cert.canonical_value
+                                || sir_to_vcl_val_in_module(&module, &exp_sir, &target_fn.ret_ty)
                                     != cert.canonical_value
                             {
                                 return render_divergence(
@@ -4371,7 +4424,7 @@ fn exec_audit(
                             let sir_tuple = match (&ve.projected, ve.adapter_ok) {
                                 (Some(proj), true) => Some(VclValue::Tuple(vec![
                                     VclValue::Bool(true),
-                                    sir_to_vcl_val(proj, c_ret_ty),
+                                    sir_to_vcl_val_in_module(&module, proj, c_ret_ty),
                                 ])),
                                 _ => None,
                             };
@@ -4403,7 +4456,9 @@ fn exec_audit(
                                     );
                                 }
                             };
-                            if sir_to_vcl_val(&sir_val, &target_fn.ret_ty) != cert.canonical_value {
+                            if sir_to_vcl_val_in_module(&module, &sir_val, &target_fn.ret_ty)
+                                != cert.canonical_value
+                            {
                                 return render_divergence(
                                     format,
                                     &format!(

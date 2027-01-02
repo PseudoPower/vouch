@@ -5,7 +5,7 @@
 [[inputs]]
 app_gen = 1
 svc_id = 2
-pool = 0
+pool = "App"
 bytes = 64
 
 [inputs.ledger]

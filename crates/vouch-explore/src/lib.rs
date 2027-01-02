@@ -15,7 +15,7 @@ pub use shrink::{
     TypedCorpusValue, falsify_candidate, load_corpus, save_corpus, shrink_counterexample,
 };
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use num_bigint::BigInt;
@@ -215,6 +215,20 @@ impl Default for SamplingProfile {
 
 impl SamplingProfile {
     pub fn sample_type(&self, module: &SirModule, ty: &ValType, max_items: usize) -> Vec<SirValue> {
+        self.sample_type_depth(module, ty, max_items, 0)
+    }
+
+    fn sample_type_depth(
+        &self,
+        module: &SirModule,
+        ty: &ValType,
+        max_items: usize,
+        depth: usize,
+    ) -> Vec<SirValue> {
+        const MAX_SAMPLE_DEPTH: usize = 5;
+        if max_items == 0 {
+            return vec![];
+        }
         match ty {
             ValType::Bool => vec![SirValue::Bool(false), SirValue::Bool(true)],
             ValType::U64 => self.u64_keys.iter().copied().map(SirValue::U64).collect(),
@@ -239,7 +253,105 @@ impl SamplingProfile {
                 }
                 maps.into_iter().map(SirValue::Map).collect()
             }
+            ValType::Map(k_ty, v_ty) => {
+                let mut out = vec![SirValue::Map(BTreeMap::new())];
+                if max_items == 1 || depth >= MAX_SAMPLE_DEPTH {
+                    return out;
+                }
+                let dedup_take = |items: Vec<SirValue>, cap: usize| -> Vec<SirValue> {
+                    let mut seen_items = BTreeSet::new();
+                    let mut acc = Vec::new();
+                    for item in items {
+                        if seen_items.insert(item.clone()) {
+                            acc.push(item);
+                            if acc.len() >= cap {
+                                break;
+                            }
+                        }
+                    }
+                    acc
+                };
+                let keys = dedup_take(self.sample_type_depth(module, k_ty, 4, depth + 1), 3);
+                let vals = dedup_take(self.sample_type_depth(module, v_ty, 3, depth + 1), 3);
+
+                if !keys.is_empty() && !vals.is_empty() {
+                    fn push_unique_map(
+                        out: &mut Vec<SirValue>,
+                        seen: &mut BTreeSet<SirValue>,
+                        max_items: usize,
+                        m: BTreeMap<SirValue, SirValue>,
+                    ) -> bool {
+                        if out.len() >= max_items {
+                            return false;
+                        }
+                        let sv = SirValue::Map(m);
+                        if seen.insert(sv.clone()) {
+                            out.push(sv);
+                        }
+                        out.len() < max_items
+                    }
+
+                    let mut seen = BTreeSet::new();
+                    seen.insert(out[0].clone());
+
+                    'one: for k in &keys {
+                        for v in &vals {
+                            if !push_unique_map(
+                                &mut out,
+                                &mut seen,
+                                max_items,
+                                BTreeMap::from([(k.clone(), v.clone())]),
+                            ) {
+                                break 'one;
+                            }
+                        }
+                    }
+
+                    if out.len() < max_items && keys.len() >= 2 {
+                        'two: for v0 in &vals {
+                            for v1 in &vals {
+                                if !push_unique_map(
+                                    &mut out,
+                                    &mut seen,
+                                    max_items,
+                                    BTreeMap::from([
+                                        (keys[0].clone(), v0.clone()),
+                                        (keys[1].clone(), v1.clone()),
+                                    ]),
+                                ) {
+                                    break 'two;
+                                }
+                            }
+                        }
+                    }
+
+                    if out.len() < max_items && keys.len() >= 3 {
+                        'three: for v0 in &vals {
+                            for v1 in &vals {
+                                for v2 in &vals {
+                                    if !push_unique_map(
+                                        &mut out,
+                                        &mut seen,
+                                        max_items,
+                                        BTreeMap::from([
+                                            (keys[0].clone(), v0.clone()),
+                                            (keys[1].clone(), v1.clone()),
+                                            (keys[2].clone(), v2.clone()),
+                                        ]),
+                                    ) {
+                                        break 'three;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                out
+            }
             ValType::Struct(sid, sname) => {
+                if depth > MAX_SAMPLE_DEPTH {
+                    return vec![];
+                }
                 let Some(sdecl) = module.struct_decl(*sid) else {
                     return vec![];
                 };
@@ -253,7 +365,7 @@ impl SamplingProfile {
                             .map(|n| SirValue::Int(BigInt::from(n)))
                             .collect()
                     } else {
-                        self.sample_type(module, fty, 16)
+                        self.sample_type_depth(module, fty, 16, depth + 1)
                     };
                     let mut next = Vec::new();
                     for prefix in &acc {
@@ -285,8 +397,64 @@ impl SamplingProfile {
                     })
                     .collect()
             }
+            ValType::Enum(eid, ename) => {
+                let Some(edecl) = module.enum_decl(*eid) else {
+                    return vec![];
+                };
+                let mut out = Vec::new();
+                for (vidx, (vname, pty_opt)) in edecl.variants.iter().enumerate() {
+                    if pty_opt.is_none() {
+                        out.push(SirValue::Enum {
+                            id: *eid,
+                            enum_name: ename.clone(),
+                            variant_idx: vidx,
+                            variant_name: vname.clone(),
+                            payload: None,
+                        });
+                        if out.len() >= max_items {
+                            return out;
+                        }
+                    }
+                }
+                if out.len() < max_items && depth < MAX_SAMPLE_DEPTH {
+                    let mut variant_samples: Vec<(usize, &str, Vec<SirValue>)> = Vec::new();
+                    for (vidx, (vname, pty_opt)) in edecl.variants.iter().enumerate() {
+                        if let Some(pty) = pty_opt {
+                            let pvals = self.sample_type_depth(module, pty, 8, depth + 1);
+                            if !pvals.is_empty() {
+                                variant_samples.push((vidx, vname.as_str(), pvals));
+                            }
+                        }
+                    }
+                    let max_round = variant_samples
+                        .iter()
+                        .map(|(_, _, pvals)| pvals.len())
+                        .max()
+                        .unwrap_or(0);
+                    'rr: for round in 0..max_round {
+                        for (vidx, vname, pvals) in &variant_samples {
+                            if let Some(pv) = pvals.get(round) {
+                                out.push(SirValue::Enum {
+                                    id: *eid,
+                                    enum_name: ename.clone(),
+                                    variant_idx: *vidx,
+                                    variant_name: (*vname).to_string(),
+                                    payload: Some(Box::new(pv.clone())),
+                                });
+                                if out.len() >= max_items {
+                                    break 'rr;
+                                }
+                            }
+                        }
+                    }
+                }
+                out
+            }
             ValType::List(elem_ty) => {
-                let elems = self.sample_type(module, elem_ty, 8);
+                if depth > MAX_SAMPLE_DEPTH {
+                    return vec![SirValue::List(vec![])];
+                }
+                let elems = self.sample_type_depth(module, elem_ty, 8, depth + 1);
                 let mut out = vec![SirValue::List(vec![])];
                 let mut current_level: Vec<Vec<SirValue>> = vec![vec![]];
                 for _len in 1..=self.list_max_len {
@@ -309,8 +477,13 @@ impl SamplingProfile {
                 out
             }
             ValType::Option(inner_ty) => {
+                if depth > MAX_SAMPLE_DEPTH {
+                    return vec![SirValue::Option(None)];
+                }
                 let mut out = vec![SirValue::Option(None)];
-                for v in self.sample_type(module, inner_ty, max_items.saturating_sub(1)) {
+                for v in
+                    self.sample_type_depth(module, inner_ty, max_items.saturating_sub(1), depth + 1)
+                {
                     if out.len() >= max_items {
                         break;
                     }
@@ -322,10 +495,13 @@ impl SamplingProfile {
                 if elem_tys.is_empty() {
                     return vec![SirValue::Tuple(vec![])];
                 }
+                if depth > MAX_SAMPLE_DEPTH {
+                    return vec![];
+                }
                 let per_slot = if elem_tys.len() >= 3 { 4 } else { 8 };
                 let mut acc: Vec<Vec<SirValue>> = vec![Vec::new()];
                 for ety in elem_tys {
-                    let evals = self.sample_type(module, ety, per_slot);
+                    let evals = self.sample_type_depth(module, ety, per_slot, depth + 1);
                     if evals.is_empty() {
                         return vec![];
                     }
@@ -349,7 +525,7 @@ impl SamplingProfile {
                 pred_id,
                 pred_name,
             } => {
-                if max_items == 0 {
+                if depth > MAX_SAMPLE_DEPTH {
                     return vec![];
                 }
                 let inner_cap = max_items.saturating_mul(8).max(32);
@@ -359,7 +535,7 @@ impl SamplingProfile {
                     .or_else(|| module.find_function(pred_name))
                     .map_or(*pred_id, |f| f.id);
                 let mut out = Vec::new();
-                for cand in self.sample_type(module, inner, inner_cap) {
+                for cand in self.sample_type_depth(module, inner, inner_cap, depth + 1) {
                     if eval_checked_predicate(module, resolved_pred_id, pred_name, &cand, fuel) {
                         out.push(SirValue::Checked {
                             pred_id: resolved_pred_id,
@@ -373,7 +549,6 @@ impl SamplingProfile {
                 }
                 out
             }
-            _ => vec![],
         }
     }
 

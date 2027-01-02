@@ -75,13 +75,20 @@ pub struct SvcPolicy {
     allow_background: bool,
 }
 
-/// Ticket ledger slot (`cart_mem_entry_t`; `pool`: 0 = APP, 1 = SYSTEM, 2 = BACKGROUND).
+/// Memory pool discriminator (`cart_mem_pool_t`).
+pub enum MemPool {
+    App,
+    System,
+    Background,
+}
+
+/// Ticket ledger slot (`cart_mem_entry_t`).
 pub struct TicketEntry {
     ticket: u64,
     app_gen: Int,
     bytes: Int,
     svc_id: u64,
-    pool: Int,
+    pool: MemPool,
     committed: bool,
 }
 
@@ -173,7 +180,7 @@ pub total fn distinct_services(services: List<SvcPolicy>) -> bool {
     true
 }
 
-pub total fn sum_pool_bytes(entries: List<TicketEntry>, pool: Int, committed: bool) -> Int {
+pub total fn sum_pool_bytes(entries: List<TicketEntry>, pool: MemPool, committed: bool) -> Int {
     entries
         .filter(|e| e.pool == pool && e.committed == committed)
         .map(|e| e.bytes)
@@ -185,7 +192,7 @@ pub total fn sum_active_bytes(entries: List<TicketEntry>, app_gen: Int, committe
         0
     } else {
         entries
-            .filter(|e| e.pool == 0 && e.app_gen == app_gen && e.committed == committed)
+            .filter(|e| e.pool == MemPool::App && e.app_gen == app_gen && e.committed == committed)
             .map(|e| e.bytes)
             .sum()
     }
@@ -193,7 +200,7 @@ pub total fn sum_active_bytes(entries: List<TicketEntry>, app_gen: Int, committe
 
 pub total fn sum_service_app_bytes(entries: List<TicketEntry>, app_gen: Int, svc_id: u64) -> Int {
     entries
-        .filter(|e| e.pool == 0 && e.app_gen == app_gen && e.svc_id == svc_id)
+        .filter(|e| e.pool == MemPool::App && e.app_gen == app_gen && e.svc_id == svc_id)
         .map(|e| e.bytes)
         .sum()
 }
@@ -225,25 +232,31 @@ pub total fn ledger_invariant(l: MemLedger) -> bool {
         {
             return false;
         }
-        if e.pool == 0 {
-            if e.app_gen <= 0 || e.app_gen > l.last_gen {
-                return false;
+        match e.pool {
+            MemPool::App => {
+                if e.app_gen <= 0 || e.app_gen > l.last_gen {
+                    return false;
+                }
             }
-        } else if e.pool == 1 || e.pool == 2 {
-            if e.app_gen != 0 {
-                return false;
+            MemPool::System => {
+                if e.app_gen != 0 {
+                    return false;
+                }
             }
-        } else {
-            return false;
+            MemPool::Background => {
+                if e.app_gen != 0 {
+                    return false;
+                }
+            }
         }
     }
 
-    let app_res = sum_pool_bytes(l.entries, 0, false);
-    let app_com = sum_pool_bytes(l.entries, 0, true);
-    let sys_res = sum_pool_bytes(l.entries, 1, false);
-    let sys_com = sum_pool_bytes(l.entries, 1, true);
-    let bg_res = sum_pool_bytes(l.entries, 2, false);
-    let bg_com = sum_pool_bytes(l.entries, 2, true);
+    let app_res = sum_pool_bytes(l.entries, MemPool::App, false);
+    let app_com = sum_pool_bytes(l.entries, MemPool::App, true);
+    let sys_res = sum_pool_bytes(l.entries, MemPool::System, false);
+    let sys_com = sum_pool_bytes(l.entries, MemPool::System, true);
+    let bg_res = sum_pool_bytes(l.entries, MemPool::Background, false);
+    let bg_com = sum_pool_bytes(l.entries, MemPool::Background, true);
     let act_res = sum_active_bytes(l.entries, l.app_gen, false);
     let act_com = sum_active_bytes(l.entries, l.app_gen, true);
 
@@ -443,7 +456,7 @@ pub total fn reserve_ticket_model(
     ledger: MemLedger,
     app_gen: Int,
     svc_id: u64,
-    pool: Int,
+    pool: MemPool,
     bytes: Int,
 ) -> MemOutcome {
     let max_u32 = 4294967295;
@@ -464,36 +477,38 @@ pub total fn reserve_ticket_model(
         None => return MemOutcome::Err(MemErr::Invalid),
     };
 
-    if pool == 0 {
-        if app_gen <= 0 || app_gen != ledger.app_gen {
-            return MemOutcome::Err(MemErr::Stale);
+    match pool {
+        MemPool::App => {
+            if app_gen <= 0 || app_gen != ledger.app_gen {
+                return MemOutcome::Err(MemErr::Stale);
+            }
+            if bytes > ledger.grant_bytes - (ledger.active_reserved + ledger.active_committed) {
+                return MemOutcome::Err(MemErr::Quota);
+            }
+            if bytes > ledger.app_pool_bytes - (ledger.app_reserved + ledger.app_committed) {
+                return MemOutcome::Err(MemErr::Quota);
+            }
+            let service_bytes = sum_service_app_bytes(ledger.entries, app_gen, svc_id);
+            if bytes > policy.max_app_bytes - service_bytes {
+                return MemOutcome::Err(MemErr::Quota);
+            }
         }
-        if bytes > ledger.grant_bytes - (ledger.active_reserved + ledger.active_committed) {
-            return MemOutcome::Err(MemErr::Quota);
+        MemPool::System => {
+            if app_gen != 0 || !policy.allow_system {
+                return MemOutcome::Err(MemErr::Denied);
+            }
+            if bytes > ledger.system_pool_bytes - (ledger.sys_reserved + ledger.sys_committed) {
+                return MemOutcome::Err(MemErr::Quota);
+            }
         }
-        if bytes > ledger.app_pool_bytes - (ledger.app_reserved + ledger.app_committed) {
-            return MemOutcome::Err(MemErr::Quota);
+        MemPool::Background => {
+            if app_gen != 0 || !policy.allow_background {
+                return MemOutcome::Err(MemErr::Denied);
+            }
+            if bytes > ledger.background_pool_bytes - (ledger.bg_reserved + ledger.bg_committed) {
+                return MemOutcome::Err(MemErr::Quota);
+            }
         }
-        let service_bytes = sum_service_app_bytes(ledger.entries, app_gen, svc_id);
-        if bytes > policy.max_app_bytes - service_bytes {
-            return MemOutcome::Err(MemErr::Quota);
-        }
-    } else if pool == 1 {
-        if app_gen != 0 || !policy.allow_system {
-            return MemOutcome::Err(MemErr::Denied);
-        }
-        if bytes > ledger.system_pool_bytes - (ledger.sys_reserved + ledger.sys_committed) {
-            return MemOutcome::Err(MemErr::Quota);
-        }
-    } else if pool == 2 {
-        if app_gen != 0 || !policy.allow_background {
-            return MemOutcome::Err(MemErr::Denied);
-        }
-        if bytes > ledger.background_pool_bytes - (ledger.bg_reserved + ledger.bg_committed) {
-            return MemOutcome::Err(MemErr::Quota);
-        }
-    } else {
-        return MemOutcome::Err(MemErr::Invalid);
     }
 
     if ledger.entries.len() >= 64 {
@@ -514,19 +529,19 @@ pub total fn reserve_ticket_model(
         committed: false,
     });
 
-    let new_app_res = if pool == 0 { ledger.app_reserved + bytes } else { ledger.app_reserved };
+    let new_app_res = if pool == MemPool::App { ledger.app_reserved + bytes } else { ledger.app_reserved };
     let new_app_occ = new_app_res + ledger.app_committed;
     let new_app_peak = if ledger.app_peak < new_app_occ { new_app_occ } else { ledger.app_peak };
 
-    let new_act_res = if pool == 0 { ledger.active_reserved + bytes } else { ledger.active_reserved };
+    let new_act_res = if pool == MemPool::App { ledger.active_reserved + bytes } else { ledger.active_reserved };
     let new_act_occ = new_act_res + ledger.active_committed;
     let new_act_peak = if ledger.active_peak < new_act_occ { new_act_occ } else { ledger.active_peak };
 
-    let new_sys_res = if pool == 1 { ledger.sys_reserved + bytes } else { ledger.sys_reserved };
+    let new_sys_res = if pool == MemPool::System { ledger.sys_reserved + bytes } else { ledger.sys_reserved };
     let new_sys_occ = new_sys_res + ledger.sys_committed;
     let new_sys_peak = if ledger.sys_peak < new_sys_occ { new_sys_occ } else { ledger.sys_peak };
 
-    let new_bg_res = if pool == 2 { ledger.bg_reserved + bytes } else { ledger.bg_reserved };
+    let new_bg_res = if pool == MemPool::Background { ledger.bg_reserved + bytes } else { ledger.bg_reserved };
     let new_bg_occ = new_bg_res + ledger.bg_committed;
     let new_bg_peak = if ledger.bg_peak < new_bg_occ { new_bg_occ } else { ledger.bg_peak };
 
@@ -564,7 +579,7 @@ contract reserve_ticket@v1(
     ledger: MemLedger,
     app_gen: Int,
     svc_id: u64,
-    pool: Int,
+    pool: MemPool,
     bytes: Int,
 ) -> MemOutcome
     requires ledger_invariant(ledger)
@@ -574,7 +589,7 @@ pub total fn reserve_ticket_impl(
     ledger: MemLedger,
     app_gen: Int,
     svc_id: u64,
-    pool: Int,
+    pool: MemPool,
     bytes: Int,
 ) -> MemOutcome implements reserve_ticket@v1 {
     reserve_ticket_model(ledger, app_gen, svc_id, pool, bytes)
@@ -630,14 +645,14 @@ pub total fn commit_ticket_model(ledger: MemLedger, ticket: u64, actual: Int) ->
         active_reserved: if is_active { ledger.active_reserved - entry.bytes } else { ledger.active_reserved },
         active_committed: if is_active { ledger.active_committed + actual } else { ledger.active_committed },
         active_peak: ledger.active_peak,
-        app_reserved: if entry.pool == 0 { ledger.app_reserved - entry.bytes } else { ledger.app_reserved },
-        app_committed: if entry.pool == 0 { ledger.app_committed + actual } else { ledger.app_committed },
+        app_reserved: if entry.pool == MemPool::App { ledger.app_reserved - entry.bytes } else { ledger.app_reserved },
+        app_committed: if entry.pool == MemPool::App { ledger.app_committed + actual } else { ledger.app_committed },
         app_peak: ledger.app_peak,
-        sys_reserved: if entry.pool == 1 { ledger.sys_reserved - entry.bytes } else { ledger.sys_reserved },
-        sys_committed: if entry.pool == 1 { ledger.sys_committed + actual } else { ledger.sys_committed },
+        sys_reserved: if entry.pool == MemPool::System { ledger.sys_reserved - entry.bytes } else { ledger.sys_reserved },
+        sys_committed: if entry.pool == MemPool::System { ledger.sys_committed + actual } else { ledger.sys_committed },
         sys_peak: ledger.sys_peak,
-        bg_reserved: if entry.pool == 2 { ledger.bg_reserved - entry.bytes } else { ledger.bg_reserved },
-        bg_committed: if entry.pool == 2 { ledger.bg_committed + actual } else { ledger.bg_committed },
+        bg_reserved: if entry.pool == MemPool::Background { ledger.bg_reserved - entry.bytes } else { ledger.bg_reserved },
+        bg_committed: if entry.pool == MemPool::Background { ledger.bg_committed + actual } else { ledger.bg_committed },
         bg_peak: ledger.bg_peak,
         entries: next_entries,
         last_ticket: ledger.last_ticket,
@@ -675,12 +690,12 @@ pub total fn release_ticket_model(ledger: MemLedger, ticket: u64) -> MemOutcome 
     let is_active = entry.app_gen != 0 && entry.app_gen == ledger.app_gen;
     let act_res = if is_active && !entry.committed { ledger.active_reserved - entry.bytes } else { ledger.active_reserved };
     let act_com = if is_active && entry.committed { ledger.active_committed - entry.bytes } else { ledger.active_committed };
-    let app_res = if entry.pool == 0 && !entry.committed { ledger.app_reserved - entry.bytes } else { ledger.app_reserved };
-    let app_com = if entry.pool == 0 && entry.committed { ledger.app_committed - entry.bytes } else { ledger.app_committed };
-    let sys_res = if entry.pool == 1 && !entry.committed { ledger.sys_reserved - entry.bytes } else { ledger.sys_reserved };
-    let sys_com = if entry.pool == 1 && entry.committed { ledger.sys_committed - entry.bytes } else { ledger.sys_committed };
-    let bg_res = if entry.pool == 2 && !entry.committed { ledger.bg_reserved - entry.bytes } else { ledger.bg_reserved };
-    let bg_com = if entry.pool == 2 && entry.committed { ledger.bg_committed - entry.bytes } else { ledger.bg_committed };
+    let app_res = if entry.pool == MemPool::App && !entry.committed { ledger.app_reserved - entry.bytes } else { ledger.app_reserved };
+    let app_com = if entry.pool == MemPool::App && entry.committed { ledger.app_committed - entry.bytes } else { ledger.app_committed };
+    let sys_res = if entry.pool == MemPool::System && !entry.committed { ledger.sys_reserved - entry.bytes } else { ledger.sys_reserved };
+    let sys_com = if entry.pool == MemPool::System && entry.committed { ledger.sys_committed - entry.bytes } else { ledger.sys_committed };
+    let bg_res = if entry.pool == MemPool::Background && !entry.committed { ledger.bg_reserved - entry.bytes } else { ledger.bg_reserved };
+    let bg_com = if entry.pool == MemPool::Background && entry.committed { ledger.bg_committed - entry.bytes } else { ledger.bg_committed };
 
     MemOutcome::Ok(MemLedger {
         max_app_host_bytes: ledger.max_app_host_bytes,
@@ -750,7 +765,7 @@ pub total fn make_gen1_svc_ledger(pool_cap: Int, svc_cap: Int) -> MemLedger {
 
 pub total fn make_gen1_reserved(grant: Int, req: Int) -> MemLedger {
     let l1 = make_gen1_svc_ledger(grant, grant);
-    unwrap_ok_ledger(reserve_ticket_model(l1, 1, 1u64, 0, req), l1)
+    unwrap_ok_ledger(reserve_ticket_model(l1, 1, 1u64, MemPool::App, req), l1)
 }
 
 pub total fn make_gen2_with_retired_gen1(req1: Int, grant2: Int) -> MemLedger {
@@ -768,17 +783,17 @@ pub total fn make_gen2_with_retired_gen1(req1: Int, grant2: Int) -> MemLedger {
         }],
     );
     let l1 = unwrap_ok_ledger(activate_app_model(l0, 1, req1, req1), l0);
-    let l1_res = unwrap_ok_ledger(reserve_ticket_model(l1, 1, 1u64, 0, req1), l1);
+    let l1_res = unwrap_ok_ledger(reserve_ticket_model(l1, 1, 1u64, MemPool::App, req1), l1);
     let l_ret = retire_app_model(l1_res, false);
     let l2 = unwrap_ok_ledger(activate_app_model(l_ret, 2, grant2, grant2), l_ret);
-    unwrap_ok_ledger(reserve_ticket_model(l2, 2, 1u64, 0, 1), l2)
+    unwrap_ok_ledger(reserve_ticket_model(l2, 2, 1u64, MemPool::App, 1), l2)
 }
 
 law conservation_and_bounds(
     ledger: MemLedger,
     app_gen: Int,
     svc_id: u64,
-    pool: Int,
+    pool: MemPool,
     bytes: Int
 ) for reserve_ticket@v1 {
     outcome_invariant(reserve_ticket(ledger, app_gen, svc_id, pool, bytes))
@@ -791,11 +806,11 @@ law reserve_per_service_cap_enforced(
 ) for reserve_ticket@v1
     requires 0 < svc_cap && svc_cap < req && req <= pool_cap
 {
-    let over = match reserve_ticket(make_gen1_svc_ledger(pool_cap, svc_cap), 1, 1u64, 0, req) {
+    let over = match reserve_ticket(make_gen1_svc_ledger(pool_cap, svc_cap), 1, 1u64, MemPool::App, req) {
         MemOutcome::Err(MemErr::Quota) => true,
         _ => false,
     };
-    let ok = match reserve_ticket(make_gen1_svc_ledger(pool_cap, svc_cap), 1, 1u64, 0, svc_cap) {
+    let ok = match reserve_ticket(make_gen1_svc_ledger(pool_cap, svc_cap), 1, 1u64, MemPool::App, svc_cap) {
         MemOutcome::Reserved(next, _) => ledger_invariant(next),
         _ => false,
     };
@@ -815,14 +830,14 @@ law commit_returns_unused_allowance(grant: Int, req: Int, actual: Int) for commi
                 && l2.active_peak == req
                 && l2.app_peak == req;
             let reuse_ok = if grant - actual > 0 {
-                match reserve_ticket_model(l2, 1, 1u64, 0, grant - actual) {
+                match reserve_ticket_model(l2, 1, 1u64, MemPool::App, grant - actual) {
                     MemOutcome::Reserved(l3, _) => ledger_invariant(l3),
                     _ => false,
                 }
             } else {
                 true
             };
-            let cap_ok = match reserve_ticket_model(l2, 1, 1u64, 0, grant - actual + 1) {
+            let cap_ok = match reserve_ticket_model(l2, 1, 1u64, MemPool::App, grant - actual + 1) {
                 MemOutcome::Err(MemErr::Quota) => true,
                 _ => false,
             };
@@ -893,7 +908,7 @@ decision DEC_MEM_001 for activate_app@v1 {
                 ),
                 0,
                 1u64,
-                1,
+                MemPool::System,
                 64,
             ),
             empty_ledger(512, 1024, 256, 0, []),
@@ -950,7 +965,7 @@ decision DEC_MEM_004 for reserve_ticket@v1 {
         ),
         2,
         1u64,
-        0,
+        MemPool::App,
         320,
     ),
     expect: MemOutcome::Err(MemErr::Quota),
@@ -985,7 +1000,7 @@ decision DEC_MEM_007 for reserve_ticket@v1 {
         retire_app_model(make_gen1_reserved(512, 64), true),
         1,
         1u64,
-        0,
+        MemPool::App,
         16,
     ),
     expect: MemOutcome::Err(MemErr::Stale),
@@ -1013,7 +1028,7 @@ decision DEC_MEM_009_RELEASE_COMMITTED for release_ticket@v1 {
         unwrap_ok_ledger(
             commit_ticket_model(
                 unwrap_ok_ledger(
-                    reserve_ticket_model(make_gen1_reserved(512, 64), 1, 1u64, 0, 32),
+                    reserve_ticket_model(make_gen1_reserved(512, 64), 1, 1u64, MemPool::App, 32),
                     make_gen1_reserved(512, 64),
                 ),
                 1u64,
@@ -1033,4 +1048,39 @@ decision DEC_MEM_009_RELEASE_COMMITTED for release_ticket@v1 {
         _ => false,
     },
     rationale: "release frees committed ticket charges from both active and app_pool while preserving high-water peaks",
+}
+
+decision DEC_MEM_010_EMPTY_LISTS_ACTIVATE for activate_app@v1 {
+    input: (
+        empty_ledger(512, 1024, 256, 0, []),
+        1,
+        64,
+        0,
+    ),
+    expect: MemOutcome::Ok(MemLedger {
+        max_app_host_bytes: 512,
+        app_pool_bytes: 1024,
+        system_pool_bytes: 256,
+        background_pool_bytes: 0,
+        services: [],
+        app_gen: 1,
+        grant_bytes: 512,
+        active_reserved: 0,
+        active_committed: 0,
+        active_peak: 0,
+        app_reserved: 0,
+        app_committed: 0,
+        app_peak: 0,
+        sys_reserved: 0,
+        sys_committed: 0,
+        sys_peak: 0,
+        bg_reserved: 0,
+        bg_committed: 0,
+        bg_peak: 0,
+        entries: [],
+        last_ticket: 0u64,
+        last_gen: 1,
+        stopping: false,
+    }),
+    rationale: "exact MemOutcome::Ok(MemLedger) check with empty services and empty entries lists under check --kernel",
 }

@@ -7,7 +7,7 @@ proof_module reserve_soundness for reserve_guarded {
         ledger: MemLedger,
         app_gen: Int,
         svc_id: u64,
-        pool: Int,
+        pool: MemPool,
         bytes: Int,
         out: MemOutcome,
     ):
@@ -34,7 +34,7 @@ proof_module reserve_soundness for reserve_guarded {
         ledger: MemLedger,
         app_gen: Int,
         svc_id: u64,
-        pool: Int,
+        pool: MemPool,
         bytes: Int,
         out: MemOutcome,
     ):

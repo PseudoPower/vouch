@@ -6,7 +6,7 @@ use serde::Deserialize;
 use vouch_explore::{
     InputDomainSpec, OutputDomainSpec, SamplingProfile, ScalarDomain, SirValue, evaluate_function,
 };
-use vouch_front::ast::ValType;
+use vouch_front::ast::{EnumId, ValType};
 use vouch_front::span::{DiagCode, Diagnostic};
 use vouch_sir::{SirModule, SirParam};
 
@@ -564,6 +564,60 @@ fn parse_toml_output_domain(
     ))
 }
 
+fn lookup_enum_variant<'a>(
+    module: &'a SirModule,
+    eid: EnumId,
+    ename: &str,
+    vname: &str,
+    context: &str,
+) -> Result<(usize, &'a str, Option<&'a ValType>), Diagnostic> {
+    let edecl = module.enum_decl(eid).ok_or_else(|| {
+        Diagnostic::new(
+            DiagCode::E0002InvalidDomain,
+            format!("unknown enum '{ename}' for '{context}'"),
+            None,
+        )
+    })?;
+    let (vidx, (decl_vname, payload_opt)) = edecl
+        .variants
+        .iter()
+        .enumerate()
+        .find(|(_, (vn, _))| vn == vname)
+        .ok_or_else(|| {
+            Diagnostic::new(
+                DiagCode::E0002InvalidDomain,
+                format!("enum '{ename}' has no variant '{vname}' for '{context}'"),
+                None,
+            )
+        })?;
+    Ok((vidx, decl_vname.as_str(), payload_opt.as_ref()))
+}
+
+fn unit_enum_from_name(
+    module: &SirModule,
+    eid: EnumId,
+    ename: &str,
+    vname: &str,
+    context: &str,
+    payload_err: impl FnOnce(&str) -> String,
+) -> Result<SirValue, Diagnostic> {
+    let (vidx, decl_vname, payload_opt) = lookup_enum_variant(module, eid, ename, vname, context)?;
+    if payload_opt.is_some() {
+        return Err(Diagnostic::new(
+            DiagCode::E0002InvalidDomain,
+            payload_err(decl_vname),
+            None,
+        ));
+    }
+    Ok(SirValue::Enum {
+        id: eid,
+        enum_name: ename.to_string(),
+        variant_idx: vidx,
+        variant_name: decl_vname.to_string(),
+        payload: None,
+    })
+}
+
 fn toml_value_to_sir(
     module: &SirModule,
     val: &toml::Value,
@@ -584,6 +638,61 @@ fn toml_value_to_sir(
             Ok(SirValue::Int(n))
         }
         (ValType::U64, toml::Value::Integer(i)) if *i >= 0 => Ok(SirValue::U64(*i as u64)),
+        (ValType::Tuple(elem_tys), toml::Value::Array(arr)) => {
+            if arr.len() != elem_tys.len() {
+                return Err(Diagnostic::new(
+                    DiagCode::E0002InvalidDomain,
+                    format!(
+                        "tuple '{name}' expected {} element(s), got {}",
+                        elem_tys.len(),
+                        arr.len()
+                    ),
+                    None,
+                ));
+            }
+            let mut items = Vec::with_capacity(arr.len());
+            for (idx, (item, ety)) in arr.iter().zip(elem_tys.iter()).enumerate() {
+                items.push(toml_value_to_sir(
+                    module,
+                    item,
+                    ety,
+                    &format!("{name}[{idx}]"),
+                )?);
+            }
+            Ok(SirValue::Tuple(items))
+        }
+        (ValType::Option(_), toml::Value::String(s)) if s == "None" => Ok(SirValue::Option(None)),
+        (ValType::Option(inner_ty), toml::Value::Table(tbl)) if tbl.len() == 1 => {
+            let (k, raw) = tbl.iter().next().unwrap();
+            match k.as_str() {
+                "None" => {
+                    let is_empty_unit = matches!(raw, toml::Value::Boolean(true))
+                        || matches!(raw, toml::Value::Table(t) if t.is_empty());
+                    if is_empty_unit {
+                        Ok(SirValue::Option(None))
+                    } else {
+                        Err(Diagnostic::new(
+                            DiagCode::E0002InvalidDomain,
+                            format!(
+                                "invalid `None` payload for Option '{name}'; expected `true` or `{{}}`"
+                            ),
+                            None,
+                        ))
+                    }
+                }
+                "Some" => Ok(SirValue::Option(Some(Box::new(toml_value_to_sir(
+                    module,
+                    raw,
+                    inner_ty,
+                    &format!("{name}.Some"),
+                )?)))),
+                other => Err(Diagnostic::new(
+                    DiagCode::E0002InvalidDomain,
+                    format!("unknown Option key '{other}' for '{name}'; expected `Some` or `None`"),
+                    None,
+                )),
+            }
+        }
         (ValType::List(elem_ty), toml::Value::Array(arr)) => {
             let mut items = Vec::with_capacity(arr.len());
             for (idx, item) in arr.iter().enumerate() {
@@ -656,6 +765,13 @@ fn toml_value_to_sir(
                         })?;
                         SirValue::Int(n)
                     }
+                    ValType::Enum(eid, ename) => {
+                        unit_enum_from_name(module, *eid, ename, k_str, name, |decl_vname| {
+                            format!(
+                                "enum variant '{ename}::{decl_vname}' in '{name}' carries a payload and cannot be used as a TOML table map key"
+                            )
+                        })?
+                    }
                     _ => {
                         return Err(Diagnostic::new(
                             DiagCode::E0002InvalidDomain,
@@ -696,6 +812,121 @@ fn toml_value_to_sir(
                 name: sname.clone(),
                 fields,
             })
+        }
+        (ValType::Enum(eid, ename), toml::Value::String(vname)) => {
+            unit_enum_from_name(module, *eid, ename, vname, name, |decl_vname| {
+                format!(
+                    "enum variant '{ename}::{decl_vname}' for '{name}' requires a payload; use `{{ {decl_vname} = <payload> }}` or `{{ variant = \"{decl_vname}\", value = <payload> }}`"
+                )
+            })
+        }
+        (ValType::Enum(eid, ename), toml::Value::Table(tbl)) => {
+            if let Some(variant_val) = tbl.get("variant") {
+                let toml::Value::String(vname) = variant_val else {
+                    return Err(Diagnostic::new(
+                        DiagCode::E0002InvalidDomain,
+                        format!("`variant` in enum '{ename}' for '{name}' must be a string"),
+                        None,
+                    ));
+                };
+                let (vidx, decl_vname, payload_opt) =
+                    lookup_enum_variant(module, *eid, ename, vname, name)?;
+                match (tbl.len(), tbl.get("value"), payload_opt) {
+                    (1, _, None) => Ok(SirValue::Enum {
+                        id: *eid,
+                        enum_name: ename.clone(),
+                        variant_idx: vidx,
+                        variant_name: decl_vname.to_string(),
+                        payload: None,
+                    }),
+                    (1, _, Some(_)) => Err(Diagnostic::new(
+                        DiagCode::E0002InvalidDomain,
+                        format!(
+                            "enum variant '{ename}::{decl_vname}' for '{name}' requires a `value` payload"
+                        ),
+                        None,
+                    )),
+                    (2, Some(raw_val), Some(pty)) => {
+                        let pv = toml_value_to_sir(
+                            module,
+                            raw_val,
+                            pty,
+                            &format!("{name}.{decl_vname}"),
+                        )?;
+                        Ok(SirValue::Enum {
+                            id: *eid,
+                            enum_name: ename.clone(),
+                            variant_idx: vidx,
+                            variant_name: decl_vname.to_string(),
+                            payload: Some(Box::new(pv)),
+                        })
+                    }
+                    (2, Some(_), None) => Err(Diagnostic::new(
+                        DiagCode::E0002InvalidDomain,
+                        format!(
+                            "unit enum variant '{ename}::{decl_vname}' for '{name}' does not take a `value` payload"
+                        ),
+                        None,
+                    )),
+                    _ => Err(Diagnostic::new(
+                        DiagCode::E0002InvalidDomain,
+                        format!(
+                            "invalid enum table for '{ename}' ('{name}'); expected `{{ variant = \"...\" }}` or `{{ variant = \"...\", value = ... }}`"
+                        ),
+                        None,
+                    )),
+                }
+            } else if tbl.len() == 1 {
+                let (vname, raw_val) = tbl.iter().next().unwrap();
+                let (vidx, decl_vname, payload_opt) =
+                    lookup_enum_variant(module, *eid, ename, vname, name)?;
+                match payload_opt {
+                    Some(pty) => {
+                        let pv = toml_value_to_sir(
+                            module,
+                            raw_val,
+                            pty,
+                            &format!("{name}.{decl_vname}"),
+                        )?;
+                        Ok(SirValue::Enum {
+                            id: *eid,
+                            enum_name: ename.clone(),
+                            variant_idx: vidx,
+                            variant_name: decl_vname.to_string(),
+                            payload: Some(Box::new(pv)),
+                        })
+                    }
+                    None => {
+                        let is_empty_unit = matches!(raw_val, toml::Value::Boolean(true))
+                            || matches!(raw_val, toml::Value::Table(t) if t.is_empty());
+                        if is_empty_unit {
+                            Ok(SirValue::Enum {
+                                id: *eid,
+                                enum_name: ename.clone(),
+                                variant_idx: vidx,
+                                variant_name: decl_vname.to_string(),
+                                payload: None,
+                            })
+                        } else {
+                            Err(Diagnostic::new(
+                                DiagCode::E0002InvalidDomain,
+                                format!(
+                                    "unit enum variant '{ename}::{decl_vname}' for '{name}' expects `true` or `{{}}` when written as a table"
+                                ),
+                                None,
+                            ))
+                        }
+                    }
+                }
+            } else {
+                Err(Diagnostic::new(
+                    DiagCode::E0002InvalidDomain,
+                    format!(
+                        "invalid enum table for '{ename}' ('{name}'); expected single `{{ Variant = ... }}` entry or `{{ variant = \"...\", value = ... }}`"
+                    ),
+                    None,
+                ))
+            }
         }
         (
             ValType::Checked {

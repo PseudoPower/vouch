@@ -880,19 +880,32 @@ pub(crate) fn shrink_value_candidates(
             variant_name,
             payload,
         } => {
-            let Some(p) = payload else {
-                return vec![];
-            };
-            shrink_value_candidates(module, p, fuel_per_eval)
-                .into_iter()
-                .map(|shrunk_p| SirValue::Enum {
-                    id: *id,
-                    enum_name: enum_name.clone(),
-                    variant_idx: *variant_idx,
-                    variant_name: variant_name.clone(),
-                    payload: Some(Box::new(shrunk_p)),
-                })
-                .collect()
+            let mut out = Vec::new();
+            if let Some(edecl) = module.enum_decl(*id) {
+                for idx in 0..*variant_idx {
+                    if let Some((vname, None)) = edecl.variants.get(idx) {
+                        out.push(SirValue::Enum {
+                            id: *id,
+                            enum_name: enum_name.clone(),
+                            variant_idx: idx,
+                            variant_name: vname.clone(),
+                            payload: None,
+                        });
+                    }
+                }
+            }
+            if let Some(p) = payload {
+                for shrunk_p in shrink_value_candidates(module, p, fuel_per_eval) {
+                    out.push(SirValue::Enum {
+                        id: *id,
+                        enum_name: enum_name.clone(),
+                        variant_idx: *variant_idx,
+                        variant_name: variant_name.clone(),
+                        payload: Some(Box::new(shrunk_p)),
+                    });
+                }
+            }
+            out
         }
         SirValue::Checked {
             pred_id,
