@@ -2,6 +2,7 @@
 
 pub mod ast;
 pub mod lexer;
+mod modules;
 pub mod parser;
 pub mod sema;
 pub mod span;

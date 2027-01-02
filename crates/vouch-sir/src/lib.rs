@@ -27,7 +27,8 @@ pub use vouch_front::sema::{
     TypedDecisionExpect as DecisionExpect, TypedEnumDecl as SirEnumDecl, TypedExpr as SirExpr,
     TypedExprKind as SirExprKind, TypedMatchArm as SirMatchArm, TypedParam as SirParam,
     TypedPattern as SirPattern, TypedStmt as SirStmt, TypedStructDecl as SirStructDecl,
-    TypedVerifyPolicy as SirVerifyPolicy, TypedViaArm as SirViaArm, TypedViaClause as SirViaClause,
+    TypedUseEdge, TypedUseEdge as SirUseEdge, TypedVerifyPolicy as SirVerifyPolicy,
+    TypedViaArm as SirViaArm, TypedViaClause as SirViaClause,
     ViaStateDisposition as SirViaStateDisposition,
 };
 
@@ -152,6 +153,8 @@ pub struct SirModule {
     pub functions: Vec<SirFunction>,
     pub laws: Vec<SirLaw>,
     pub decisions: Vec<DecisionCase>,
+    #[serde(default)]
+    pub use_edges: Vec<TypedUseEdge>,
 }
 
 impl SirModule {
@@ -470,6 +473,7 @@ fn lower_to_sir(sm: &SourceMap, prog: TypedProgram) -> Result<SirModule, Vec<Dia
         functions,
         laws,
         decisions,
+        use_edges: prog.use_edges,
     })
 }
 

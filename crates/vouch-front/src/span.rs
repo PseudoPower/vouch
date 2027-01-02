@@ -185,6 +185,8 @@ pub enum DiagCode {
     E0215InvalidViaClause,
     E0216InvalidVerifyAttr,
     E0217InvalidCheckedType,
+    E0218ModuleVisibility,
+    E0219ModuleCycle,
     E0301KernelAdmission,
 }
 
@@ -213,6 +215,8 @@ impl DiagCode {
             DiagCode::E0215InvalidViaClause => "E0215",
             DiagCode::E0216InvalidVerifyAttr => "E0216",
             DiagCode::E0217InvalidCheckedType => "E0217",
+            DiagCode::E0218ModuleVisibility => "E0218",
+            DiagCode::E0219ModuleCycle => "E0219",
             DiagCode::E0301KernelAdmission => "E0301",
         }
     }

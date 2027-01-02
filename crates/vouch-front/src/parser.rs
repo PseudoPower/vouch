@@ -75,6 +75,21 @@ impl Parser {
         }
     }
 
+    fn parse_ident_path(&mut self, msg: &str) -> Result<(Vec<String>, String, Span), Diagnostic> {
+        let (first, first_span) = self.expect_ident(msg)?;
+        let mut prefix = Vec::new();
+        let mut current = first;
+        let mut end_span = first_span;
+        while self.at(&TokenKind::ColonColon) {
+            self.bump();
+            let (next, next_span) = self.expect_ident("expected identifier after '::' in path")?;
+            prefix.push(current);
+            current = next;
+            end_span = next_span;
+        }
+        Ok((prefix, current, first_span.merge(end_span)))
+    }
+
     fn parse_optional_version(&mut self) -> Result<Option<String>, Diagnostic> {
         if self.at(&TokenKind::At) {
             self.bump();
@@ -106,8 +121,14 @@ impl Parser {
             let (key, key_span) =
                 self.expect_ident("expected `@verify` attribute key (`witness` or `fallback`)")?;
             self.expect(&TokenKind::Eq, "expected '=' after `@verify` attribute key")?;
-            let (value, value_span) =
-                self.expect_ident("expected function identifier after '=' in `@verify` attribute")?;
+            let (prefix, last, value_span) = self.parse_ident_path(
+                "expected function identifier after '=' in `@verify` attribute",
+            )?;
+            let value = if prefix.is_empty() {
+                last
+            } else {
+                format!("{}::{last}", prefix.join("::"))
+            };
             let entry_span = key_span.merge(value_span);
             entries.push(VerifyAttrEntryAst {
                 key,
@@ -191,6 +212,40 @@ impl Parser {
         };
 
         match &self.peek().kind {
+            TokenKind::Mod => {
+                if let Some(v) = attr_verify {
+                    return Err(Diagnostic::new(
+                        DiagCode::E0216InvalidVerifyAttr,
+                        "`@verify` attribute is only allowed on candidate `fn` declarations, not `mod`",
+                        Some(v.span),
+                    ));
+                }
+                if let Some((_, s)) = attr_det {
+                    return Err(Diagnostic::new(
+                        DiagCode::E0102ParseError,
+                        "`mod` does not take determinism attributes",
+                        Some(s),
+                    ));
+                }
+                self.parse_mod_decl(start_span, vis).map(ItemAst::Mod)
+            }
+            TokenKind::Use => {
+                if let Some(v) = attr_verify {
+                    return Err(Diagnostic::new(
+                        DiagCode::E0216InvalidVerifyAttr,
+                        "`@verify` attribute is only allowed on candidate `fn` declarations, not `use`",
+                        Some(v.span),
+                    ));
+                }
+                if let Some((_, s)) = attr_det {
+                    return Err(Diagnostic::new(
+                        DiagCode::E0102ParseError,
+                        "`use` does not take determinism attributes",
+                        Some(s),
+                    ));
+                }
+                self.parse_use_decl(start_span, vis).map(ItemAst::Use)
+            }
             TokenKind::Type => {
                 if let Some(v) = attr_verify {
                     return Err(Diagnostic::new(
@@ -322,12 +377,147 @@ impl Parser {
             _ => Err(Diagnostic::new(
                 DiagCode::E0102ParseError,
                 format!(
-                    "expected top-level item (`type`, `struct`, `enum`, `contract`, `spec`, `fn`, `law`, `decision`), found {:?}",
+                    "expected top-level item (`mod`, `use`, `type`, `struct`, `enum`, `contract`, `spec`, `fn`, `law`, `decision`), found {:?}",
                     self.peek().kind
                 ),
                 Some(self.peek().span),
             )),
         }
+    }
+
+    fn parse_mod_decl(
+        &mut self,
+        start_span: Span,
+        vis: Visibility,
+    ) -> Result<ModDeclAst, Diagnostic> {
+        self.expect(&TokenKind::Mod, "expected 'mod'")?;
+        let (name, name_span) = self.expect_ident("expected module name after `mod`")?;
+        if self.at(&TokenKind::Semi) {
+            let semi = self.bump();
+            return Ok(ModDeclAst {
+                vis,
+                name,
+                name_span,
+                items: None,
+                span: start_span.merge(semi.span),
+            });
+        }
+        if self.at(&TokenKind::LBrace) {
+            self.bump();
+            let mut items = Vec::new();
+            while !self.at(&TokenKind::RBrace) && !self.at(&TokenKind::Eof) {
+                items.push(self.parse_item()?);
+            }
+            let rb = self.expect(&TokenKind::RBrace, "expected '}' closing inline module")?;
+            return Ok(ModDeclAst {
+                vis,
+                name,
+                name_span,
+                items: Some(items),
+                span: start_span.merge(rb.span),
+            });
+        }
+        Err(Diagnostic::new(
+            DiagCode::E0102ParseError,
+            format!(
+                "expected '{{' or ';' after module name '{name}', found {:?}",
+                self.peek().kind
+            ),
+            Some(self.peek().span),
+        ))
+    }
+
+    fn parse_use_decl(
+        &mut self,
+        start_span: Span,
+        vis: Visibility,
+    ) -> Result<UseDeclAst, Diagnostic> {
+        self.expect(&TokenKind::Use, "expected 'use'")?;
+        let mut path = vec![self.expect_ident("expected module or item name after `use`")?];
+        let mut group: Option<Vec<UseItemAst>> = None;
+        let mut alias: Option<(String, Span)> = None;
+
+        while self.at(&TokenKind::ColonColon) {
+            self.bump();
+            if self.at(&TokenKind::Star) {
+                let star = self.bump();
+                return Err(Diagnostic::new(
+                    DiagCode::E0103UnsupportedSyntax,
+                    "wildcard `use ...::*` imports are not supported; import items explicitly",
+                    Some(star.span),
+                ));
+            }
+            if self.at(&TokenKind::LBrace) {
+                let lb = self.bump();
+                let mut items = Vec::new();
+                while !self.at(&TokenKind::RBrace) && !self.at(&TokenKind::Eof) {
+                    if self.at(&TokenKind::Star) {
+                        let star = self.bump();
+                        return Err(Diagnostic::new(
+                            DiagCode::E0103UnsupportedSyntax,
+                            "wildcard `use ...::*` imports are not supported; import items explicitly",
+                            Some(star.span),
+                        ));
+                    }
+                    let (iname, ispan) =
+                        self.expect_ident("expected item name inside `use { ... }`")?;
+                    if self.at(&TokenKind::ColonColon) {
+                        return Err(Diagnostic::new(
+                            DiagCode::E0103UnsupportedSyntax,
+                            "nested path trees inside `use { ... }` are not supported; use separate `use` declarations",
+                            Some(self.peek().span),
+                        ));
+                    }
+                    let item_alias = if self.at(&TokenKind::As) {
+                        self.bump();
+                        Some(self.expect_ident("expected alias name after `as`")?)
+                    } else {
+                        None
+                    };
+                    let end = item_alias.as_ref().map(|(_, s)| *s).unwrap_or(ispan);
+                    items.push(UseItemAst {
+                        name: iname,
+                        name_span: ispan,
+                        alias: item_alias,
+                        span: ispan.merge(end),
+                    });
+                    if self.at(&TokenKind::Comma) {
+                        self.bump();
+                    } else {
+                        break;
+                    }
+                }
+                let rb = self.expect(&TokenKind::RBrace, "expected '}' closing `use { ... }`")?;
+                if items.is_empty() {
+                    return Err(Diagnostic::new(
+                        DiagCode::E0102ParseError,
+                        "empty import group `use ...::{}` is not allowed",
+                        Some(lb.span.merge(rb.span)),
+                    ));
+                }
+                group = Some(items);
+                break;
+            }
+            path.push(self.expect_ident("expected identifier after '::' in `use` path")?);
+        }
+
+        if group.is_none() && self.at(&TokenKind::As) {
+            self.bump();
+            alias = Some(self.expect_ident("expected alias name after `as`")?);
+        }
+        let semi = self.expect(&TokenKind::Semi, "expected ';' after `use` declaration")?;
+        let tree = match group {
+            Some(items) => UseTreeAst::Group {
+                prefix: path,
+                items,
+            },
+            None => UseTreeAst::Single { path, alias },
+        };
+        Ok(UseDeclAst {
+            vis,
+            tree,
+            span: start_span.merge(semi.span),
+        })
     }
 
     fn parse_type_alias(
@@ -499,7 +689,7 @@ impl Parser {
             });
         }
 
-        let (name, start_span) = self.expect_ident("expected type name")?;
+        let (module_path, name, start_span) = self.parse_ident_path("expected type name")?;
         if self.at(&TokenKind::Lt) {
             self.bump();
             let mut args = Vec::new();
@@ -516,12 +706,14 @@ impl Parser {
                 "expected '>' closing generic type arguments",
             )?;
             Ok(TypeAst::Named {
+                module_path,
                 name,
                 args,
                 span: start_span.merge(gt.span),
             })
         } else {
             Ok(TypeAst::Named {
+                module_path,
                 name,
                 args: vec![],
                 span: start_span,
@@ -652,7 +844,8 @@ impl Parser {
 
         let implements = if self.at(&TokenKind::Implements) {
             let imp_tok = self.bump();
-            let (cname, cspan) = self.expect_ident("expected contract name after 'implements'")?;
+            let (cpath, cname, cspan) =
+                self.parse_ident_path("expected contract name after 'implements'")?;
             let ver = self.parse_optional_version()?;
             let mut end_span = cspan;
             let contract_args = if self.at(&TokenKind::LParen) {
@@ -696,6 +889,7 @@ impl Parser {
                 None
             };
             Some(ImplementsAst {
+                contract_path: cpath,
                 contract_name: cname,
                 contract_span: cspan,
                 version: ver,
@@ -740,8 +934,8 @@ impl Parser {
         let (name, name_span) = self.expect_ident("expected law name")?;
         let params = self.parse_params()?;
         self.expect(&TokenKind::For, "expected 'for <contract>' in law")?;
-        let (target_contract, target_span) =
-            self.expect_ident("expected target contract name after 'for'")?;
+        let (target_path, target_contract, target_span) =
+            self.parse_ident_path("expected target contract name after 'for'")?;
         let target_version = self.parse_optional_version()?;
 
         let mut requires = Vec::new();
@@ -760,6 +954,7 @@ impl Parser {
             name,
             name_span,
             params,
+            target_path,
             target_contract,
             target_version,
             target_span,
@@ -773,8 +968,8 @@ impl Parser {
         self.expect(&TokenKind::Decision, "expected 'decision'")?;
         let (name, name_span) = self.expect_ident("expected decision ID")?;
         self.expect(&TokenKind::For, "expected 'for <contract>' in decision")?;
-        let (target_contract, target_span) =
-            self.expect_ident("expected target contract name after 'for'")?;
+        let (target_path, target_contract, target_span) =
+            self.parse_ident_path("expected target contract name after 'for'")?;
         let target_version = self.parse_optional_version()?;
         self.expect(&TokenKind::LBrace, "expected '{' in decision body")?;
 
@@ -905,6 +1100,7 @@ impl Parser {
         Ok(DecisionAst {
             name,
             name_span,
+            target_path,
             target_contract,
             target_version,
             target_span,
@@ -972,14 +1168,17 @@ impl Parser {
             }
             TokenKind::Ident(first) => {
                 self.bump();
-                let (qualifier, name, mut end_span) = if self.at(&TokenKind::ColonColon) {
+                let mut qualifier = Vec::new();
+                let mut name = first;
+                let mut end_span = tok.span;
+                while self.at(&TokenKind::ColonColon) {
                     self.bump();
                     let (vname, vspan) =
-                        self.expect_ident("expected variant name after '::' in pattern")?;
-                    (Some(first), vname, tok.span.merge(vspan))
-                } else {
-                    (None, first, tok.span)
-                };
+                        self.expect_ident("expected variant or type name after '::' in pattern")?;
+                    qualifier.push(name);
+                    name = vname;
+                    end_span = tok.span.merge(vspan);
+                }
 
                 let payload = if self.at(&TokenKind::LParen) {
                     let lp = self.bump();
@@ -1377,68 +1576,79 @@ impl Parser {
 
     fn parse_postfix(&mut self) -> Result<ExprAst, Diagnostic> {
         let mut expr = self.parse_primary()?;
-        while self.at(&TokenKind::Dot) {
-            self.bump();
-            let tok = self.peek().clone();
-            match tok.kind {
-                TokenKind::IntLit(n) => {
-                    self.bump();
-                    let idx = n.to_usize().ok_or_else(|| {
-                        Diagnostic::new(
-                            DiagCode::E0102ParseError,
-                            "invalid tuple index",
-                            Some(tok.span),
-                        )
-                    })?;
-                    let span = expr.span().merge(tok.span);
-                    expr = ExprAst::TupleIndex {
-                        base: Box::new(expr),
-                        index: idx,
-                        span,
-                    };
-                }
-                TokenKind::Ident(field_or_method) => {
-                    self.bump();
-                    if self.at(&TokenKind::LParen) {
+        loop {
+            if self.at(&TokenKind::Dot) {
+                self.bump();
+                let tok = self.peek().clone();
+                match tok.kind {
+                    TokenKind::IntLit(n) => {
                         self.bump();
-                        let mut args = Vec::new();
-                        while !self.at(&TokenKind::RParen) && !self.at(&TokenKind::Eof) {
-                            args.push(self.parse_expr_with_brace(true)?);
-                            if self.at(&TokenKind::Comma) {
-                                self.bump();
-                            } else {
-                                break;
-                            }
-                        }
-                        let rp = self.expect(
-                            &TokenKind::RParen,
-                            "expected ')' closing method call arguments",
-                        )?;
-                        let span = expr.span().merge(rp.span);
-                        expr = ExprAst::MethodCall {
-                            receiver: Box::new(expr),
-                            method: field_or_method,
-                            method_span: tok.span,
-                            args,
-                            span,
-                        };
-                    } else {
+                        let idx = n.to_usize().ok_or_else(|| {
+                            Diagnostic::new(
+                                DiagCode::E0102ParseError,
+                                "invalid tuple index",
+                                Some(tok.span),
+                            )
+                        })?;
                         let span = expr.span().merge(tok.span);
-                        expr = ExprAst::Field {
+                        expr = ExprAst::TupleIndex {
                             base: Box::new(expr),
-                            field: field_or_method,
-                            field_span: tok.span,
+                            index: idx,
                             span,
                         };
                     }
+                    TokenKind::Ident(field_or_method) => {
+                        self.bump();
+                        if self.at(&TokenKind::LParen) {
+                            self.bump();
+                            let mut args = Vec::new();
+                            while !self.at(&TokenKind::RParen) && !self.at(&TokenKind::Eof) {
+                                args.push(self.parse_expr_with_brace(true)?);
+                                if self.at(&TokenKind::Comma) {
+                                    self.bump();
+                                } else {
+                                    break;
+                                }
+                            }
+                            let rp = self.expect(
+                                &TokenKind::RParen,
+                                "expected ')' closing method call arguments",
+                            )?;
+                            let span = expr.span().merge(rp.span);
+                            expr = ExprAst::MethodCall {
+                                receiver: Box::new(expr),
+                                method: field_or_method,
+                                method_span: tok.span,
+                                args,
+                                span,
+                            };
+                        } else {
+                            let span = expr.span().merge(tok.span);
+                            expr = ExprAst::Field {
+                                base: Box::new(expr),
+                                field: field_or_method,
+                                field_span: tok.span,
+                                span,
+                            };
+                        }
+                    }
+                    _ => {
+                        return Err(Diagnostic::new(
+                            DiagCode::E0102ParseError,
+                            "expected field name, method name, or tuple index after '.'",
+                            Some(tok.span),
+                        ));
+                    }
                 }
-                _ => {
-                    return Err(Diagnostic::new(
-                        DiagCode::E0102ParseError,
-                        "expected field name, method name, or tuple index after '.'",
-                        Some(tok.span),
-                    ));
-                }
+            } else if self.at(&TokenKind::Question) {
+                let q = self.bump();
+                let span = expr.span().merge(q.span);
+                expr = ExprAst::Try {
+                    expr: Box::new(expr),
+                    span,
+                };
+            } else {
+                break;
             }
         }
         Ok(expr)
@@ -1529,64 +1739,98 @@ impl Parser {
             TokenKind::Ident(name) => {
                 self.bump();
                 if self.at(&TokenKind::ColonColon) {
-                    self.bump();
-                    if self.at(&TokenKind::Lt) {
-                        let lt_tok = self.bump();
-                        let mut type_args = Vec::new();
-                        while !self.at(&TokenKind::Gt) && !self.at(&TokenKind::Eof) {
-                            type_args.push(self.parse_type()?);
+                    let mut segs = vec![(name, tok.span)];
+                    while self.at(&TokenKind::ColonColon) {
+                        self.bump();
+                        if self.at(&TokenKind::Lt) {
+                            let lt_tok = self.bump();
+                            let mut type_args = Vec::new();
+                            while !self.at(&TokenKind::Gt) && !self.at(&TokenKind::Eof) {
+                                type_args.push(self.parse_type()?);
+                                if self.at(&TokenKind::Comma) {
+                                    self.bump();
+                                } else {
+                                    break;
+                                }
+                            }
+                            let gt_tok = self.expect(
+                                &TokenKind::Gt,
+                                "expected '>' closing turbofish type arguments",
+                            )?;
+                            if type_args.is_empty() {
+                                return Err(Diagnostic::new(
+                                    DiagCode::E0102ParseError,
+                                    "expected at least one type argument inside '::<...>'",
+                                    Some(lt_tok.span.merge(gt_tok.span)),
+                                ));
+                            }
+                            self.expect(
+                                &TokenKind::ColonColon,
+                                "expected '::' after turbofish type arguments",
+                            )?;
+                            let (mname, mspan) =
+                                self.expect_ident("expected method name after turbofish '::'")?;
+                            let (args, rp_span) = self.parse_call_args()?;
+                            let qualifier = segs.into_iter().map(|(s, _)| s).collect();
+                            return Ok(ExprAst::PathCall {
+                                qualifier,
+                                type_args,
+                                name: mname,
+                                name_span: mspan,
+                                args,
+                                span: tok.span.merge(rp_span),
+                            });
+                        }
+                        let (seg, seg_span) =
+                            self.expect_ident("expected identifier after '::'")?;
+                        segs.push((seg, seg_span));
+                    }
+                    let (last_name, last_span) = segs.pop().unwrap();
+                    let qualifier: Vec<String> = segs.into_iter().map(|(s, _)| s).collect();
+                    if self.at(&TokenKind::LParen) {
+                        let (args, rp_span) = self.parse_call_args()?;
+                        Ok(ExprAst::PathCall {
+                            qualifier,
+                            type_args: vec![],
+                            name: last_name,
+                            name_span: last_span,
+                            args,
+                            span: tok.span.merge(rp_span),
+                        })
+                    } else if self.allow_brace_lit && self.at(&TokenKind::LBrace) {
+                        self.bump();
+                        let mut entries = Vec::new();
+                        while !self.at(&TokenKind::RBrace) && !self.at(&TokenKind::Eof) {
+                            let k = self.parse_expr_with_brace(true)?;
+                            self.expect(
+                                &TokenKind::Colon,
+                                "expected ':' in struct/map initializer",
+                            )?;
+                            let v = self.parse_expr_with_brace(true)?;
+                            entries.push((k, v));
                             if self.at(&TokenKind::Comma) {
                                 self.bump();
                             } else {
                                 break;
                             }
                         }
-                        let gt_tok = self.expect(
-                            &TokenKind::Gt,
-                            "expected '>' closing turbofish type arguments",
+                        let rb = self.expect(
+                            &TokenKind::RBrace,
+                            "expected '}' closing struct/map initializer",
                         )?;
-                        if type_args.is_empty() {
-                            return Err(Diagnostic::new(
-                                DiagCode::E0102ParseError,
-                                "expected at least one type argument inside '::<...>'",
-                                Some(lt_tok.span.merge(gt_tok.span)),
-                            ));
-                        }
-                        self.expect(
-                            &TokenKind::ColonColon,
-                            "expected '::' after turbofish type arguments",
-                        )?;
-                        let (mname, mspan) =
-                            self.expect_ident("expected method name after turbofish '::'")?;
-                        let (args, rp_span) = self.parse_call_args()?;
-                        Ok(ExprAst::PathCall {
-                            qualifier: Some(name),
-                            type_args,
-                            name: mname,
-                            name_span: mspan,
-                            args,
-                            span: tok.span.merge(rp_span),
+                        Ok(ExprAst::BraceInit {
+                            module_path: qualifier,
+                            type_name: last_name,
+                            type_span: last_span,
+                            entries,
+                            span: tok.span.merge(rb.span),
                         })
                     } else {
-                        let (vname, vspan) =
-                            self.expect_ident("expected variant name after '::'")?;
-                        if self.at(&TokenKind::LParen) {
-                            let (args, rp_span) = self.parse_call_args()?;
-                            Ok(ExprAst::PathCall {
-                                qualifier: Some(name),
-                                type_args: vec![],
-                                name: vname,
-                                name_span: vspan,
-                                args,
-                                span: tok.span.merge(rp_span),
-                            })
-                        } else {
-                            Ok(ExprAst::PathUnit {
-                                qualifier: name,
-                                name: vname,
-                                span: tok.span.merge(vspan),
-                            })
-                        }
+                        Ok(ExprAst::PathUnit {
+                            qualifier,
+                            name: last_name,
+                            span: tok.span.merge(last_span),
+                        })
                     }
                 } else if name == "old" && self.at(&TokenKind::LParen) {
                     self.bump();
@@ -1600,7 +1844,7 @@ impl Parser {
                 } else if self.at(&TokenKind::LParen) {
                     let (args, rp_span) = self.parse_call_args()?;
                     Ok(ExprAst::PathCall {
-                        qualifier: None,
+                        qualifier: Vec::new(),
                         type_args: vec![],
                         name,
                         name_span: tok.span,
@@ -1626,6 +1870,7 @@ impl Parser {
                         "expected '}' closing struct/map initializer",
                     )?;
                     Ok(ExprAst::BraceInit {
+                        module_path: Vec::new(),
                         type_name: name,
                         type_span: tok.span,
                         entries,

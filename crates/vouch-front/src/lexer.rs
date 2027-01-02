@@ -6,6 +6,9 @@ use crate::span::{DiagCode, Diagnostic, FileId, Span};
 pub enum TokenKind {
     // Keywords
     Pub,
+    Mod,
+    Use,
+    As,
     Type,
     Struct,
     Enum,
@@ -58,6 +61,7 @@ pub enum TokenKind {
     Comma,      // ,
     Colon,      // :
     Semi,       // ;
+    Question,   // ?
     Pipe,       // |
     OrOr,       // ||
     AndAnd,     // &&
@@ -248,6 +252,9 @@ pub fn lex(file_id: FileId, src: &str) -> Result<Vec<Token>, Diagnostic> {
             let span = Span::new(file_id, start as u32, i as u32);
             let kind = match ident {
                 "pub" => TokenKind::Pub,
+                "mod" => TokenKind::Mod,
+                "use" => TokenKind::Use,
+                "as" => TokenKind::As,
                 "type" => TokenKind::Type,
                 "struct" => TokenKind::Struct,
                 "enum" => TokenKind::Enum,
@@ -326,6 +333,7 @@ pub fn lex(file_id: FileId, src: &str) -> Result<Vec<Token>, Diagnostic> {
             b',' => Some(TokenKind::Comma),
             b':' => Some(TokenKind::Colon),
             b';' => Some(TokenKind::Semi),
+            b'?' => Some(TokenKind::Question),
             b'|' => Some(TokenKind::Pipe),
             b'=' => Some(TokenKind::Eq),
             b'!' => Some(TokenKind::Bang),

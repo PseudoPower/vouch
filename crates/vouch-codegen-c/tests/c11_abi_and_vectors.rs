@@ -555,6 +555,7 @@ fn c_keywords_zero_cases_and_indirected_option_cycle_compile_pedantic() {
         }],
         laws: vec![],
         decisions: vec![],
+        use_edges: vec![],
     };
 
     let prefix = validate_prefix("kw_mod").unwrap();
@@ -820,6 +821,7 @@ fn fail_closed_int_out_of_range_cyclic_layout_and_invalid_prefix() {
         }],
         laws: vec![],
         decisions: vec![],
+        use_edges: vec![],
     };
 
     let cyclic_err = export_c11_header(

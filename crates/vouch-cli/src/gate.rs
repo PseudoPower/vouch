@@ -905,6 +905,7 @@ fn load_sources_dedup(paths: &[PathBuf]) -> Result<Vec<(String, String)>, Diagno
             out.push((p.display().to_string(), content));
         }
     }
+    crate::expand_out_of_line_mod_sources(&mut out)?;
     Ok(out)
 }
 
@@ -1038,12 +1039,20 @@ struct LayoutEnv<'a> {
     file_layers: BTreeMap<FileId, Layer>,
     struct_layers: BTreeMap<vouch_front::ast::StructId, (Layer, String, String)>,
     enum_layers: BTreeMap<vouch_front::ast::EnumId, (Layer, String, String)>,
+    result_enum_payloads: BTreeMap<vouch_front::ast::EnumId, Vec<ValType>>,
     contract_layers: BTreeMap<ContractId, (Layer, String, String)>,
     fn_layers: BTreeMap<FnId, (Layer, String, String)>,
     struct_by_name: BTreeMap<String, (Layer, String)>,
     enum_by_name: BTreeMap<String, (Layer, String)>,
     fn_by_name: BTreeMap<String, (Layer, String)>,
     alias_by_name: BTreeMap<String, (Layer, String)>,
+}
+
+fn is_synthetic_result_enum(e: &vouch_sir::SirEnumDecl) -> bool {
+    e.name.starts_with("Result__")
+        && e.variants.len() == 2
+        && e.variants[0].0 == "Ok"
+        && e.variants[1].0 == "Err"
 }
 
 impl<'a> LayoutEnv<'a> {
@@ -1157,6 +1166,36 @@ fn audit_layout(
         parsed_asts.push((fid, ast));
     }
 
+    fn collect_aliases_in_items(
+        items: &[ItemAst],
+        mod_path: &[String],
+        layer: Layer,
+        fname: &str,
+        out: &mut BTreeMap<String, (Layer, String)>,
+    ) {
+        for item in items {
+            match item {
+                ItemAst::TypeAlias(ta) => {
+                    out.insert(ta.name.clone(), (layer, fname.to_string()));
+                    if !mod_path.is_empty() {
+                        out.insert(
+                            format!("{}__{}", mod_path.join("__"), ta.name),
+                            (layer, fname.to_string()),
+                        );
+                    }
+                }
+                ItemAst::Mod(m) => {
+                    if let Some(inner) = &m.items {
+                        let mut next_path = mod_path.to_vec();
+                        next_path.push(m.name.clone());
+                        collect_aliases_in_items(inner, &next_path, layer, fname, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     let mut alias_by_name = BTreeMap::new();
     for (fid, ast) in &parsed_asts {
         let layer = file_layers.get(fid).copied().unwrap_or(Layer::Other);
@@ -1164,11 +1203,7 @@ fn audit_layout(
             .file(*fid)
             .map(|f| f.name.clone())
             .unwrap_or_else(|| "<unknown>".to_string());
-        for item in &ast.items {
-            if let ItemAst::TypeAlias(ta) = item {
-                alias_by_name.insert(ta.name.clone(), (layer, fname.clone()));
-            }
-        }
+        collect_aliases_in_items(&ast.items, &[], layer, &fname, &mut alias_by_name);
     }
 
     let mut struct_layers = BTreeMap::new();
@@ -1188,7 +1223,19 @@ fn audit_layout(
 
     let mut enum_layers = BTreeMap::new();
     let mut enum_by_name = BTreeMap::new();
+    let mut result_enum_payloads = BTreeMap::new();
     for e in &module.enums {
+        if is_synthetic_result_enum(e) {
+            let fname = sm
+                .file(e.span.file_id)
+                .map(|f| f.name.clone())
+                .unwrap_or_else(|| "<unknown>".to_string());
+            enum_layers.insert(e.id, (Layer::Other, e.name.clone(), fname.clone()));
+            enum_by_name.insert(e.name.clone(), (Layer::Other, fname));
+            let payloads: Vec<ValType> = e.variants.iter().filter_map(|(_, p)| p.clone()).collect();
+            result_enum_payloads.insert(e.id, payloads);
+            continue;
+        }
         let layer = file_layers
             .get(&e.span.file_id)
             .copied()
@@ -1234,6 +1281,7 @@ fn audit_layout(
         file_layers,
         struct_layers,
         enum_layers,
+        result_enum_payloads,
         contract_layers,
         fn_layers,
         struct_by_name,
@@ -1266,6 +1314,9 @@ fn audit_layout(
     }
 
     for e in &module.enums {
+        if is_synthetic_result_enum(e) {
+            continue;
+        }
         let from_layer = env.layer_for_span(e.span);
         if !matches!(from_layer, Layer::Specs | Layer::Witnesses) {
             continue;
@@ -1562,8 +1613,52 @@ fn audit_layout(
         }
     }
 
+    fn check_alias_items_layer(
+        env: &LayoutEnv<'_>,
+        from_layer: Layer,
+        from_file: &str,
+        mod_path: &[String],
+        items: &[ItemAst],
+        seen_keys: &mut BTreeSet<(String, String, String, String)>,
+        violations: &mut Vec<LayoutViolation>,
+    ) {
+        for item in items {
+            match item {
+                ItemAst::TypeAlias(ta) => {
+                    let from_item = if mod_path.is_empty() {
+                        format!("type {}", ta.name)
+                    } else {
+                        format!("type {}__{}", mod_path.join("__"), ta.name)
+                    };
+                    check_type_ast_layer(
+                        env,
+                        LayoutEndpoint {
+                            layer: from_layer,
+                            item: &from_item,
+                            file: from_file,
+                        },
+                        mod_path,
+                        &ta.target,
+                        seen_keys,
+                        violations,
+                    );
+                }
+                ItemAst::Mod(m) => {
+                    if let Some(inner) = &m.items {
+                        let mut next_path = mod_path.to_vec();
+                        next_path.push(m.name.clone());
+                        check_alias_items_layer(
+                            env, from_layer, from_file, &next_path, inner, seen_keys, violations,
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     for (fid, ast) in &parsed_asts {
-        let from_layer = env.file_layers.get(fid).copied().unwrap_or(Layer::Other);
+        let from_layer = env.layer_for_span(fid_span(*fid));
         if !matches!(from_layer, Layer::Specs | Layer::Witnesses) {
             continue;
         }
@@ -1571,23 +1666,45 @@ fn audit_layout(
             .file(*fid)
             .map(|f| f.name.clone())
             .unwrap_or_else(|| "<unknown>".to_string());
-        for item in &ast.items {
-            if let ItemAst::TypeAlias(ta) = item {
-                let from_item = format!("type {}", ta.name);
-                check_type_ast_layer(
-                    &env,
-                    from_layer,
-                    &from_item,
-                    &from_file,
-                    &ta.target,
-                    &mut seen_keys,
-                    &mut violations,
-                );
-            }
-        }
+        check_alias_items_layer(
+            &env,
+            from_layer,
+            &from_file,
+            &[],
+            &ast.items,
+            &mut seen_keys,
+            &mut violations,
+        );
+    }
+
+    for edge in &module.use_edges {
+        let from_layer = env.layer_for_span(edge.from_span);
+        let to_layer = env.layer_for_span(edge.target_span);
+        let from_file = env.file_name_for_span(edge.from_span);
+        let to_file = env.file_name_for_span(edge.target_span);
+        let from_item = format!("use {}", edge.target_name);
+        let to_item = format!("{} {}", edge.target_kind, edge.target_name);
+        record_layout_violation(
+            LayoutEndpoint {
+                layer: from_layer,
+                item: &from_item,
+                file: &from_file,
+            },
+            LayoutEndpoint {
+                layer: to_layer,
+                item: &to_item,
+                file: &to_file,
+            },
+            &mut seen_keys,
+            &mut violations,
+        );
     }
 
     Ok(violations)
+}
+
+fn fid_span(fid: FileId) -> Span {
+    Span::new(fid, 0, 0)
 }
 
 impl Layer {
@@ -1605,6 +1722,7 @@ fn is_forbidden_dep(from_layer: Layer, to_layer: Layer) -> bool {
     self_gate_policy::is_forbidden_dep(&from_layer.to_self_core(), &to_layer.to_self_core())
 }
 
+#[derive(Clone, Copy)]
 struct LayoutEndpoint<'a> {
     layer: Layer,
     item: &'a str,
@@ -1679,6 +1797,12 @@ fn check_enum_ref_layer(
     seen_keys: &mut BTreeSet<(String, String, String, String)>,
     out: &mut Vec<LayoutViolation>,
 ) {
+    if let Some(payloads) = env.result_enum_payloads.get(&eid) {
+        for pty in payloads {
+            check_val_type_layer(env, from_layer, from_item, from_file, pty, seen_keys, out);
+        }
+        return;
+    }
     if let Some((to_layer, name, to_file)) = env.enum_layers.get(&eid) {
         record_layout_violation(
             LayoutEndpoint {
@@ -1789,11 +1913,64 @@ fn check_val_type_layer(
     }
 }
 
+fn canonical_type_ast_candidates(
+    cur_mod: &[String],
+    module_path: &[String],
+    name: &str,
+) -> Vec<String> {
+    if module_path.is_empty() {
+        let mut out = vec![name.to_string()];
+        if !cur_mod.is_empty() {
+            out.insert(0, format!("{}__{}", cur_mod.join("__"), name));
+        }
+        return out;
+    }
+    let mut anchored: Option<Vec<String>> = None;
+    let mut idx = 0usize;
+    let mut rel = cur_mod.to_vec();
+    match module_path[0].as_str() {
+        "crate" => {
+            rel.clear();
+            idx = 1;
+            anchored = Some(rel);
+        }
+        "self" => {
+            idx = 1;
+            anchored = Some(rel);
+        }
+        "super" => {
+            while idx < module_path.len() && module_path[idx] == "super" {
+                rel.pop();
+                idx += 1;
+            }
+            anchored = Some(rel);
+        }
+        _ => {}
+    }
+    let rest = &module_path[idx..];
+    if let Some(mut base) = anchored {
+        base.extend(rest.iter().cloned());
+        if base.is_empty() {
+            vec![name.to_string()]
+        } else {
+            vec![format!("{}__{}", base.join("__"), name)]
+        }
+    } else {
+        let mut out = Vec::new();
+        if !cur_mod.is_empty() {
+            let mut local = cur_mod.to_vec();
+            local.extend(rest.iter().cloned());
+            out.push(format!("{}__{}", local.join("__"), name));
+        }
+        out.push(format!("{}__{}", rest.join("__"), name));
+        out
+    }
+}
+
 fn check_type_ast_layer(
     env: &LayoutEnv<'_>,
-    from_layer: Layer,
-    from_item: &str,
-    from_file: &str,
+    from: LayoutEndpoint<'_>,
+    mod_path: &[String],
     ty: &TypeAst,
     seen_keys: &mut BTreeSet<(String, String, String, String)>,
     out: &mut Vec<LayoutViolation>,
@@ -1801,62 +1978,68 @@ fn check_type_ast_layer(
     match ty {
         TypeAst::Tuple { elems, .. } => {
             for e in elems {
-                check_type_ast_layer(env, from_layer, from_item, from_file, e, seen_keys, out);
+                check_type_ast_layer(env, from, mod_path, e, seen_keys, out);
             }
         }
-        TypeAst::Named { name, args, .. } => {
-            let from = LayoutEndpoint {
-                layer: from_layer,
-                item: from_item,
-                file: from_file,
-            };
-            if let Some((to_layer, to_file)) = env.struct_by_name.get(name) {
-                record_layout_violation(
-                    from,
-                    LayoutEndpoint {
-                        layer: *to_layer,
-                        item: &format!("struct {name}"),
-                        file: to_file,
-                    },
-                    seen_keys,
-                    out,
-                );
-            } else if let Some((to_layer, to_file)) = env.enum_by_name.get(name) {
-                record_layout_violation(
-                    from,
-                    LayoutEndpoint {
-                        layer: *to_layer,
-                        item: &format!("enum {name}"),
-                        file: to_file,
-                    },
-                    seen_keys,
-                    out,
-                );
-            } else if let Some((to_layer, to_file)) = env.fn_by_name.get(name) {
-                record_layout_violation(
-                    from,
-                    LayoutEndpoint {
-                        layer: *to_layer,
-                        item: &format!("fn {name}"),
-                        file: to_file,
-                    },
-                    seen_keys,
-                    out,
-                );
-            } else if let Some((to_layer, to_file)) = env.alias_by_name.get(name) {
-                record_layout_violation(
-                    from,
-                    LayoutEndpoint {
-                        layer: *to_layer,
-                        item: &format!("type {name}"),
-                        file: to_file,
-                    },
-                    seen_keys,
-                    out,
-                );
+        TypeAst::Named {
+            module_path,
+            name,
+            args,
+            ..
+        } => {
+            for cand in canonical_type_ast_candidates(mod_path, module_path, name) {
+                if let Some((to_layer, to_file)) = env.struct_by_name.get(&cand) {
+                    record_layout_violation(
+                        from,
+                        LayoutEndpoint {
+                            layer: *to_layer,
+                            item: &format!("struct {cand}"),
+                            file: to_file,
+                        },
+                        seen_keys,
+                        out,
+                    );
+                    break;
+                } else if let Some((to_layer, to_file)) = env.enum_by_name.get(&cand) {
+                    record_layout_violation(
+                        from,
+                        LayoutEndpoint {
+                            layer: *to_layer,
+                            item: &format!("enum {cand}"),
+                            file: to_file,
+                        },
+                        seen_keys,
+                        out,
+                    );
+                    break;
+                } else if let Some((to_layer, to_file)) = env.fn_by_name.get(&cand) {
+                    record_layout_violation(
+                        from,
+                        LayoutEndpoint {
+                            layer: *to_layer,
+                            item: &format!("fn {cand}"),
+                            file: to_file,
+                        },
+                        seen_keys,
+                        out,
+                    );
+                    break;
+                } else if let Some((to_layer, to_file)) = env.alias_by_name.get(&cand) {
+                    record_layout_violation(
+                        from,
+                        LayoutEndpoint {
+                            layer: *to_layer,
+                            item: &format!("type {cand}"),
+                            file: to_file,
+                        },
+                        seen_keys,
+                        out,
+                    );
+                    break;
+                }
             }
             for a in args {
-                check_type_ast_layer(env, from_layer, from_item, from_file, a, seen_keys, out);
+                check_type_ast_layer(env, from, mod_path, a, seen_keys, out);
             }
         }
     }

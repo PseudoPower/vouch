@@ -1436,6 +1436,14 @@ impl<'a> RustEmitter<'a> {
     }
 
     fn emit_struct(&mut self, s: &VirStructDecl) {
+        if s.name.contains("__")
+            || s.name
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_lowercase())
+        {
+            self.out.push_str("#[allow(non_camel_case_types)]\n");
+        }
         self.out
             .push_str("#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]\n");
         let vis = if s.is_pub { "pub " } else { "" };
@@ -1452,6 +1460,14 @@ impl<'a> RustEmitter<'a> {
     }
 
     fn emit_enum(&mut self, e: &VirEnumDecl) {
+        if e.name.contains("__")
+            || e.name
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_lowercase())
+        {
+            self.out.push_str("#[allow(non_camel_case_types)]\n");
+        }
         self.out
             .push_str("#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]\n");
         let vis = if e.is_pub { "pub " } else { "" };

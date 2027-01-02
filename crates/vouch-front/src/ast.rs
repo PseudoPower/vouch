@@ -81,6 +81,7 @@ impl fmt::Display for ValType {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypeAst {
     Named {
+        module_path: Vec<String>,
         name: String,
         args: Vec<TypeAst>,
         span: Span,
@@ -175,6 +176,7 @@ pub struct ViaClauseAst {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImplementsAst {
+    pub contract_path: Vec<String>,
     pub contract_name: String,
     pub contract_span: Span,
     pub version: Option<String>,
@@ -246,6 +248,7 @@ pub struct LawAst {
     pub name: String,
     pub name_span: Span,
     pub params: Vec<ParamAst>,
+    pub target_path: Vec<String>,
     pub target_contract: String,
     pub target_version: Option<String>,
     pub target_span: Span,
@@ -269,6 +272,7 @@ pub enum DecisionExpectAst {
 pub struct DecisionAst {
     pub name: String,
     pub name_span: Span,
+    pub target_path: Vec<String>,
     pub target_contract: String,
     pub target_version: Option<String>,
     pub target_span: Span,
@@ -279,7 +283,47 @@ pub struct DecisionAst {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModDeclAst {
+    pub vis: Visibility,
+    pub name: String,
+    pub name_span: Span,
+    /// `Some(items)` for inline `mod foo { ... }`; `None` for out-of-line `mod foo;`.
+    pub items: Option<Vec<ItemAst>>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UseItemAst {
+    pub name: String,
+    pub name_span: Span,
+    pub alias: Option<(String, Span)>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UseTreeAst {
+    Single {
+        path: Vec<(String, Span)>,
+        alias: Option<(String, Span)>,
+    },
+    Group {
+        prefix: Vec<(String, Span)>,
+        items: Vec<UseItemAst>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UseDeclAst {
+    pub vis: Visibility,
+    pub tree: UseTreeAst,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum ItemAst {
+    Mod(ModDeclAst),
+    Use(UseDeclAst),
     TypeAlias(TypeAliasAst),
     Struct(StructDeclAst),
     Enum(EnumDeclAst),
@@ -327,9 +371,9 @@ pub enum PatternAst {
     U64Lit(u64, Span),
     Tuple(Vec<PatternAst>, Span),
     /// Matches either a local variable binding `x`, a unit enum variant `Reject` / `None`,
-    /// or a payload variant `Commit(p)` / `Outcome::Commit(p)` / `Some(p)`.
+    /// or a payload variant `Commit(p)` / `Outcome::Commit(p)` / `m::Outcome::Commit(p)`.
     Path {
-        qualifier: Option<String>,
+        qualifier: Vec<String>,
         name: String,
         payload: Option<Box<PatternAst>>,
         span: Span,
@@ -421,7 +465,7 @@ pub enum ExprAst {
         span: Span,
     },
     PathCall {
-        qualifier: Option<String>,
+        qualifier: Vec<String>,
         type_args: Vec<TypeAst>,
         name: String,
         name_span: Span,
@@ -429,7 +473,7 @@ pub enum ExprAst {
         span: Span,
     },
     PathUnit {
-        qualifier: String,
+        qualifier: Vec<String>,
         name: String,
         span: Span,
     },
@@ -441,8 +485,9 @@ pub enum ExprAst {
         items: Vec<ExprAst>,
         span: Span,
     },
-    /// Either `StructName { field: expr, ... }` or `MapTypeName { key_expr: val_expr, ... }`.
+    /// Either `[mod::]StructName { field: expr, ... }` or `[mod::]MapTypeName { key_expr: val_expr, ... }`.
     BraceInit {
+        module_path: Vec<String>,
         type_name: String,
         type_span: Span,
         entries: Vec<(ExprAst, ExprAst)>,
@@ -504,6 +549,10 @@ pub enum ExprAst {
         value: Box<ExprAst>,
         span: Span,
     },
+    Try {
+        expr: Box<ExprAst>,
+        span: Span,
+    },
     Block {
         stmts: Vec<StmtAst>,
         tail: Option<Box<ExprAst>>,
@@ -534,6 +583,7 @@ impl ExprAst {
             | ExprAst::If { span, .. }
             | ExprAst::Match { span, .. }
             | ExprAst::Return { span, .. }
+            | ExprAst::Try { span, .. }
             | ExprAst::Block { span, .. } => *span,
         }
     }

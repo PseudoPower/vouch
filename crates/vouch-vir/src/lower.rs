@@ -3173,6 +3173,7 @@ pub fn copy_update(a: Ledger, b: Ledger, k: u64, v: Int) -> Ledger {
             }],
             laws: vec![],
             decisions: vec![],
+            use_edges: vec![],
         };
 
         let err = lower_sir_to_vir(&bad_sir).expect_err("contract call must fail VIR lowering");
@@ -3940,6 +3941,7 @@ pub total fn scale_u64(x: NonZeroU64, n: NonNegInt) -> u64 {
             }],
             laws: vec![],
             decisions: vec![],
+            use_edges: vec![],
         };
         assert_eq!(
             lower_sir_to_vir(&bad_pred_sir).unwrap_err(),

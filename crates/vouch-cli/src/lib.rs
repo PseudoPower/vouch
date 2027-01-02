@@ -4,7 +4,7 @@ pub mod export_rust;
 pub mod gate;
 pub mod local_diag;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -1035,7 +1035,166 @@ fn load_source_files(paths: &[PathBuf]) -> Result<Vec<(String, String)>, Diagnos
             out.push((p.display().to_string(), content));
         }
     }
+    expand_out_of_line_mod_sources(&mut out)?;
     Ok(out)
+}
+
+pub(crate) fn expand_out_of_line_mod_sources(
+    sources: &mut Vec<(String, String)>,
+) -> Result<(), Diagnostic> {
+    use vouch_front::ast::ItemAst;
+    use vouch_front::parse_source;
+    use vouch_front::span::FileId;
+
+    fn normalize_lex(path: &Path) -> PathBuf {
+        let mut out = PathBuf::new();
+        for comp in path.components() {
+            match comp {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    if !out.pop() {
+                        out.push(std::path::Component::ParentDir);
+                    }
+                }
+                other => out.push(other),
+            }
+        }
+        out
+    }
+
+    fn base_dir_for_source(file_name: &str, is_mod_rs_style: bool) -> PathBuf {
+        let p = Path::new(file_name);
+        let parent = p.parent().unwrap_or_else(|| Path::new(""));
+        if is_mod_rs_style {
+            parent.to_path_buf()
+        } else {
+            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+            if parent.as_os_str().is_empty() {
+                PathBuf::from(stem)
+            } else {
+                parent.join(stem)
+            }
+        }
+    }
+
+    fn register_disk_candidate(
+        cand: PathBuf,
+        is_mod_rs_style: bool,
+        sources: &mut Vec<(String, String)>,
+        canon_to_idx: &mut BTreeMap<PathBuf, usize>,
+        visited_scans: &mut BTreeSet<(usize, bool)>,
+        queue: &mut VecDeque<(usize, bool)>,
+    ) -> Result<(), Diagnostic> {
+        if !cand.is_file() {
+            return Ok(());
+        }
+        let canon = fs::canonicalize(&cand).unwrap_or_else(|_| normalize_lex(&cand));
+        let idx = if let Some(&existing) = canon_to_idx.get(&canon) {
+            existing
+        } else {
+            let content = fs::read_to_string(&cand).map_err(|e| {
+                Diagnostic::new(
+                    DiagCode::E0001IoOrCli,
+                    format!("failed to read '{}': {e}", cand.display()),
+                    None,
+                )
+            })?;
+            let new_idx = sources.len();
+            sources.push((cand.display().to_string(), content));
+            canon_to_idx.insert(canon, new_idx);
+            new_idx
+        };
+        if visited_scans.insert((idx, is_mod_rs_style)) {
+            queue.push_back((idx, is_mod_rs_style));
+        }
+        Ok(())
+    }
+
+    fn scan_items(
+        items: &[ItemAst],
+        cur_dir: &Path,
+        sources: &mut Vec<(String, String)>,
+        canon_to_idx: &mut BTreeMap<PathBuf, usize>,
+        visited_scans: &mut BTreeSet<(usize, bool)>,
+        queue: &mut VecDeque<(usize, bool)>,
+    ) -> Result<(), Diagnostic> {
+        for item in items {
+            let ItemAst::Mod(m) = item else {
+                continue;
+            };
+            if matches!(m.name.as_str(), "self" | "super" | "crate") {
+                continue;
+            }
+            match &m.items {
+                Some(inner) => {
+                    let sub_dir = if cur_dir.as_os_str().is_empty() {
+                        PathBuf::from(&m.name)
+                    } else {
+                        cur_dir.join(&m.name)
+                    };
+                    scan_items(inner, &sub_dir, sources, canon_to_idx, visited_scans, queue)?;
+                }
+                None => {
+                    let file_cand = if cur_dir.as_os_str().is_empty() {
+                        PathBuf::from(format!("{}.vch", m.name))
+                    } else {
+                        cur_dir.join(format!("{}.vch", m.name))
+                    };
+                    let dir_cand = if cur_dir.as_os_str().is_empty() {
+                        PathBuf::from(&m.name).join("mod.vch")
+                    } else {
+                        cur_dir.join(&m.name).join("mod.vch")
+                    };
+                    register_disk_candidate(
+                        file_cand,
+                        false,
+                        sources,
+                        canon_to_idx,
+                        visited_scans,
+                        queue,
+                    )?;
+                    register_disk_candidate(
+                        dir_cand,
+                        true,
+                        sources,
+                        canon_to_idx,
+                        visited_scans,
+                        queue,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    let mut canon_to_idx: BTreeMap<PathBuf, usize> = BTreeMap::new();
+    let mut visited_scans: BTreeSet<(usize, bool)> = BTreeSet::new();
+    let mut queue: VecDeque<(usize, bool)> = VecDeque::new();
+    for (idx, (fname, _)) in sources.iter().enumerate() {
+        let p = Path::new(fname);
+        let canon = fs::canonicalize(p).unwrap_or_else(|_| normalize_lex(p));
+        canon_to_idx.entry(canon).or_insert(idx);
+        visited_scans.insert((idx, true));
+        queue.push_back((idx, true));
+    }
+
+    while let Some((idx, is_mod_rs_style)) = queue.pop_front() {
+        let (fname, src) = (&sources[idx].0.clone(), &sources[idx].1.clone());
+        let Ok(ast) = parse_source(FileId(0), src) else {
+            continue;
+        };
+        let cur_dir = base_dir_for_source(fname, is_mod_rs_style);
+        scan_items(
+            &ast.items,
+            &cur_dir,
+            sources,
+            &mut canon_to_idx,
+            &mut visited_scans,
+            &mut queue,
+        )?;
+    }
+
+    Ok(())
 }
 
 #[derive(Serialize)]
